@@ -294,6 +294,71 @@ const BaseOptionsSchema = z.object({
     .optional(),
 });
 
+/** Default cap on the number of `customHeaders` a UI-managed server may declare. */
+export const MCP_CUSTOM_HEADERS_DEFAULT_MAX_COUNT = 20;
+/** Default cap on the length of a shared (`source: 'admin'`) custom header value. */
+export const MCP_CUSTOM_HEADER_DEFAULT_MAX_VALUE_LENGTH = 4096;
+export const MCP_CUSTOM_HEADER_MAX_NAME_LENGTH = 128;
+export const MCP_CUSTOM_HEADER_MAX_TITLE_LENGTH = 128;
+export const MCP_CUSTOM_HEADER_MAX_DESCRIPTION_LENGTH = 512;
+
+/**
+ * Stable codes carried in `params.code` of the validation issues raised for
+ * `customHeaders`, so the UI can map them to localized copy.
+ */
+export const MCPCustomHeaderErrorCodes = {
+  INVALID_NAME: 'MCP_CUSTOM_HEADER_INVALID_NAME',
+  RESERVED_NAME: 'MCP_CUSTOM_HEADER_RESERVED_NAME',
+  DUPLICATE_NAME: 'MCP_CUSTOM_HEADER_DUPLICATE_NAME',
+  AUTH_CONFLICT: 'MCP_CUSTOM_HEADER_AUTH_CONFLICT',
+  TOO_MANY: 'MCP_CUSTOM_HEADER_TOO_MANY',
+  VALUE_TOO_LONG: 'MCP_CUSTOM_HEADER_VALUE_TOO_LONG',
+  INVALID_VALUE: 'MCP_CUSTOM_HEADER_INVALID_VALUE',
+  PLACEHOLDER_NOT_ALLOWED: 'MCP_CUSTOM_HEADER_PLACEHOLDER_NOT_ALLOWED',
+  VALUE_NOT_ALLOWED: 'MCP_CUSTOM_HEADER_VALUE_NOT_ALLOWED',
+} as const;
+
+export type MCPCustomHeaderErrorCode =
+  (typeof MCPCustomHeaderErrorCodes)[keyof typeof MCPCustomHeaderErrorCodes];
+
+/**
+ * A custom header a remote MCP server receives on every request.
+ * - `source: 'admin'`: one `value`, set by the server editor and shared by every user.
+ *   DB-stored servers keep it encrypted at rest; it is decrypted only when read for a connection.
+ * - `source: 'user'`: each user enters their own value. `variable` names the generated
+ *   `customUserVars` entry whose `{{variable}}` placeholder is resolved per user.
+ *
+ * Managed by the MCP Builder (`MCPServerUserInputSchema.customHeaders`); `librechat.yaml`
+ * servers should keep using `headers`.
+ */
+export const MCPCustomHeaderSchema = z.object({
+  name: z.string().min(1),
+  source: z.enum(['admin', 'user']),
+  /** Shared value (admin source only). */
+  value: z.string().optional(),
+  /** Prompt title shown to users (user source); defaults to the header name. */
+  title: z.string().optional(),
+  /** Prompt description shown to users (user source). */
+  description: z.string().optional(),
+  /** Whether users' values are masked in the UI (user source). Defaults to true. */
+  sensitive: z.boolean().optional(),
+  /** Server-generated `customUserVars` key (user source). Never accepted from UI input. */
+  variable: z.string().optional(),
+});
+
+export type MCPCustomHeader = z.infer<typeof MCPCustomHeaderSchema>;
+
+/** What callers who can edit a server read back for each custom header: never a value. */
+export type MCPCustomHeaderView = {
+  name: string;
+  source: 'admin' | 'user';
+  title?: string;
+  description?: string;
+  sensitive?: boolean;
+  /** Admin source: whether a shared value is stored. User source: always false. */
+  hasValue: boolean;
+};
+
 const ProxyUrlSchema = z
   .string()
   .transform((val: string) => extractEnvVariable(val))
@@ -414,6 +479,8 @@ export const SSEOptionsSchema = BaseOptionsSchema.extend({
    * On a duplicate header name the resolved `requestHeaders` value wins.
    */
   requestHeaders: z.record(z.string(), z.string()).optional(),
+  /** MCP Builder-managed headers; see `MCPCustomHeaderSchema`. */
+  customHeaders: z.array(MCPCustomHeaderSchema).optional(),
   /**
    * On-Behalf-Of (OBO) token exchange configuration.
    * When configured, LibreChat exchanges the logged-in user's federated access token
@@ -449,6 +516,8 @@ export const StreamableHTTPOptionsSchema = BaseOptionsSchema.extend({
    * On a duplicate header name the resolved `requestHeaders` value wins.
    */
   requestHeaders: z.record(z.string(), z.string()).optional(),
+  /** MCP Builder-managed headers; see `MCPCustomHeaderSchema`. */
+  customHeaders: z.array(MCPCustomHeaderSchema).optional(),
   /**
    * On-Behalf-Of (OBO) token exchange configuration.
    * When configured, LibreChat exchanges the logged-in user's federated access token
@@ -525,11 +594,280 @@ const userUrlSchema = (protocolCheck: (val: string) => boolean, message: string)
     .pipe(z.string().url())
     .refine(protocolCheck, { message });
 
+/** HTTP field-name token (RFC 9110 §5.6.2). */
+const HTTP_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+/** Control characters other than HTAB, which include CR and LF (header injection). */
+// eslint-disable-next-line no-control-regex
+const HEADER_VALUE_CONTROL_PATTERN = /[\u0000-\u0008\u000A-\u001F\u007F]/;
+/** `${VAR}` and `{{VAR}}` templates: an editor-entered shared value must stay literal. */
+const TEMPLATE_PLACEHOLDER_PATTERN = /\$\{|\{\{/;
+
+/**
+ * Header names the HTTP stack, the fetch layer or the MCP transport own. A custom value
+ * would corrupt framing, smuggle a request, or break the MCP session.
+ */
+const RESERVED_CUSTOM_HEADER_NAMES = new Set([
+  'accept',
+  'connection',
+  'content-length',
+  'content-type',
+  'cookie',
+  'expect',
+  'host',
+  'keep-alive',
+  'last-event-id',
+  'mcp-protocol-version',
+  'mcp-session-id',
+  'set-cookie',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+const RESERVED_CUSTOM_HEADER_PREFIXES = ['proxy-', 'sec-'];
+
+/** Whether `name` (any case) is reserved and cannot be declared as a custom header. */
+export function isReservedMCPCustomHeaderName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    RESERVED_CUSTOM_HEADER_NAMES.has(lower) ||
+    RESERVED_CUSTOM_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  );
+}
+
+type AuthHeaderSource = {
+  apiKey?: { authorization_type?: string; custom_header?: string } | null;
+  obo?: unknown;
+  oauth?: unknown;
+};
+
+/**
+ * Lower-cased header names another auth mechanism of the same config already sends:
+ * the API key header (`Authorization`, or its custom header), and `Authorization`
+ * for OBO and OAuth. A custom header must not shadow or be shadowed by them.
+ */
+export function getMCPAuthHeaderNames(config: AuthHeaderSource): Set<string> {
+  const names = new Set<string>();
+  if (config.apiKey) {
+    names.add(
+      config.apiKey.authorization_type === 'custom'
+        ? (config.apiKey.custom_header || 'X-Api-Key').toLowerCase()
+        : 'authorization',
+    );
+  }
+  if (config.obo != null || config.oauth != null) {
+    names.add('authorization');
+  }
+  return names;
+}
+
+/** One custom header as the MCP Builder submits it. `variable` is server-generated and stripped. */
+const MCPCustomHeaderInputSchema = MCPCustomHeaderSchema.omit({ variable: true }).extend({
+  name: z.string().trim().min(1),
+  title: z.string().trim().max(MCP_CUSTOM_HEADER_MAX_TITLE_LENGTH).optional(),
+  description: z.string().trim().max(MCP_CUSTOM_HEADER_MAX_DESCRIPTION_LENGTH).optional(),
+});
+
+export type MCPCustomHeaderInput = z.infer<typeof MCPCustomHeaderInputSchema>;
+
+export type MCPCustomHeaderLimits = {
+  /** Maximum number of custom headers per server. Default: 20. */
+  maxCount?: number;
+  /** Maximum length of a shared (admin) value. Default: 4096. */
+  maxValueLength?: number;
+};
+
+type CustomHeaderCarrier = AuthHeaderSource & { customHeaders?: MCPCustomHeaderInput[] };
+
+function addCustomHeaderIssue(
+  ctx: z.RefinementCtx,
+  path: Array<string | number>,
+  code: MCPCustomHeaderErrorCode,
+  message: string,
+): void {
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    path: ['customHeaders', ...path],
+    message,
+    params: { code },
+  });
+}
+
+function validateCustomHeaderName(
+  header: MCPCustomHeaderInput,
+  index: number,
+  authHeaderNames: Set<string>,
+  ctx: z.RefinementCtx,
+): void {
+  const { name } = header;
+  if (name.length > MCP_CUSTOM_HEADER_MAX_NAME_LENGTH || !HTTP_TOKEN_PATTERN.test(name)) {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'name'],
+      MCPCustomHeaderErrorCodes.INVALID_NAME,
+      `Header name must be a valid HTTP token of at most ${MCP_CUSTOM_HEADER_MAX_NAME_LENGTH} characters`,
+    );
+    return;
+  }
+  if (isReservedMCPCustomHeaderName(name)) {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'name'],
+      MCPCustomHeaderErrorCodes.RESERVED_NAME,
+      `Header "${name}" is reserved and cannot be set`,
+    );
+    return;
+  }
+  if (authHeaderNames.has(name.toLowerCase())) {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'name'],
+      MCPCustomHeaderErrorCodes.AUTH_CONFLICT,
+      `Header "${name}" is already sent by this server's authentication settings`,
+    );
+  }
+}
+
+function validateCustomHeaderValue(
+  header: MCPCustomHeaderInput,
+  index: number,
+  maxValueLength: number,
+  ctx: z.RefinementCtx,
+): void {
+  const { value } = header;
+  if (!value) {
+    return;
+  }
+  if (header.source === 'user') {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'value'],
+      MCPCustomHeaderErrorCodes.VALUE_NOT_ALLOWED,
+      'A user-provided header cannot carry a shared value',
+    );
+    return;
+  }
+  if (value.length > maxValueLength) {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'value'],
+      MCPCustomHeaderErrorCodes.VALUE_TOO_LONG,
+      `Header value must be at most ${maxValueLength} characters`,
+    );
+  }
+  if (HEADER_VALUE_CONTROL_PATTERN.test(value)) {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'value'],
+      MCPCustomHeaderErrorCodes.INVALID_VALUE,
+      'Header value cannot contain line breaks or control characters',
+    );
+  }
+  if (TEMPLATE_PLACEHOLDER_PATTERN.test(value)) {
+    addCustomHeaderIssue(
+      ctx,
+      [index, 'value'],
+      MCPCustomHeaderErrorCodes.PLACEHOLDER_NOT_ALLOWED,
+      'Header value cannot contain ${...} or {{...}} placeholders',
+    );
+  }
+}
+
+/** Semantic rules that span entries or depend on other fields of the same config. */
+function validateCustomHeaders(
+  config: CustomHeaderCarrier,
+  ctx: z.RefinementCtx,
+  { maxCount, maxValueLength }: Required<MCPCustomHeaderLimits>,
+): void {
+  const headers = config.customHeaders;
+  if (!headers?.length) {
+    return;
+  }
+  if (headers.length > maxCount) {
+    addCustomHeaderIssue(
+      ctx,
+      [],
+      MCPCustomHeaderErrorCodes.TOO_MANY,
+      `At most ${maxCount} custom headers are allowed`,
+    );
+  }
+
+  const authHeaderNames = getMCPAuthHeaderNames(config);
+  const seen = new Set<string>();
+  headers.forEach((header, index) => {
+    const lower = header.name.toLowerCase();
+    if (seen.has(lower)) {
+      addCustomHeaderIssue(
+        ctx,
+        [index, 'name'],
+        MCPCustomHeaderErrorCodes.DUPLICATE_NAME,
+        `Header "${header.name}" is declared more than once`,
+      );
+    }
+    seen.add(lower);
+    validateCustomHeaderName(header, index, authHeaderNames, ctx);
+    validateCustomHeaderValue(header, index, maxValueLength, ctx);
+  });
+}
+
+/** Raw header maps are server-managed: UI input declares headers through `customHeaders`. */
+const rawHeaderMapRejected = (field: string) =>
+  z
+    .never({
+      errorMap: () => ({ message: `${field} cannot be set from the UI; use customHeaders` }),
+    })
+    .optional();
+
+const RAW_HEADER_MAP_FIELDS = new Set(['headers', 'requestHeaders']);
+
+const MCPServerUserInputVariants = [
+  userManagedServerFields(WebSocketOptionsSchema).extend({
+    url: userUrlSchema(isWsProtocol, 'WebSocket URL must use ws:// or wss://'),
+    customHeaders: z
+      .never({
+        errorMap: () => ({
+          message: 'customHeaders require an SSE or Streamable HTTP transport',
+        }),
+      })
+      .optional(),
+  }),
+  userManagedServerFields(SSEOptionsSchema).extend({
+    proxy: z.never().optional(),
+    headers: rawHeaderMapRejected('headers'),
+    requestHeaders: rawHeaderMapRejected('requestHeaders'),
+    customHeaders: z.array(MCPCustomHeaderInputSchema).optional(),
+    url: userUrlSchema(isHttpProtocol, 'SSE URL must use http:// or https://'),
+  }),
+  userManagedServerFields(StreamableHTTPOptionsSchema).extend({
+    proxy: z.never().optional(),
+    headers: rawHeaderMapRejected('headers'),
+    requestHeaders: rawHeaderMapRejected('requestHeaders'),
+    customHeaders: z.array(MCPCustomHeaderInputSchema).optional(),
+    url: userUrlSchema(isHttpProtocol, 'Streamable HTTP URL must use http:// or https://'),
+  }),
+] as const;
+
+const MCPServerUserInputUnion = z.union(MCPServerUserInputVariants);
+
+function buildUserInputSchema(limits: Required<MCPCustomHeaderLimits>) {
+  return MCPServerUserInputUnion.superRefine((config, ctx) =>
+    validateCustomHeaders(config as CustomHeaderCarrier, ctx, limits),
+  );
+}
+
+const userInputSchemas = new Map<string, ReturnType<typeof buildUserInputSchema>>();
+
 /**
  * MCP Server configuration that comes from UI/API input only.
  * Omits server-managed fields like startup, timeout, customUserVars, etc.
- * Allows: title, description, url, iconPath, oauth (user credentials).
+ * Allows: title, description, url, iconPath, oauth (user credentials), apiKey, customHeaders.
  * Admin-only OAuth audience fields are rejected for user-managed servers.
+ *
+ * `customHeaders` is the full desired list on every save: an omitted entry is removed,
+ * an admin entry without `value` keeps its stored value, and an omitted `customHeaders`
+ * field leaves the stored list unchanged. Raw `headers`/`requestHeaders` maps are rejected.
+ *
+ * `limits` come from `mcpSettings.customHeaders`; omitted values use the defaults.
  *
  * SECURITY: Stdio transport is intentionally excluded from user input.
  * Stdio allows arbitrary command execution and should only be configured
@@ -542,19 +880,22 @@ const userUrlSchema = (protocolCheck: (val: string) => boolean, message: string)
  * Protocol checks use positive allowlists (http(s) / ws(s)) to block
  * file://, ftp://, javascript:, and other non-network schemes.
  */
-export const MCPServerUserInputSchema = z.union([
-  userManagedServerFields(WebSocketOptionsSchema).extend({
-    url: userUrlSchema(isWsProtocol, 'WebSocket URL must use ws:// or wss://'),
-  }),
-  userManagedServerFields(SSEOptionsSchema).extend({
-    proxy: z.never().optional(),
-    url: userUrlSchema(isHttpProtocol, 'SSE URL must use http:// or https://'),
-  }),
-  userManagedServerFields(StreamableHTTPOptionsSchema).extend({
-    proxy: z.never().optional(),
-    url: userUrlSchema(isHttpProtocol, 'Streamable HTTP URL must use http:// or https://'),
-  }),
-]);
+export function getMCPServerUserInputSchema(limits?: MCPCustomHeaderLimits | null) {
+  const resolved: Required<MCPCustomHeaderLimits> = {
+    maxCount: limits?.maxCount ?? MCP_CUSTOM_HEADERS_DEFAULT_MAX_COUNT,
+    maxValueLength: limits?.maxValueLength ?? MCP_CUSTOM_HEADER_DEFAULT_MAX_VALUE_LENGTH,
+  };
+  const key = `${resolved.maxCount}:${resolved.maxValueLength}`;
+  let schema = userInputSchemas.get(key);
+  if (!schema) {
+    schema = buildUserInputSchema(resolved);
+    userInputSchemas.set(key, schema);
+  }
+  return schema;
+}
+
+/** `getMCPServerUserInputSchema()` with the default custom header limits. */
+export const MCPServerUserInputSchema = getMCPServerUserInputSchema();
 
 export type MCPServerUserInput = z.infer<typeof MCPServerUserInputSchema>;
 
@@ -571,13 +912,17 @@ export type MCPServerUserInput = z.infer<typeof MCPServerUserInputSchema>;
  * automatically. The OBO lockdown then locks the new field by default
  * (since it won't be in the hand-curated `OBO_USER_EDITABLE_FIELDS`
  * allowlist), preventing a silent privilege regression.
+ *
+ * The raw `headers`/`requestHeaders` maps are excluded: user input can never set
+ * them, and a save keeps whatever an existing server stores there.
  */
 export const MCP_USER_INPUT_FIELDS: ReadonlySet<string> = (() => {
   const fields = new Set<string>();
-  for (const variant of MCPServerUserInputSchema.options) {
-    const shape = (variant as unknown as { shape: Record<string, unknown> }).shape;
-    for (const key of Object.keys(shape)) {
-      fields.add(key);
+  for (const variant of MCPServerUserInputVariants) {
+    for (const key of Object.keys(variant.shape)) {
+      if (!RAW_HEADER_MAP_FIELDS.has(key)) {
+        fields.add(key);
+      }
     }
   }
   return fields;

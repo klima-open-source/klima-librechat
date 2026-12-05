@@ -9,6 +9,7 @@ import {
   APP_CACHE_NAMESPACE,
   CONFIG_CACHE_NAMESPACE,
 } from './cache/ServerConfigsCacheFactory';
+import { withRetainedValues, preserveLegacyHeaderMaps, resolveCustomHeaderUpdate } from './headers';
 import { MCPInspectionFailedError, isMCPDomainNotAllowedError } from '~/mcp/errors';
 import { normalizeLegacyHeaderMaps, normalizeLegacyHeaderMapsIn } from './compat';
 import { canBackfillSharedServerInstructions, isUserSourced } from '~/mcp/utils';
@@ -117,6 +118,7 @@ const ADMIN_CONFIGURABLE_FIELDS = [
   'url',
   'headers',
   'requestHeaders',
+  'customHeaders',
   'proxy',
   'requiresOAuth',
   'apiKey',
@@ -576,6 +578,10 @@ export class MCPServersRegistry {
     const configRepo = this.getConfigRepository(storageLocation);
     const source = resolveServerSource(config, storageLocation === 'CACHE' ? 'yaml' : 'user');
     const configForInspection = { ...config, source } as t.ParsedServerConfig;
+    if (storageLocation === 'DB') {
+      /** Fails a shared custom header without a value before opening a connection. */
+      resolveCustomHeaderUpdate(configForInspection);
+    }
     const { allowedDomains, allowedAddresses } = await this.resolveAllowlists({ userId });
     let parsedConfig: t.ParsedServerConfig;
     try {
@@ -940,19 +946,41 @@ export class MCPServersRegistry {
     const configRepo = this.getConfigRepository(storageLocation);
     const source = resolveServerSource(config, storageLocation === 'CACHE' ? 'yaml' : 'user');
 
+    /** DB servers always merge stored custom headers; an omitted list keeps the stored one. */
+    const mergesCustomHeaders = storageLocation === 'DB';
+    const preservesApiKey = config.apiKey?.source === 'admin' && !config.apiKey?.key;
+    const existingConfig =
+      preservesApiKey || mergesCustomHeaders ? await configRepo.get(serverName, userId) : undefined;
+
     // Merge an equivalent update's existing admin API key for inspection.
     let configForInspection = { ...config };
-    if (config.apiKey?.source === 'admin' && !config.apiKey?.key) {
-      const existingConfig = await configRepo.get(serverName, userId);
-      if (existingConfig?.apiKey?.key) {
-        requireApiKeyReentryForRebinding(existingConfig, config);
+    if (preservesApiKey && existingConfig?.apiKey?.key) {
+      requireApiKeyReentryForRebinding(existingConfig, config);
+      configForInspection = {
+        ...configForInspection,
+        apiKey: {
+          ...configForInspection.apiKey!,
+          key: existingConfig.apiKey.key,
+        },
+      };
+    }
+
+    // Merge kept shared custom header values and raw header maps the UI cannot carry,
+    // so inspection connects with them and the commit stores them.
+    if (mergesCustomHeaders) {
+      configForInspection = preserveLegacyHeaderMaps(
+        configForInspection as t.ParsedServerConfig,
+        existingConfig,
+      );
+      const { customHeaders, retained } = resolveCustomHeaderUpdate(
+        config as t.ParsedServerConfig,
+        existingConfig,
+      );
+      if (customHeaders) {
         configForInspection = {
           ...configForInspection,
-          apiKey: {
-            ...configForInspection.apiKey!,
-            key: existingConfig.apiKey.key,
-          },
-        };
+          customHeaders: withRetainedValues(customHeaders, retained),
+        } as t.MCPOptions;
       }
     }
 

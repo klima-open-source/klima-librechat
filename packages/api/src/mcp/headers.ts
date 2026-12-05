@@ -1,4 +1,4 @@
-import type { MCPOptions } from 'librechat-data-provider';
+import type { MCPOptions, MCPCustomHeader, MCPCustomHeaderView } from 'librechat-data-provider';
 
 type ApiKeyConfig = Partial<NonNullable<MCPOptions['apiKey']>> | null | undefined;
 
@@ -40,4 +40,86 @@ export function isApiKeyHeaderOverridden(
       (name) => name.toLowerCase() === getApiKeyHeaderName(apiKey).toLowerCase(),
     )
   );
+}
+
+type CustomHeaderCarrier = {
+  customHeaders?: MCPCustomHeader[] | null;
+  customUserVars?: Record<string, unknown> | null;
+};
+
+/** Recognizes only server-generated custom header fields, not similarly named explicit variables. */
+export function isGeneratedCustomHeaderVariable(name: string): boolean {
+  return /^MCP_HEADER_[a-f0-9]{64}$/.test(name);
+}
+
+/** Whether any custom header needs a per-user value, which no catalog probe can supply. */
+export function hasUserCustomHeaders(config: CustomHeaderCarrier): boolean {
+  return config.customHeaders?.some((header) => header.source === 'user') ?? false;
+}
+
+/**
+ * The header map custom headers contribute before placeholder resolution: a shared value
+ * as stored (decrypted), or the `{{variable}}` placeholder of a per-user value. A user
+ * header whose variable the config does not declare is skipped rather than sent as a
+ * literal placeholder; an admin header without a value (for example one whose stored
+ * value could not be decrypted) is skipped too.
+ */
+export function getCustomHeaderMap(config: CustomHeaderCarrier): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const header of config.customHeaders ?? []) {
+    if (header.source === 'admin') {
+      if (header.value) {
+        map[header.name] = header.value;
+      }
+      continue;
+    }
+    const { variable } = header;
+    if (variable && Object.prototype.hasOwnProperty.call(config.customUserVars ?? {}, variable)) {
+      map[header.name] = `{{${variable}}}`;
+    }
+  }
+  return map;
+}
+
+/** Whether a stored header value is the placeholder the per-user API key transform generates. */
+export function isGeneratedApiKeyHeaderValue(value: string): boolean {
+  return /\{\{MCP_API_KEY(?:_[a-f0-9]{64})?\}\}/.test(value);
+}
+
+/** What an editor reads back for each custom header: names and prompts, never a value. */
+export function getCustomHeaderViews(
+  config: CustomHeaderCarrier,
+): MCPCustomHeaderView[] | undefined {
+  return config.customHeaders?.map(({ name, source, title, description, sensitive, value }) => ({
+    name,
+    source,
+    ...(title && { title }),
+    ...(description && { description }),
+    ...(sensitive != null && { sensitive }),
+    hasValue: source === 'admin' && !!value,
+  }));
+}
+
+/**
+ * Names in the raw `headers`/`requestHeaders` maps that neither the API key transform nor a
+ * custom header produced: headers set through the API, which the MCP Builder cannot edit.
+ */
+export function getLegacyHeaderNames(
+  config: CustomHeaderCarrier & {
+    headers?: Record<string, string> | null;
+    requestHeaders?: Record<string, string> | null;
+  },
+): string[] {
+  const names = new Map<string, string>();
+  for (const map of [config.headers, config.requestHeaders]) {
+    for (const [name, value] of Object.entries(map ?? {})) {
+      if (!isGeneratedApiKeyHeaderValue(value) && !names.has(name.toLowerCase())) {
+        names.set(name.toLowerCase(), name);
+      }
+    }
+  }
+  for (const header of config.customHeaders ?? []) {
+    names.delete(header.name.toLowerCase());
+  }
+  return [...names.values()];
 }

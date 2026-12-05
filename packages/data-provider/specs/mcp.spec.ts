@@ -1,10 +1,13 @@
+import type { ZodIssue } from 'zod';
 import {
   MCPOptionsSchema,
   SSEOptionsSchema,
-  StreamableHTTPOptionsSchema,
-  MCPServerUserInputSchema,
   MCP_USER_INPUT_FIELDS,
   MAX_MCP_ICON_PATH_LENGTH,
+  MCPServerUserInputSchema,
+  MCPCustomHeaderErrorCodes,
+  StreamableHTTPOptionsSchema,
+  getMCPServerUserInputSchema,
 } from '../src/mcp';
 
 describe('MCP server title validation', () => {
@@ -871,8 +874,10 @@ describe('MCP_USER_INPUT_FIELDS', () => {
     expect(MCP_USER_INPUT_FIELDS.has('apiKey')).toBe(true);
     expect(MCP_USER_INPUT_FIELDS.has('obo')).toBe(true);
     expect(MCP_USER_INPUT_FIELDS.has('proxy')).toBe(true);
-    expect(MCP_USER_INPUT_FIELDS.has('headers')).toBe(true);
-    expect(MCP_USER_INPUT_FIELDS.has('requestHeaders')).toBe(true);
+    expect(MCP_USER_INPUT_FIELDS.has('customHeaders')).toBe(true);
+    // Raw header maps cannot come from user input, so they are not compared either.
+    expect(MCP_USER_INPUT_FIELDS.has('headers')).toBe(false);
+    expect(MCP_USER_INPUT_FIELDS.has('requestHeaders')).toBe(false);
 
     // Server-managed fields should NOT be in this set — they're stripped by
     // omitServerManagedFields() before MCPServerUserInputSchema is built.
@@ -920,5 +925,274 @@ describe('OAuth coordination rollout configuration', () => {
     });
     expect(user).not.toHaveProperty('oauthRefreshCoordination');
     expect(user).not.toHaveProperty('oauthPersistenceWaitTimeout');
+  });
+});
+
+describe('MCP Builder customHeaders', () => {
+  const base = { type: 'streamable-http', url: 'https://mcp.example.com/mcp', title: 'Company' };
+
+  function issueCodes(input: Record<string, unknown>, schema = MCPServerUserInputSchema): string[] {
+    const result = schema.safeParse(input);
+    if (result.success) {
+      return [];
+    }
+    return result.error.issues.map(
+      (issue: ZodIssue) => (issue as ZodIssue & { params?: { code?: string } }).params?.code ?? '',
+    );
+  }
+
+  it('accepts admin and user headers on SSE and Streamable HTTP', () => {
+    for (const type of ['sse', 'streamable-http', 'http']) {
+      const result = MCPServerUserInputSchema.safeParse({
+        ...base,
+        type,
+        customHeaders: [
+          { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-1' },
+          {
+            name: 'X-User-Token',
+            source: 'user',
+            title: 'Your token',
+            description: 'Issued by the company portal',
+          },
+        ],
+      });
+      expect(result.success).toBe(true);
+    }
+  });
+
+  it('accepts an admin header without a value (keeps the stored one on update)', () => {
+    expect(
+      MCPServerUserInputSchema.safeParse({
+        ...base,
+        customHeaders: [{ name: 'X-Tenant-Id', source: 'admin' }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it('strips a client-supplied variable and trims names', () => {
+    const result = MCPServerUserInputSchema.safeParse({
+      ...base,
+      customHeaders: [{ name: ' X-User-Token ', source: 'user', variable: 'MCP_API_KEY' }],
+    });
+    expect(result.success).toBe(true);
+    if (result.success && 'customHeaders' in result.data) {
+      expect(result.data.customHeaders).toEqual([{ name: 'X-User-Token', source: 'user' }]);
+    }
+  });
+
+  it.each(['X Tenant', 'X-Tenant:', 'Tenanté', 'X-Tenant\r\nInjected', 'a'.repeat(129)])(
+    'rejects the invalid header name %j',
+    (name) => {
+      expect(
+        issueCodes({ ...base, customHeaders: [{ name, source: 'admin', value: 'v' }] }),
+      ).toContain(MCPCustomHeaderErrorCodes.INVALID_NAME);
+    },
+  );
+
+  it.each([
+    'Host',
+    'content-length',
+    'Content-Type',
+    'Connection',
+    'Transfer-Encoding',
+    'Upgrade',
+    'TE',
+    'Trailer',
+    'Keep-Alive',
+    'Proxy-Authorization',
+    'Proxy-Anything',
+    'Cookie',
+    'Mcp-Session-Id',
+    'MCP-Protocol-Version',
+    'Accept',
+    'Sec-Fetch-Mode',
+  ])('rejects the reserved header name %s', (name) => {
+    expect(issueCodes({ ...base, customHeaders: [{ name, source: 'admin', value: 'v' }] })).toEqual(
+      [MCPCustomHeaderErrorCodes.RESERVED_NAME],
+    );
+  });
+
+  it('rejects names that repeat case-insensitively', () => {
+    const result = MCPServerUserInputSchema.safeParse({
+      ...base,
+      customHeaders: [
+        { name: 'X-Tenant', source: 'admin', value: 'a' },
+        { name: 'x-tenant', source: 'user' },
+      ],
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues).toHaveLength(1);
+      expect(result.error.issues[0].path).toEqual(['customHeaders', 1, 'name']);
+      expect(result.error.issues[0]).toMatchObject({
+        params: { code: MCPCustomHeaderErrorCodes.DUPLICATE_NAME },
+      });
+    }
+  });
+
+  it.each([
+    [
+      'bearer API key',
+      { apiKey: { source: 'admin', authorization_type: 'bearer' } },
+      'Authorization',
+    ],
+    ['basic API key', { apiKey: { source: 'user', authorization_type: 'basic' } }, 'authorization'],
+    [
+      'custom API key header',
+      { apiKey: { source: 'admin', authorization_type: 'custom', custom_header: 'X-Key' } },
+      'x-key',
+    ],
+    [
+      'default custom API key header',
+      { apiKey: { source: 'user', authorization_type: 'custom' } },
+      'X-Api-Key',
+    ],
+    ['OBO', { obo: { scopes: 'api://mcp/.default' } }, 'Authorization'],
+    ['OAuth', { oauth: { client_id: 'client' } }, 'Authorization'],
+  ])('rejects a header the %s already sends', (_label, auth, name) => {
+    expect(
+      issueCodes({ ...base, ...auth, customHeaders: [{ name, source: 'admin', value: 'v' }] }),
+    ).toEqual([MCPCustomHeaderErrorCodes.AUTH_CONFLICT]);
+  });
+
+  it('allows Authorization when no other mechanism sends it', () => {
+    expect(
+      issueCodes({
+        ...base,
+        apiKey: { source: 'admin', authorization_type: 'custom', custom_header: 'X-Key' },
+        customHeaders: [{ name: 'Authorization', source: 'admin', value: 'Token abc' }],
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['CR/LF', 'value\r\nX-Injected: 1', MCPCustomHeaderErrorCodes.INVALID_VALUE],
+    ['LF', 'value\nmore', MCPCustomHeaderErrorCodes.INVALID_VALUE],
+    ['NUL', 'value\u0000', MCPCustomHeaderErrorCodes.INVALID_VALUE],
+    ['env placeholder', 'Bearer ${JWT_SECRET}', MCPCustomHeaderErrorCodes.PLACEHOLDER_NOT_ALLOWED],
+    [
+      'user placeholder',
+      '{{LIBRECHAT_USER_EMAIL}}',
+      MCPCustomHeaderErrorCodes.PLACEHOLDER_NOT_ALLOWED,
+    ],
+    [
+      'custom var placeholder',
+      '{{MCP_API_KEY}}',
+      MCPCustomHeaderErrorCodes.PLACEHOLDER_NOT_ALLOWED,
+    ],
+  ])('rejects an admin value with %s', (_label, value, code) => {
+    expect(
+      issueCodes({ ...base, customHeaders: [{ name: 'X-Tenant', source: 'admin', value }] }),
+    ).toEqual([code]);
+  });
+
+  it('allows a horizontal tab inside an admin value', () => {
+    expect(
+      issueCodes({
+        ...base,
+        customHeaders: [{ name: 'X-Tenant', source: 'admin', value: 'a\tb' }],
+      }),
+    ).toEqual([]);
+  });
+
+  it('rejects a shared value on a user-sourced header', () => {
+    expect(
+      issueCodes({
+        ...base,
+        customHeaders: [{ name: 'X-Token', source: 'user', value: 'shared' }],
+      }),
+    ).toEqual([MCPCustomHeaderErrorCodes.VALUE_NOT_ALLOWED]);
+  });
+
+  it('caps the header count and value length by default', () => {
+    const tooMany = Array.from({ length: 21 }, (_, index) => ({
+      name: `X-Header-${index}`,
+      source: 'user',
+    }));
+    expect(issueCodes({ ...base, customHeaders: tooMany })).toEqual([
+      MCPCustomHeaderErrorCodes.TOO_MANY,
+    ]);
+    expect(issueCodes({ ...base, customHeaders: tooMany.slice(0, 20) })).toEqual([]);
+
+    const longValue = (length: number) => [
+      { name: 'X-Tenant', source: 'admin', value: 'v'.repeat(length) },
+    ];
+    expect(issueCodes({ ...base, customHeaders: longValue(4097) })).toEqual([
+      MCPCustomHeaderErrorCodes.VALUE_TOO_LONG,
+    ]);
+    expect(issueCodes({ ...base, customHeaders: longValue(4096) })).toEqual([]);
+  });
+
+  it('applies configured limits', () => {
+    const schema = getMCPServerUserInputSchema({ maxCount: 2, maxValueLength: 8 });
+    expect(getMCPServerUserInputSchema({ maxCount: 2, maxValueLength: 8 })).toBe(schema);
+    expect(getMCPServerUserInputSchema()).toBe(MCPServerUserInputSchema);
+
+    const three = ['A', 'B', 'C'].map((name) => ({ name: `X-${name}`, source: 'user' }));
+    expect(issueCodes({ ...base, customHeaders: three }, schema)).toEqual([
+      MCPCustomHeaderErrorCodes.TOO_MANY,
+    ]);
+    expect(
+      issueCodes(
+        { ...base, customHeaders: [{ name: 'X-A', source: 'admin', value: '123456789' }] },
+        schema,
+      ),
+    ).toEqual([MCPCustomHeaderErrorCodes.VALUE_TOO_LONG]);
+
+    const raised = getMCPServerUserInputSchema({ maxCount: 30 });
+    const thirty = Array.from({ length: 30 }, (_, index) => ({
+      name: `X-${index}`,
+      source: 'user',
+    }));
+    expect(issueCodes({ ...base, customHeaders: thirty }, raised)).toEqual([]);
+  });
+
+  it('caps the user prompt title and description', () => {
+    expect(
+      MCPServerUserInputSchema.safeParse({
+        ...base,
+        customHeaders: [{ name: 'X-Token', source: 'user', title: 't'.repeat(129) }],
+      }).success,
+    ).toBe(false);
+    expect(
+      MCPServerUserInputSchema.safeParse({
+        ...base,
+        customHeaders: [{ name: 'X-Token', source: 'user', description: 'd'.repeat(513) }],
+      }).success,
+    ).toBe(false);
+  });
+
+  it.each(['headers', 'requestHeaders'])('rejects a raw %s map from user input', (field) => {
+    const result = MCPServerUserInputSchema.safeParse({
+      ...base,
+      [field]: { 'X-Tenant': 'tenant-1' },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('rejects customHeaders on a WebSocket server', () => {
+    const result = MCPServerUserInputSchema.safeParse({
+      type: 'websocket',
+      url: 'wss://mcp.example.com/ws',
+      customHeaders: [{ name: 'X-Tenant', source: 'admin', value: 'v' }],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('keeps customHeaders on the stored transport schemas', () => {
+    const stored = [
+      { name: 'X-Tenant', source: 'admin', value: 'ciphertext' },
+      {
+        name: 'X-Token',
+        source: 'user',
+        title: 'X-Token',
+        variable: `MCP_HEADER_${'a'.repeat(64)}`,
+      },
+    ];
+    const result = StreamableHTTPOptionsSchema.safeParse({ ...base, customHeaders: stored });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.customHeaders).toEqual(stored);
+    }
   });
 });

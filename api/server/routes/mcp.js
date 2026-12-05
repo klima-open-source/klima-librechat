@@ -1258,7 +1258,13 @@ router.get('/servers', requireJwtAuth, checkMCPUsePermissions, getMCPServersList
  * @param {MCPServerCreateParams} req.body - The MCP server creation parameters.
  * @returns {MCPServer} 201 - Success response - application/json
  */
-router.post('/servers', requireJwtAuth, checkMCPCreate, createMCPServerController);
+router.post(
+  '/servers',
+  requireJwtAuth,
+  configMiddleware,
+  checkMCPCreate,
+  createMCPServerController,
+);
 
 /**
  * Get single MCP server by ID
@@ -1287,6 +1293,7 @@ router.get(
 router.patch(
   '/servers/:serverName',
   requireJwtAuth,
+  configMiddleware,
   checkMCPCreate,
   canAccessMCPServerResource({
     requiredPermission: PermissionBits.EDIT,

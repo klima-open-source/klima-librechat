@@ -1,4 +1,6 @@
-import type { MCPOptions, MCPServerUserInput } from '../mcp';
+import type { MCPOptions, MCPServerUserInput, MCPCustomHeaderView } from '../mcp';
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /**
  * Base MCP Server interface
@@ -46,7 +48,18 @@ export type MCPServerDBObjectResponse = {
   consumeOnly?: boolean;
   /** True when chat request fields are required before the server can connect. */
   requestScoped?: boolean;
-} & MCPOptions;
+  /**
+   * Custom headers, returned only to callers who can edit the server. Never carries values:
+   * `hasValue` says whether a shared (admin) value is stored.
+   */
+  customHeaders?: MCPCustomHeaderView[];
+  /**
+   * Names of headers stored in the raw `headers`/`requestHeaders` maps (set through the API
+   * before `customHeaders` existed). Editors only; the MCP Builder cannot change them, and a
+   * custom header with the same name replaces one.
+   */
+  legacyHeaderNames?: string[];
+} & DistributiveOmit<MCPOptions, 'customHeaders'>;
 
 export type MCPServersListResponse = Record<string, MCPServerDBObjectResponse>;
 

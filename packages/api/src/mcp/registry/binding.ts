@@ -106,3 +106,28 @@ export function requireApiKeyReentryForRebinding(
     throw new MCPApiKeyReentryRequiredError(changedFields);
   }
 }
+
+function destinationBinding(config: MCPOptions): Record<string, string | undefined> {
+  return {
+    url: normalizeUrl(getUrl(config), true),
+    type: normalizeTransport(config.type),
+    proxy: normalizeUrl(getProxy(config), true),
+  };
+}
+
+/** Request-boundary fields that differ between two configs: where custom headers are sent. */
+export function getChangedDestinationFields(
+  existingConfig: MCPOptions,
+  updatedConfig: MCPOptions,
+): string[] {
+  const existing = destinationBinding(existingConfig);
+  const updated = destinationBinding(updatedConfig);
+  return Object.keys(existing).filter((field) => existing[field] !== updated[field]);
+}
+
+/** Binds each user's custom header value to the request destination and the header name,
+ *  so a value saved for one header or endpoint is never sent to another. */
+export function getCustomHeaderVariable(config: MCPOptions, headerName: string): string {
+  const binding = JSON.stringify([destinationBinding(config), headerName.toLowerCase()]);
+  return `MCP_HEADER_${createHash('sha256').update(binding).digest('hex')}`;
+}

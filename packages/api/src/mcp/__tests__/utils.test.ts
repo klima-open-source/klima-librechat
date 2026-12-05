@@ -555,6 +555,88 @@ describe('redactServerSecrets', () => {
   });
 });
 
+describe('redactServerSecrets custom headers', () => {
+  const config = {
+    type: 'streamable-http',
+    url: 'https://mcp.example.com/mcp',
+    source: 'user',
+    dbId: 'db-id',
+    headers: {
+      'X-Legacy': 'legacy-secret',
+      Authorization: `Bearer {{MCP_API_KEY_${'a'.repeat(64)}}}`,
+    },
+    requestHeaders: { 'x-legacy': 'legacy-secret-2', 'X-Request': 'request-secret' },
+    customUserVars: {
+      [`MCP_HEADER_${'b'.repeat(64)}`]: { title: 'Your token', description: 'From the portal' },
+    },
+    customHeaders: [
+      { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-secret', description: 'Tenant' },
+      { name: 'X-Missing', source: 'admin' },
+      {
+        name: 'X-User-Token',
+        source: 'user',
+        title: 'Your token',
+        description: 'From the portal',
+        variable: `MCP_HEADER_${'b'.repeat(64)}`,
+      },
+      { name: 'X-Plain', source: 'user', title: 'X-Plain', sensitive: false },
+    ],
+  } as ParsedServerConfig;
+
+  it('returns names, sources, prompts and hasValue to editors, never values', () => {
+    const redacted = redactServerSecrets(config, { canEdit: true });
+    expect(redacted.customHeaders).toEqual([
+      { name: 'X-Tenant-Id', source: 'admin', description: 'Tenant', hasValue: true },
+      { name: 'X-Missing', source: 'admin', hasValue: false },
+      {
+        name: 'X-User-Token',
+        source: 'user',
+        title: 'Your token',
+        description: 'From the portal',
+        hasValue: false,
+      },
+      { name: 'X-Plain', source: 'user', title: 'X-Plain', sensitive: false, hasValue: false },
+    ]);
+    expect(redacted.legacyHeaderNames).toEqual(['X-Legacy', 'X-Request']);
+    expect(redacted).not.toHaveProperty('headers');
+    expect(redacted).not.toHaveProperty('requestHeaders');
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain('tenant-secret');
+    expect(serialized).not.toContain('legacy-secret');
+    expect(serialized).not.toContain('request-secret');
+    expect(serialized).not.toContain('variable');
+  });
+
+  it('returns nothing about headers to viewers', () => {
+    const redacted = redactServerSecrets(config, { canEdit: false });
+    expect(redacted).not.toHaveProperty('customHeaders');
+    expect(redacted).not.toHaveProperty('legacyHeaderNames');
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain('X-Tenant-Id');
+    expect(serialized).not.toContain('tenant-secret');
+    expect(serialized).not.toContain('X-Legacy');
+    /** Users still see the prompt they must answer. */
+    expect(redacted.customUserVars).toEqual(config.customUserVars);
+  });
+
+  it('applies the editor contract to every server in a list', () => {
+    const result = redactAllServerSecrets(
+      { editable: config, shared: config },
+      { canEditByServer: new Map([['editable', true]]) },
+    );
+    expect(result.editable.customHeaders).toHaveLength(4);
+    expect(result.shared).not.toHaveProperty('customHeaders');
+  });
+
+  it('does not list raw header names of operator-defined servers', () => {
+    const redacted = redactServerSecrets(
+      { ...config, source: 'yaml', dbId: undefined } as ParsedServerConfig,
+      { canEdit: true },
+    );
+    expect(redacted).not.toHaveProperty('legacyHeaderNames');
+  });
+});
+
 describe('redactAllServerSecrets', () => {
   it('should redact secrets from all configs in the map', () => {
     const configs: Record<string, ParsedServerConfig> = {

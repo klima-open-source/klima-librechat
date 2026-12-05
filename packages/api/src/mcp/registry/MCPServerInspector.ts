@@ -16,6 +16,7 @@ import { normalizeJsonSchema, resolveJsonSchemaRefs } from '~/mcp/zod';
 import { isDirectOpenIDBearerRecoveryEnabled } from '~/mcp/openid';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
 import { MCPDomainNotAllowedError } from '~/mcp/errors';
+import { hasUserCustomHeaders } from '~/mcp/headers';
 import { detectOAuthRequirement } from '~/mcp/oauth';
 import { isEnabled } from '~/utils';
 
@@ -89,6 +90,8 @@ export class MCPServerInspector {
       // user-provided API key is supplied per-user at connect time; an unauthenticated
       // probe here would 401 against a bearer server and fail inspection
       this.config.apiKey?.source !== 'user' &&
+      // the same holds for custom headers whose value each user enters
+      !hasUserCustomHeaders(this.config) &&
       !hasRuntimeContextPlaceholders(catalogConfig) &&
       !this.config.obo
     ) {

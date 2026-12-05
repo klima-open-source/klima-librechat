@@ -1,8 +1,20 @@
 import { useEffect, useMemo, useCallback, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useToastContext } from '@librechat/client';
+import { Permissions, PermissionTypes } from 'librechat-data-provider';
 import type { MCPServerCreateParams, TokenExchangeMethodEnum } from 'librechat-data-provider';
+import type { UseFormReturn } from 'react-hook-form';
+import type { CustomHeaderFormValue } from '../utils/headers';
 import type { MCPServerDefinition } from '~/hooks';
+import {
+  toCustomHeaderRows,
+  getCustomHeaderIssues,
+  toCustomHeadersPayload,
+  getCustomHeaderContext,
+  getCustomHeaderValueError,
+  getCustomHeaderErrorMessage,
+  CustomHeaderResponseErrorCodes,
+} from '../utils/headers';
 import {
   useCreateMCPServerMutation,
   useUpdateMCPServerMutation,
@@ -10,8 +22,8 @@ import {
 } from '~/data-provider/MCP';
 import { extractServerNameFromUrl, isValidUrl, normalizeUrl } from '../utils/urlUtils';
 import { getMCPServerErrorMessage } from '../utils/error';
+import { useLocalize, useHasAccess } from '~/hooks';
 import { getOAuthConfig } from '../utils/oauth';
-import { useLocalize } from '~/hooks';
 
 // Auth type enum
 export enum AuthTypeEnum {
@@ -53,6 +65,8 @@ export interface MCPServerFormData {
   url: string;
   type: 'streamable-http' | 'sse';
   auth: AuthConfig;
+  /** SSE / Streamable HTTP headers; see `MCPCustomHeaderInput`. */
+  customHeaders: CustomHeaderFormValue[];
   trust: boolean;
 }
 
@@ -77,6 +91,14 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
 
   // Check if editing existing server
   const isEditMode = !!server;
+
+  const canConfigureObo = useHasAccess({
+    permissionType: PermissionTypes.MCP_SERVERS,
+    permission: Permissions.CONFIGURE_OBO,
+  });
+
+  /** What the edited server stores for its custom headers: names, never values. */
+  const headerContext = useMemo(() => getCustomHeaderContext(server?.config), [server]);
 
   // Default form values
   const defaultValues = useMemo<MCPServerFormData>(() => {
@@ -115,6 +137,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
           obo_scopes: 'obo' in server.config && server.config.obo ? server.config.obo.scopes : '',
           server_id: server.serverName,
         },
+        customHeaders: toCustomHeaderRows(server.config),
         trust: true, // Pre-checked for existing servers
       };
     }
@@ -139,6 +162,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         oauth_token_exchange_method: undefined,
         obo_scopes: '',
       },
+      customHeaders: [],
       trust: false,
     };
   }, [server]);
@@ -219,6 +243,15 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         config.obo = { scopes: formData.auth.obo_scopes };
       }
 
+      /** Omitting the list keeps the stored one: done when there is nothing to declare, and
+       *  on an OBO server the caller may not reconfigure (the section is read-only there). */
+      const isOboLocked =
+        isEditMode && formData.auth.auth_type === AuthTypeEnum.OBO && !canConfigureObo;
+      const headerRows = formData.customHeaders ?? [];
+      if (!isOboLocked && (headerRows.length > 0 || headerContext.hasStoredList)) {
+        config.customHeaders = toCustomHeadersPayload(headerRows);
+      }
+
       const params: MCPServerCreateParams = { config };
 
       const result = server
@@ -239,8 +272,12 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
 
       if (error && typeof error === 'object' && 'response' in error) {
         const axiosError = error as { response?: { data?: { error?: string } } };
-        const errorCode = axiosError.response?.data?.error;
-        if (errorCode) {
+        const data = axiosError.response?.data;
+        const headerErrorMessage = applyCustomHeaderErrors(data, methods, localize);
+        const errorCode = data?.error;
+        if (headerErrorMessage) {
+          errorMessage = headerErrorMessage;
+        } else if (errorCode) {
           errorMessage = getMCPServerErrorMessage(errorCode, localize);
         }
       } else if (error instanceof Error) {
@@ -302,5 +339,71 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
     handleDelete,
     resetForm,
     server,
+    headerContext,
   };
+}
+
+type Localize = ReturnType<typeof useLocalize>;
+
+/**
+ * Puts the backend's custom header errors on the rows they name and focuses the first one.
+ * Returns the toast copy, or null when the response is not about custom headers.
+ */
+function applyCustomHeaderErrors(
+  data: unknown,
+  methods: UseFormReturn<MCPServerFormData>,
+  localize: Localize,
+): string | null {
+  const rows = methods.getValues('customHeaders') ?? [];
+
+  const valueError = getCustomHeaderValueError(data);
+  if (valueError) {
+    const names = new Set(valueError.headerNames.map((name) => name.toLowerCase()));
+    const isReentry = valueError.code === CustomHeaderResponseErrorCodes.REENTRY_REQUIRED;
+    let firstIndex: number | undefined;
+    rows.forEach((row, index) => {
+      if (row.source !== 'admin' || !names.has(row.name.trim().toLowerCase())) {
+        return;
+      }
+      firstIndex ??= index;
+      methods.setError(`customHeaders.${index}.value`, {
+        type: 'server',
+        message: getCustomHeaderErrorMessage(valueError.code, localize, row.name),
+      });
+    });
+    if (firstIndex !== undefined) {
+      methods.setFocus(`customHeaders.${firstIndex}.value`);
+    }
+    return localize(
+      isReentry
+        ? 'com_ui_mcp_custom_header_reentry_required'
+        : 'com_ui_mcp_custom_header_value_required',
+      { 0: valueError.headerNames.join(', ') },
+    );
+  }
+
+  const issues = getCustomHeaderIssues(data);
+  if (issues.length === 0) {
+    return null;
+  }
+  let focused = false;
+  for (const issue of issues) {
+    if (issue.index === undefined || !rows[issue.index]) {
+      methods.setError('root.customHeaders', {
+        type: 'server',
+        message: getCustomHeaderErrorMessage(issue.code, localize),
+      });
+      continue;
+    }
+    const path = `customHeaders.${issue.index}.${issue.field}` as const;
+    methods.setError(path, {
+      type: 'server',
+      message: getCustomHeaderErrorMessage(issue.code, localize, rows[issue.index].name.trim()),
+    });
+    if (!focused) {
+      methods.setFocus(path);
+      focused = true;
+    }
+  }
+  return localize('com_ui_mcp_custom_headers_invalid');
 }

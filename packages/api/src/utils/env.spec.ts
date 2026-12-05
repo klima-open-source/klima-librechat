@@ -2656,3 +2656,71 @@ describe('processMCPEnv OpenID re-authentication signalling', () => {
     }
   });
 });
+
+describe('processMCPEnv custom headers', () => {
+  const userVariable = `MCP_HEADER_${'c'.repeat(64)}`;
+  const dbOptions = {
+    type: 'streamable-http',
+    url: 'https://api.example.com/mcp',
+    dbId: 'db-id',
+    source: 'user',
+    headers: { 'X-Env': '${TEST_API_KEY}', 'x-tenant-id': 'legacy-tenant' },
+    customUserVars: { [userVariable]: { title: 'Token', description: '' } },
+    customHeaders: [
+      { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-1' },
+      { name: 'X-User-Token', source: 'user', title: 'Token', variable: userVariable },
+      { name: 'X-Undeclared', source: 'user', variable: `MCP_HEADER_${'d'.repeat(64)}` },
+      { name: 'X-Unreadable', source: 'admin' },
+    ],
+  } as MCPOptions & { dbId: string; source: 'user' };
+
+  beforeEach(() => {
+    process.env.TEST_API_KEY = 'env-secret';
+  });
+
+  afterEach(() => {
+    delete process.env.TEST_API_KEY;
+  });
+
+  it('sends shared and per-user values of a DB server without expanding env placeholders', () => {
+    const result = processMCPEnv({
+      options: dbOptions,
+      customUserVars: { [userVariable]: 'user-token-1', OTHER: 'not-declared' },
+    }) as MCPOptions & { headers?: Record<string, string> };
+
+    expect(result.headers).toEqual({
+      'X-Env': '${TEST_API_KEY}',
+      'X-Tenant-Id': 'tenant-1',
+      'X-User-Token': 'user-token-1',
+    });
+    expect(result).not.toHaveProperty('customHeaders');
+    expect(JSON.stringify(result)).not.toContain('env-secret');
+  });
+
+  it('leaves the declared placeholder unresolved while the user has no value', () => {
+    const result = processMCPEnv({ options: dbOptions }) as MCPOptions & {
+      headers?: Record<string, string>;
+    };
+    expect(result.headers?.['X-User-Token']).toBe(`{{${userVariable}}}`);
+    expect(result.headers).not.toHaveProperty('X-Undeclared');
+    expect(result.headers).not.toHaveProperty('X-Unreadable');
+  });
+
+  it('lets the API key header win over a custom header and keeps configs without any', () => {
+    const result = processMCPEnv({
+      options: {
+        type: 'sse',
+        url: 'https://api.example.com/sse',
+        dbId: 'db-id',
+        apiKey: { source: 'admin', authorization_type: 'custom', custom_header: 'X-Key', key: 'k' },
+        customHeaders: [{ name: 'X-Tenant-Id', source: 'admin', value: 'tenant-1' }],
+      } as MCPOptions & { dbId: string },
+    }) as MCPOptions & { headers?: Record<string, string> };
+    expect(result.headers).toEqual({ 'X-Tenant-Id': 'tenant-1', 'X-Key': 'k' });
+
+    const plain = processMCPEnv({
+      options: { type: 'sse', url: 'https://api.example.com/sse', dbId: 'db-id' } as MCPOptions,
+    });
+    expect(plain).not.toHaveProperty('headers');
+  });
+});

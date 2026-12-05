@@ -7,9 +7,17 @@ import {
   PermissionBits,
 } from 'librechat-data-provider';
 import type { AllMethods, MCPServerDocument, IAgent } from '@librechat/data-schemas';
+import type { MCPCustomHeader } from 'librechat-data-provider';
 import type { IServerConfigsRepositoryInterface } from '~/mcp/registry/ServerConfigsRepositoryInterface';
 import type { ParsedServerConfig, AddServerResult } from '~/mcp/types';
 import type { ResolvedPrincipal } from '~/types/principal';
+import {
+  withCustomHeaders,
+  withRetainedValues,
+  resolveCustomHeaderUpdate,
+  withoutShadowedRawHeaders,
+  applyCustomHeaderVariables,
+} from '~/mcp/registry/headers';
 import { getUserApiKeyVariable, requireApiKeyReentryForRebinding } from '~/mcp/registry/binding';
 import { normalizeLegacyHeaderMaps } from '~/mcp/registry/compat';
 import { MCPOAuthSecretReentryRequiredError } from '~/mcp/errors';
@@ -34,6 +42,8 @@ const DANGEROUS_CREDENTIAL_PATTERNS = [
 const BLOCKED_USER_OAUTH_ENDPOINT_PARAMS = ['audience', 'resource'] as const;
 
 type OAuthConfig = NonNullable<ParsedServerConfig['oauth']>;
+
+type CustomHeaderConfig = ParsedServerConfig & { customHeaders?: MCPCustomHeader[] };
 
 /**
  * Sanitizes headers by removing dangerous credential placeholders.
@@ -306,9 +316,10 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     }
 
     const sanitizedConfig = sanitizeUserManagedOAuthConfig(sanitizeConfigHeaderMaps(config));
+    const { config: headerConfig } = this.prepareCustomHeaders(sanitizedConfig);
 
     /** Transformed user-provided API key config (adds customUserVars and headers) */
-    const transformedConfig = this.transformUserApiKeyConfig(sanitizedConfig);
+    const transformedConfig = this.transformUserApiKeyConfig(headerConfig);
     /** Encrypted config before storing in database */
     const encryptedConfig = await this.encryptConfig(transformedConfig);
     const createdServer = await this._dbMethods.createMCPServer({
@@ -353,9 +364,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       requireApiKeyReentryForRebinding(existingServer.config, config);
     }
 
-    let configToSave: ParsedServerConfig = sanitizeUserManagedOAuthConfig(
-      sanitizeConfigHeaderMaps(config),
+    const prepared = this.prepareCustomHeaders(
+      sanitizeUserManagedOAuthConfig(sanitizeConfigHeaderMaps(config)),
+      existingServer?.config,
     );
+    let configToSave: ParsedServerConfig = prepared.config;
 
     const existingOAuth = existingServer?.config?.oauth;
     const existingOAuthSecret = existingOAuth?.client_secret;
@@ -377,6 +390,15 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
 
     /** Encrypted config before storing in database */
     configToSave = await this.encryptConfig(configToSave);
+
+    /** Stored ciphertext of shared header values submitted without a value */
+    const encryptedHeaders = (configToSave as CustomHeaderConfig).customHeaders;
+    if (encryptedHeaders) {
+      configToSave = withCustomHeaders(
+        configToSave,
+        withRetainedValues(encryptedHeaders, prepared.retained),
+      );
+    }
 
     if (preservesOAuthSecret && existingOAuthSecret && configToSave.oauth) {
       configToSave = {
@@ -652,6 +674,20 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
   }
 
   /**
+   * Merges submitted custom headers with the stored ones, drops raw header entries they
+   * replace, and generates per-user prompts for user-sourced headers. Retained admin
+   * values are returned separately (stored ciphertext) so they are not encrypted twice.
+   */
+  private prepareCustomHeaders(
+    config: ParsedServerConfig,
+    existingConfig?: ParsedServerConfig,
+  ): { config: ParsedServerConfig; retained: Map<string, string> } {
+    const { customHeaders, retained } = resolveCustomHeaderUpdate(config, existingConfig);
+    const merged = withoutShadowedRawHeaders(withCustomHeaders(config, customHeaders));
+    return { config: applyCustomHeaderVariables(merged), retained };
+  }
+
+  /**
    * Transforms user-provided API key config by auto-generating customUserVars and headers.
    * This is a config transformation, not encryption.
    * @param config - The server config to transform
@@ -717,8 +753,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
 
   /**
    * Encrypts sensitive fields in config before database storage.
-   * Encrypts oauth.client_secret and apiKey.key (when source === 'admin').
-   * Throws on failure to prevent storing plaintext secrets.
+   * Encrypts oauth.client_secret, apiKey.key (when source === 'admin') and shared
+   * custom header values. Throws on failure to prevent storing plaintext secrets.
    */
   private async encryptConfig(config: ParsedServerConfig): Promise<ParsedServerConfig> {
     let result = { ...config };
@@ -750,12 +786,33 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       }
     }
 
+    const customHeaders = (result as CustomHeaderConfig).customHeaders;
+    if (customHeaders?.some((header) => header.source === 'admin' && header.value)) {
+      try {
+        const encrypted = await Promise.all(
+          customHeaders.map(async (header) =>
+            header.source === 'admin' && header.value
+              ? { ...header, value: await encryptV2(header.value) }
+              : header,
+          ),
+        );
+        result = withCustomHeaders(result, encrypted);
+      } catch (error) {
+        logger.error(
+          '[ServerConfigsDB.encryptConfig] Failed to encrypt custom header values',
+          error,
+        );
+        throw new Error('Failed to encrypt MCP server configuration');
+      }
+    }
+
     return result;
   }
 
   /**
    * Decrypts sensitive fields in config after database retrieval.
-   * Decrypts oauth.client_secret and apiKey.key (when source === 'admin').
+   * Decrypts oauth.client_secret, apiKey.key (when source === 'admin') and shared
+   * custom header values.
    * Returns config without secret on failure (graceful degradation).
    */
   private async decryptConfig(config: ParsedServerConfig): Promise<ParsedServerConfig> {
@@ -800,6 +857,28 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
           oauth: oauthWithoutSecret,
         };
       }
+    }
+
+    const customHeaders = (result as CustomHeaderConfig).customHeaders;
+    if (customHeaders?.some((header) => header.source === 'admin' && header.value)) {
+      const decrypted = await Promise.all(
+        customHeaders.map(async (header): Promise<MCPCustomHeader> => {
+          if (header.source !== 'admin' || !header.value) {
+            return header;
+          }
+          try {
+            return { ...header, value: await decryptV2(header.value) };
+          } catch (error) {
+            logger.warn(
+              `[ServerConfigsDB.decryptConfig] Failed to decrypt the value of custom header "${header.name}", returning it without a value`,
+              error,
+            );
+            const { value: _removed, ...headerWithoutValue } = header;
+            return headerWithoutValue;
+          }
+        }),
+      );
+      result = withCustomHeaders(result, decrypted);
     }
 
     return result;

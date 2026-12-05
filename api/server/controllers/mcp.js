@@ -31,7 +31,7 @@ const {
   PermissionBits,
   PermissionTypes,
   MCP_USER_INPUT_FIELDS,
-  MCPServerUserInputSchema,
+  getMCPServerUserInputSchema,
 } = require('librechat-data-provider');
 const {
   resolveConfigServers,
@@ -386,6 +386,7 @@ const OBO_USER_EDITABLE_FIELDS = new Set(['title', 'description', 'iconPath']);
  * `MCP_USER_INPUT_FIELDS` (schema-derived from `MCPServerUserInputSchema`),
  * so new fields on the schema are picked up automatically and stay locked
  * by default until added to the allowlist above.
+ * An omitted `customHeaders` means "keep the stored list", so it is not a change.
  */
 function violatesOboLockdown(existingConfig, newConfig) {
   for (const field of MCP_USER_INPUT_FIELDS) {
@@ -393,6 +394,7 @@ function violatesOboLockdown(existingConfig, newConfig) {
     const existing = existingConfig?.[field];
     const next = newConfig?.[field];
     if (existing === undefined && next === undefined) continue;
+    if (field === 'customHeaders' && next === undefined) continue;
     if (JSON.stringify(existing) !== JSON.stringify(next)) {
       return true;
     }
@@ -419,7 +421,9 @@ const createMCPServerController = async (req, res) => {
     const userId = req.user?.id;
     const { config } = req.body;
 
-    const validation = MCPServerUserInputSchema.safeParse(config);
+    const validation = getMCPServerUserInputSchema(
+      req.config?.mcpSettings?.customHeaders,
+    ).safeParse(config);
     if (!validation.success) {
       return res.status(400).json({
         message: 'Invalid configuration',
@@ -511,7 +515,9 @@ const updateMCPServerController = async (req, res) => {
     const { serverName } = req.params;
     const { config } = req.body;
 
-    const validation = MCPServerUserInputSchema.safeParse(config);
+    const validation = getMCPServerUserInputSchema(
+      req.config?.mcpSettings?.customHeaders,
+    ).safeParse(config);
     if (!validation.success) {
       return res.status(400).json({
         message: 'Invalid configuration',

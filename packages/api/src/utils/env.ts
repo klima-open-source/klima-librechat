@@ -14,7 +14,7 @@ import {
   isOpenIDExchangedTokenSource,
   resolveOpenIDExchangedTokenPlaceholder,
 } from '~/mcp/exchanged';
-import { getAdminApiKeyHeader } from '~/mcp/headers';
+import { getAdminApiKeyHeader, getCustomHeaderMap } from '~/mcp/headers';
 
 /**
  * Provenance marker for MCP servers contributed by an Agent Plugins package.
@@ -442,6 +442,25 @@ export function processMCPEnv(params: {
 
   const exchangedTokenAllowed = !dbSourced && isOpenIDExchangedTokenSource(options);
   const newObj: MCPOptions = structuredClone(options);
+
+  /** Custom headers join the header map here and leave the resolved config: shared values
+   *  replace a same-named raw header (case-insensitive), user values resolve below through
+   *  their declared `{{variable}}`, exactly like the per-user API key. */
+  if ('customHeaders' in newObj) {
+    const customHeaderMap = getCustomHeaderMap(newObj);
+    delete newObj.customHeaders;
+    const customNames = new Set(Object.keys(customHeaderMap).map((name) => name.toLowerCase()));
+    if (customNames.size > 0) {
+      const objWithHeaders = newObj as { headers?: Record<string, string> };
+      const headers: Record<string, string> = {};
+      for (const [name, value] of Object.entries(objWithHeaders.headers ?? {})) {
+        if (!customNames.has(name.toLowerCase())) {
+          headers[name] = value;
+        }
+      }
+      objWithHeaders.headers = { ...headers, ...customHeaderMap };
+    }
+  }
 
   const adminHeader = getAdminApiKeyHeader(newObj.apiKey);
   if (adminHeader) {

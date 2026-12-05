@@ -3160,6 +3160,13 @@ export const configSchema = z.object({
     .object({
       allowedDomains: z.array(z.string()).optional(),
       allowedAddresses: allowedAddressesSchema,
+      /** Limits on the custom headers MCP Builder servers declare; omitted values keep the defaults (20 headers, 4096-character shared values). */
+      customHeaders: z
+        .object({
+          maxCount: z.number().int().positive().max(100).optional(),
+          maxValueLength: z.number().int().positive().max(16_384).optional(),
+        })
+        .optional(),
       catalogRecovery: z
         .object({
           discoveryBackoffMs: z

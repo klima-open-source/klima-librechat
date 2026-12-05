@@ -434,6 +434,26 @@ describe('MCPServerInspector', () => {
       expect(result.apiKey?.source).toBe('user');
     });
 
+    it('skips probing when a custom header needs a per-user value', async () => {
+      const rawConfig = {
+        type: 'streamable-http',
+        url: 'https://api.example.com/mcp',
+        customHeaders: [
+          { name: 'X-Tenant-Id', source: 'admin', value: 'tenant' },
+          { name: 'X-User-Token', source: 'user' },
+        ],
+      } as t.MCPOptions;
+      mockDetectOAuthRequirement.mockResolvedValue({
+        requiresOAuth: false,
+        method: 'no-metadata-found',
+      });
+
+      const result = await MCPServerInspector.inspect('test_server', rawConfig);
+
+      expect(MCPConnectionFactory.create).not.toHaveBeenCalled();
+      expect(result.requiresOAuth).toBe(false);
+    });
+
     it('should honor an explicit oauth block even when a user apiKey is present', async () => {
       const rawConfig: t.MCPOptions = {
         type: 'sse',

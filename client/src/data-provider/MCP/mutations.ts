@@ -97,6 +97,9 @@ export const useUpdateMCPServerMutation = (options?: {
         }
 
         queryClient.setQueryData([QueryKeys.mcpServer, variables.serverName], updatedServer);
+        /** The PATCH response omits server-generated fields such as the `customUserVars`
+         *  behind user-entered custom headers, so both caches must refetch. */
+        queryClient.invalidateQueries([QueryKeys.mcpServer, variables.serverName]);
         queryClient.invalidateQueries([QueryKeys.mcpServers]);
         queryClient.invalidateQueries([QueryKeys.mcpTools]);
         queryClient.invalidateQueries([QueryKeys.mcpAuthValues]);

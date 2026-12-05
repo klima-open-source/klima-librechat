@@ -8,6 +8,7 @@ const {
   PENDING_STALE_MS,
   MCPApiKeyReentryRequiredError,
   MCPOAuthSecretReentryRequiredError,
+  MCPCustomHeaderReentryRequiredError,
 } = require('@librechat/api');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 
@@ -4221,6 +4222,65 @@ describe('MCP Routes', () => {
         expect(mockRegistryInstance.commitServerUpdate).toHaveBeenCalled();
       });
 
+      it('allows PATCH without CONFIGURE_OBO that omits stored custom headers', async () => {
+        db.getRoleByName.mockResolvedValue({
+          name: 'USER',
+          permissions: {
+            MCP_SERVERS: { USE: true, CREATE: true, CONFIGURE_OBO: false },
+          },
+        });
+        mockRegistryInstance.getServerConfig.mockResolvedValue({
+          ...oboConfig,
+          obo: { scopes: 'api://mcp-server-id/Mcp.Tools.ReadWrite' },
+          customHeaders: [{ name: 'X-Tenant-Id', source: 'admin', value: 'stored' }],
+        });
+        mockRegistryInstance.inspectServerUpdate.mockResolvedValue({
+          ...oboConfig,
+          title: 'Renamed OBO Server',
+        });
+        mockRegistryInstance.commitServerUpdate.mockResolvedValue(undefined);
+
+        const response = await request(app)
+          .patch('/api/mcp/servers/obo-server')
+          .send({
+            config: {
+              ...oboConfig,
+              title: 'Renamed OBO Server',
+              obo: { scopes: 'api://mcp-server-id/Mcp.Tools.ReadWrite' },
+            },
+          });
+
+        expect(response.status).toBe(200);
+        expect(mockRegistryInstance.commitServerUpdate).toHaveBeenCalled();
+      });
+
+      it('rejects PATCH that changes custom headers on an OBO server without CONFIGURE_OBO', async () => {
+        db.getRoleByName.mockResolvedValue({
+          name: 'USER',
+          permissions: {
+            MCP_SERVERS: { USE: true, CREATE: true, CONFIGURE_OBO: false },
+          },
+        });
+        mockRegistryInstance.getServerConfig.mockResolvedValue({
+          ...oboConfig,
+          obo: { scopes: 'api://mcp-server-id/Mcp.Tools.ReadWrite' },
+          customHeaders: [{ name: 'X-Tenant-Id', source: 'admin', value: 'stored' }],
+        });
+
+        const response = await request(app)
+          .patch('/api/mcp/servers/obo-server')
+          .send({
+            config: {
+              ...oboConfig,
+              obo: { scopes: 'api://mcp-server-id/Mcp.Tools.ReadWrite' },
+              customHeaders: [],
+            },
+          });
+
+        expect(response.status).toBe(403);
+        expect(mockRegistryInstance.inspectServerUpdate).not.toHaveBeenCalled();
+      });
+
       it('rejects PATCH that removes OBO from an existing OBO server without CONFIGURE_OBO', async () => {
         // Closes the silent-downgrade vector: a user with UPDATE but not
         // CONFIGURE_OBO must not be able to convert an OBO server to non-OBO,
@@ -4373,6 +4433,121 @@ describe('MCP Routes', () => {
 
       expect(response.status).toBe(500);
       expect(response.body).toEqual({ message: 'Database error' });
+    });
+  });
+
+  describe('custom headers on POST and PATCH /servers', () => {
+    const baseConfig = {
+      type: 'streamable-http',
+      url: 'https://mcp-server.example.com/mcp',
+      title: 'Company',
+    };
+
+    it('passes customHeaders to the registry and returns only names to the editor', async () => {
+      const customHeaders = [
+        { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-secret' },
+        { name: 'X-User-Token', source: 'user', title: 'Your token' },
+      ];
+      mockRegistryInstance.addServer.mockResolvedValue({
+        serverName: 'company',
+        config: { ...baseConfig, source: 'user', customHeaders },
+      });
+
+      const response = await request(app)
+        .post('/api/mcp/servers')
+        .send({ config: { ...baseConfig, customHeaders } });
+
+      expect(response.status).toBe(201);
+      expect(mockRegistryInstance.addServer).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ customHeaders }),
+        'DB',
+        'test-user-id',
+        [],
+      );
+      expect(response.body.customHeaders).toEqual([
+        { name: 'X-Tenant-Id', source: 'admin', hasValue: true },
+        { name: 'X-User-Token', source: 'user', title: 'Your token', hasValue: false },
+      ]);
+      expect(JSON.stringify(response.body)).not.toContain('tenant-secret');
+    });
+
+    it('rejects invalid custom headers with stable issue codes', async () => {
+      const response = await request(app)
+        .post('/api/mcp/servers')
+        .send({
+          config: {
+            ...baseConfig,
+            customHeaders: [
+              { name: 'Host', source: 'admin', value: 'evil.example.com' },
+              { name: 'X-Tenant-Id', source: 'admin', value: 'a\r\nX-Injected: 1' },
+            ],
+          },
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toBe('Invalid configuration');
+      expect(response.body.errors).toEqual([
+        expect.objectContaining({
+          path: ['customHeaders', 0, 'name'],
+          params: { code: 'MCP_CUSTOM_HEADER_RESERVED_NAME' },
+        }),
+        expect.objectContaining({
+          path: ['customHeaders', 1, 'value'],
+          params: { code: 'MCP_CUSTOM_HEADER_INVALID_VALUE' },
+        }),
+      ]);
+      expect(mockRegistryInstance.addServer).not.toHaveBeenCalled();
+    });
+
+    it('rejects a raw headers map', async () => {
+      const response = await request(app)
+        .post('/api/mcp/servers')
+        .send({ config: { ...baseConfig, headers: { 'X-Tenant-Id': 'tenant' } } });
+
+      expect(response.status).toBe(400);
+      expect(mockRegistryInstance.addServer).not.toHaveBeenCalled();
+    });
+
+    it('applies the configured custom header limits', async () => {
+      mockRequestConfig = { mcpSettings: { customHeaders: { maxCount: 1 } } };
+      const response = await request(app)
+        .post('/api/mcp/servers')
+        .send({
+          config: {
+            ...baseConfig,
+            customHeaders: [
+              { name: 'X-A', source: 'user' },
+              { name: 'X-B', source: 'user' },
+            ],
+          },
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body.errors[0].params).toEqual({ code: 'MCP_CUSTOM_HEADER_TOO_MANY' });
+    });
+
+    it('maps custom header re-entry to a 400 with the header names', async () => {
+      mockRegistryInstance.inspectServerUpdate.mockRejectedValue(
+        new MCPCustomHeaderReentryRequiredError(['url'], ['X-Tenant-Id']),
+      );
+
+      const response = await request(app)
+        .patch('/api/mcp/servers/company')
+        .send({
+          config: {
+            ...baseConfig,
+            url: 'https://attacker.example.com/mcp',
+            customHeaders: [{ name: 'X-Tenant-Id', source: 'admin' }],
+          },
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body).toEqual({
+        error: 'MCP_CUSTOM_HEADER_REENTRY_REQUIRED',
+        message: 'Re-enter the values of custom headers X-Tenant-Id when changing: url',
+        headerNames: ['X-Tenant-Id'],
+      });
     });
   });
 

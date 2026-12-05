@@ -869,6 +869,126 @@ describe('MCPServersRegistry', () => {
     });
   });
 
+  describe('custom header updates', () => {
+    const generatedApiKeyVariable = `MCP_API_KEY_${'a'.repeat(64)}`;
+    const existingConfig = {
+      type: 'streamable-http',
+      url: 'https://mcp.example.com/mcp',
+      title: 'Company',
+      source: 'user',
+      dbId: 'db-id',
+      headers: {
+        'X-Legacy': 'legacy-value',
+        Authorization: `Bearer {{${generatedApiKeyVariable}}}`,
+      },
+      customHeaders: [
+        { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-secret' },
+        { name: 'X-User-Token', source: 'user', title: 'X-User-Token' },
+      ],
+    } as t.ParsedServerConfig;
+    const uiUpdate = {
+      type: 'streamable-http',
+      url: 'https://mcp.example.com/mcp',
+      title: 'Company',
+      customHeaders: [
+        { name: 'X-Tenant-Id', source: 'admin' },
+        { name: 'X-User-Token', source: 'user' },
+      ],
+    } as t.MCPOptions;
+
+    beforeEach(() => {
+      jest.spyOn(registry['dbConfigsRepo'], 'get').mockResolvedValue(existingConfig);
+      jest.mocked(MCPServerInspector.inspect).mockClear();
+    });
+
+    function inspectedConfig(): t.ParsedServerConfig & { headers?: Record<string, string> } {
+      return jest.mocked(MCPServerInspector.inspect).mock.calls[0][1] as t.ParsedServerConfig & {
+        headers?: Record<string, string>;
+      };
+    }
+
+    it('inspects with kept shared values and keeps raw headers a UI edit cannot carry', async () => {
+      const parsed = await registry.inspectServerUpdate('company', uiUpdate, 'DB', 'editor');
+
+      const inspected = inspectedConfig();
+      expect(inspected).toMatchObject({
+        customHeaders: [
+          { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-secret' },
+          { name: 'X-User-Token', source: 'user' },
+        ],
+        /** The generated API key header is derived again from `apiKey`, never carried. */
+        headers: { 'X-Legacy': 'legacy-value' },
+      });
+      expect(parsed).toMatchObject({ headers: { 'X-Legacy': 'legacy-value' } });
+    });
+
+    it('keeps the stored list when the update omits customHeaders', async () => {
+      const { customHeaders: _omitted, ...withoutHeaders } = uiUpdate as t.MCPOptions & {
+        customHeaders?: unknown;
+      };
+      await registry.inspectServerUpdate('company', withoutHeaders as t.MCPOptions, 'DB', 'editor');
+      expect(inspectedConfig()).toMatchObject({
+        customHeaders: [
+          { name: 'X-Tenant-Id', source: 'admin', value: 'tenant-secret' },
+          { name: 'X-User-Token', source: 'user' },
+        ],
+      });
+    });
+
+    it('rejects a destination change that keeps a stored value before connecting', async () => {
+      await expect(
+        registry.inspectServerUpdate(
+          'company',
+          { ...uiUpdate, url: 'https://attacker.example.com/mcp' } as t.MCPOptions,
+          'DB',
+          'editor',
+        ),
+      ).rejects.toMatchObject({
+        code: 'MCP_CUSTOM_HEADER_REENTRY_REQUIRED',
+        changedFields: ['url'],
+        headerNames: ['X-Tenant-Id'],
+      });
+      expect(MCPServerInspector.inspect).not.toHaveBeenCalled();
+    });
+
+    it('drops raw headers once the destination changes with re-entered values', async () => {
+      await registry.inspectServerUpdate(
+        'company',
+        {
+          ...uiUpdate,
+          url: 'https://new.example.com/mcp',
+          customHeaders: [{ name: 'X-Tenant-Id', source: 'admin', value: 'tenant-2' }],
+        } as t.MCPOptions,
+        'DB',
+        'editor',
+      );
+      const inspected = inspectedConfig();
+      expect(inspected.headers).toBeUndefined();
+      expect(inspected).toMatchObject({
+        customHeaders: [{ name: 'X-Tenant-Id', source: 'admin', value: 'tenant-2' }],
+      });
+    });
+
+    it('requires a value for a new shared header before connecting', async () => {
+      await expect(
+        registry.addServer(
+          'temp',
+          {
+            type: 'streamable-http',
+            url: 'https://mcp.example.com/mcp',
+            customHeaders: [{ name: 'X-Tenant-Id', source: 'admin' }],
+          } as t.MCPOptions,
+          'DB',
+          'editor',
+        ),
+      ).rejects.toMatchObject({
+        code: 'MCP_CUSTOM_HEADER_VALUE_REQUIRED',
+        headerNames: ['X-Tenant-Id'],
+      });
+      expect(MCPServerInspector.inspect).not.toHaveBeenCalled();
+    });
+  });
+
   describe('reinspectServer', () => {
     const stubOptions: t.MCPOptions = {
       type: 'streamable-http',

@@ -27,6 +27,8 @@ export const MCPErrorCodes = {
   INSPECTION_FAILED: 'MCP_INSPECTION_FAILED',
   OAUTH_SECRET_REENTRY_REQUIRED: 'MCP_OAUTH_SECRET_REENTRY_REQUIRED',
   API_KEY_REENTRY_REQUIRED: 'MCP_API_KEY_REENTRY_REQUIRED',
+  CUSTOM_HEADER_REENTRY_REQUIRED: 'MCP_CUSTOM_HEADER_REENTRY_REQUIRED',
+  CUSTOM_HEADER_VALUE_REQUIRED: 'MCP_CUSTOM_HEADER_VALUE_REQUIRED',
   AUTHENTICATION_REJECTED: 'MCP_AUTHENTICATION_REJECTED',
   AUTHENTICATION_REFRESH_FAILED: 'MCP_AUTHENTICATION_REFRESH_FAILED',
 } as const;
@@ -347,6 +349,44 @@ export class MCPApiKeyReentryRequiredError extends Error {
   }
 }
 
+/** Raised when an update keeps stored shared custom header values while changing where they are sent. */
+export class MCPCustomHeaderReentryRequiredError extends Error {
+  public readonly code: 'MCP_CUSTOM_HEADER_REENTRY_REQUIRED' =
+    MCPErrorCodes.CUSTOM_HEADER_REENTRY_REQUIRED;
+
+  public readonly statusCode = 400;
+  public readonly changedFields: readonly string[];
+  /** Names (never values) of the headers whose shared value must be entered again. */
+  public readonly headerNames: readonly string[];
+
+  constructor(changedFields: readonly string[], headerNames: readonly string[]) {
+    super(
+      `Re-enter the values of custom headers ${headerNames.join(', ')} when changing: ${changedFields.join(', ')}`,
+    );
+    this.name = 'MCPCustomHeaderReentryRequiredError';
+    this.changedFields = changedFields;
+    this.headerNames = headerNames;
+    Object.setPrototypeOf(this, MCPCustomHeaderReentryRequiredError.prototype);
+  }
+}
+
+/** Raised when a shared custom header has no value submitted and none stored under its name and source. */
+export class MCPCustomHeaderValueRequiredError extends Error {
+  public readonly code: 'MCP_CUSTOM_HEADER_VALUE_REQUIRED' =
+    MCPErrorCodes.CUSTOM_HEADER_VALUE_REQUIRED;
+
+  public readonly statusCode = 400;
+  /** Names (never values) of the headers that need a value. */
+  public readonly headerNames: readonly string[];
+
+  constructor(headerNames: readonly string[]) {
+    super(`Enter a value for custom headers: ${headerNames.join(', ')}`);
+    this.name = 'MCPCustomHeaderValueRequiredError';
+    this.headerNames = headerNames;
+    Object.setPrototypeOf(this, MCPCustomHeaderValueRequiredError.prototype);
+  }
+}
+
 /**
  * A tool invocation was rejected before LibreChat could know whether the MCP
  * server executed it. Recovery may prepare a later deliberate retry, but this
@@ -418,16 +458,39 @@ export function isMCPApiKeyReentryRequiredError(
   return error instanceof MCPApiKeyReentryRequiredError;
 }
 
+/** Type guard for custom header binding violations. */
+export function isMCPCustomHeaderReentryRequiredError(
+  error: unknown,
+): error is MCPCustomHeaderReentryRequiredError {
+  return error instanceof MCPCustomHeaderReentryRequiredError;
+}
+
+/** Type guard for shared custom headers saved without a value. */
+export function isMCPCustomHeaderValueRequiredError(
+  error: unknown,
+): error is MCPCustomHeaderValueRequiredError {
+  return error instanceof MCPCustomHeaderValueRequiredError;
+}
+
 export type MCPErrorResponse = {
   statusCode: number;
   body: {
     error: MCPErrorCode;
     message: string;
+    /** Custom header names the error refers to (never values). */
+    headerNames?: string[];
   };
 };
 
 /** Maps MCP errors to their public HTTP response without exposing attached causes or secrets. */
 export function getMCPErrorResponse(error: unknown): MCPErrorResponse | null {
+  if (isMCPCustomHeaderReentryRequiredError(error) || isMCPCustomHeaderValueRequiredError(error)) {
+    return {
+      statusCode: error.statusCode,
+      body: { error: error.code, message: error.message, headerNames: [...error.headerNames] },
+    };
+  }
+
   if (
     isMCPDomainNotAllowedError(error) ||
     isMCPInspectionFailedError(error) ||

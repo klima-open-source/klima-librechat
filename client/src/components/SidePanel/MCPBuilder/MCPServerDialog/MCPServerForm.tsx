@@ -5,6 +5,7 @@ import ConnectionSection from './sections/ConnectionSection';
 import BasicInfoSection from './sections/BasicInfoSection';
 import TransportSection from './sections/TransportSection';
 import { AuthTypeEnum } from './hooks/useMCPServerForm';
+import HeadersSection from './sections/HeadersSection';
 import TrustSection from './sections/TrustSection';
 import AuthSection from './sections/AuthSection';
 import { useHasAccess } from '~/hooks';
@@ -14,7 +15,7 @@ interface MCPServerFormProps {
 }
 
 export default function MCPServerForm({ formHook }: MCPServerFormProps) {
-  const { methods, isEditMode, server } = formHook;
+  const { methods, isEditMode, server, headerContext } = formHook;
 
   const canConfigureObo = useHasAccess({
     permissionType: PermissionTypes.MCP_SERVERS,
@@ -24,7 +25,7 @@ export default function MCPServerForm({ formHook }: MCPServerFormProps) {
   /**
    * Lockdown applies when a user without CONFIGURE_OBO opens an OBO server in
    * edit mode. Mirrors the backend allowlist policy: every field outside title,
-   * description, and iconPath is read-only (URL, transport, auth, trust). Any
+   * description, and iconPath is read-only (URL, transport, auth, headers, trust). Any
    * other change would let the user redirect OBO tokens to an arbitrary endpoint.
    */
   const authType = useWatch<MCPServerFormData, 'auth.auth_type'>({
@@ -49,6 +50,8 @@ export default function MCPServerForm({ formHook }: MCPServerFormProps) {
           <TransportSection />
 
           <AuthSection isEditMode={isEditMode} serverName={server?.serverName} />
+
+          <HeadersSection context={headerContext} />
 
           <TrustSection />
         </fieldset>

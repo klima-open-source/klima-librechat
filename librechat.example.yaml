@@ -519,6 +519,10 @@ actions:
 #   allowedAddresses:
 #     - 'host.docker.internal:8080'
 #     - '127.0.0.1:8080'
+#   # Limits on the custom headers a server created in the MCP Builder may declare.
+#   customHeaders:
+#     maxCount: 20          # default: 20 (max 100)
+#     maxValueLength: 4096  # length of a shared (admin) value; default: 4096 (max 16384)
 
 # Example MCP Servers Object Structure
 # mcpServers:

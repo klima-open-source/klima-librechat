@@ -5,6 +5,8 @@ import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   MCPApiKeyReentryRequiredError,
+  MCPCustomHeaderValueRequiredError,
+  MCPCustomHeaderReentryRequiredError,
   getMCPErrorResponse,
   isMCPTransportAuthenticationError,
   MCPTransportAuthenticationError,
@@ -62,6 +64,27 @@ describe('MCP HTTP error response mapping', () => {
       body: {
         error: 'MCP_API_KEY_REENTRY_REQUIRED',
         message: 'Re-enter apiKey.key when changing API key credential binding fields: url',
+      },
+    });
+  });
+
+  it('maps custom header errors with header names and no values', () => {
+    expect(
+      getMCPErrorResponse(new MCPCustomHeaderReentryRequiredError(['url'], ['X-Tenant-Id'])),
+    ).toEqual({
+      statusCode: 400,
+      body: {
+        error: 'MCP_CUSTOM_HEADER_REENTRY_REQUIRED',
+        message: 'Re-enter the values of custom headers X-Tenant-Id when changing: url',
+        headerNames: ['X-Tenant-Id'],
+      },
+    });
+    expect(getMCPErrorResponse(new MCPCustomHeaderValueRequiredError(['X-Tenant-Id']))).toEqual({
+      statusCode: 400,
+      body: {
+        error: 'MCP_CUSTOM_HEADER_VALUE_REQUIRED',
+        message: 'Enter a value for custom headers: X-Tenant-Id',
+        headerNames: ['X-Tenant-Id'],
       },
     });
   });

@@ -7,10 +7,20 @@ import {
   normalizeMCPToolKey,
   buildServerNameAliases,
 } from 'librechat-data-provider';
-import type { AgentToolOptions, MCPOptions } from 'librechat-data-provider';
+import type {
+  AgentToolOptions,
+  MCPCustomHeader,
+  MCPCustomHeaderView,
+  MCPOptions,
+} from 'librechat-data-provider';
 import type { ParsedServerConfig } from '~/mcp/types';
 import type { RequestBody } from '~/types';
-import { isApiKeyHeaderOverridden, isGeneratedUserApiKeyVariable } from './headers';
+import {
+  getCustomHeaderViews,
+  getLegacyHeaderNames,
+  isApiKeyHeaderOverridden,
+  isGeneratedUserApiKeyVariable,
+} from './headers';
 import { isDirectOpenIDBearerRecoveryEnabled } from '~/mcp/openid';
 import { ALLOWED_BODY_FIELDS, isPluginSourced } from '~/utils/env';
 import { isEnabled } from '~/utils/common';
@@ -697,9 +707,19 @@ export function resolveServerInstructions(config: ParsedServerConfig): string | 
   return typeof declared === 'string' ? declared : undefined;
 }
 
-export type RedactedServerConfig = Partial<ParsedServerConfig> & {
+type CustomHeaderSource = ParsedServerConfig & {
+  customHeaders?: MCPCustomHeader[];
+  headers?: Record<string, string>;
+  requestHeaders?: Record<string, string>;
+};
+
+export type RedactedServerConfig = Omit<Partial<ParsedServerConfig>, 'customHeaders'> & {
   /** True when this config needs chat request fields before it can connect. */
   requestScoped?: boolean;
+  /** Editors only: each custom header's name, source and prompt, never its value. */
+  customHeaders?: MCPCustomHeaderView[];
+  /** Editors of user-sourced servers only: names in the raw header maps the MCP Builder cannot edit. */
+  legacyHeaderNames?: string[];
 };
 
 /**
@@ -759,6 +779,14 @@ export function redactServerSecrets(
 
   if (config.obo) {
     safe.obo = config.obo;
+  }
+
+  if (options?.canEdit) {
+    safe.customHeaders = getCustomHeaderViews(config as CustomHeaderSource);
+    if (isUserSourced(config)) {
+      const legacyHeaderNames = getLegacyHeaderNames(config as CustomHeaderSource);
+      safe.legacyHeaderNames = legacyHeaderNames.length > 0 ? legacyHeaderNames : undefined;
+    }
   }
 
   if (!options?.canEdit) {
