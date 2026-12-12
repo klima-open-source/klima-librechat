@@ -33,6 +33,7 @@ jest.mock('@librechat/api', () => ({
   generateAdminExchangeCode: (...args) => mockGenerateAdminExchangeCode(...args),
   exchangeOpenIDTokenAtLogin: (...args) => mockExchangeOpenIDTokenAtLogin(...args),
   resolveAppConfigForUser: (...args) => mockResolveAppConfigForUser(...args),
+  resolveAuthMethod: (provider) => provider,
 }));
 
 jest.mock('openid-client', () => ({

@@ -8159,7 +8159,7 @@ describe('AgentClient - titleConvo', () => {
       expect(client.processAttachments).not.toHaveBeenCalled();
     });
 
-    describe('when history exceeds the attachment count limit', () => {
+    describe('when history exceeds the attachment limits', () => {
       const historicalFiles = Array.from({ length: 12 }, (_, index) => ({
         ...makeTextFile(`history-${index}`, `history-${index}.txt`, `history text ${index}`),
         llmDeliveryPath: 'text',
@@ -8183,6 +8183,12 @@ describe('AgentClient - titleConvo', () => {
         },
       ];
 
+      /** Earlier files no longer count toward `fileLimit`, which only bounds new files,
+       *  but they still share the text budget: the newest ten (142 chars) fit, eleven do not. */
+      const limitHistoryText = () => {
+        mockReq.config.fileConfig.fileContextCharLimit = 150;
+      };
+
       beforeEach(() => {
         client.options.resendFiles = true;
         mockReq.config.fileConfig = { endpoints: { openAI: { fileLimit: 10 } } };
@@ -8191,6 +8197,7 @@ describe('AgentClient - titleConvo', () => {
       });
 
       it('sends only the newest files within the limit and tells the model about the rest', async () => {
+        limitHistoryText();
         const messages = await client.addPreviousAttachments(historyMessages());
         const result = await client.buildMessages(messages, 'msg-new', {});
 
@@ -8206,6 +8213,7 @@ describe('AgentClient - titleConvo', () => {
       });
 
       it('does not restore dropped text files as agent-scoped context', async () => {
+        limitHistoryText();
         const messages = await client.addPreviousAttachments(historyMessages());
         await client.buildMessages(messages, 'msg-new', {});
 

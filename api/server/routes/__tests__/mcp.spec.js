@@ -4762,7 +4762,8 @@ describe('MCP Routes', () => {
         type: 'sse',
         url: 'https://mcp-server.example.com/sse',
         title: 'Audited Server',
-        headers: { Authorization: 'Bearer super-secret-token' },
+        /* Raw header maps are rejected from the UI; headers arrive as `customHeaders`. */
+        customHeaders: [{ name: 'X-Api-Key', source: 'admin', value: 'super-secret-token' }],
       };
       mockRegistryInstance.addServer.mockResolvedValue({
         serverName: 'audited-server',
@@ -4778,7 +4779,7 @@ describe('MCP Routes', () => {
         expect.objectContaining({
           action: 'mcp_server.created',
           target: { type: 'mcp_server', id: 'audited-server', name: 'Audited Server' },
-          metadata: { source: 'DB', fields: 'headers,title,type,url' },
+          metadata: { source: 'DB', fields: 'customHeaders,title,type,url' },
         }),
       );
       expect(JSON.stringify(input)).not.toContain('super-secret-token');
@@ -5181,7 +5182,10 @@ describe('MCP Routes', () => {
           ...oboConfig,
           title: 'Renamed OBO Server',
         });
-        mockRegistryInstance.commitServerUpdate.mockResolvedValue(undefined);
+        mockRegistryInstance.commitDBServerUpdate.mockImplementation(async (_, next) => ({
+          previous: {},
+          next,
+        }));
 
         const response = await request(app)
           .patch('/api/mcp/servers/obo-server')
@@ -5194,7 +5198,7 @@ describe('MCP Routes', () => {
           });
 
         expect(response.status).toBe(200);
-        expect(mockRegistryInstance.commitServerUpdate).toHaveBeenCalled();
+        expect(mockRegistryInstance.commitDBServerUpdate).toHaveBeenCalled();
       });
 
       it('rejects PATCH that changes custom headers on an OBO server without CONFIGURE_OBO', async () => {
@@ -5540,12 +5544,12 @@ describe('MCP Routes', () => {
         type: 'sse',
         url: 'https://old.example.com/sse',
         title: 'Same Title',
-        headers: { Authorization: 'Bearer old-secret' },
+        customHeaders: [{ name: 'X-Api-Key', source: 'admin', value: 'old-secret' }],
       };
       const updated = {
         ...existing,
         url: 'https://new.example.com/sse',
-        headers: { Authorization: 'Bearer new-secret' },
+        customHeaders: [{ name: 'X-Api-Key', source: 'admin', value: 'new-secret' }],
       };
       mockRegistryInstance.getServerConfig.mockResolvedValueOnce(existing);
       mockRegistryInstance.inspectServerUpdate.mockResolvedValue({ ...updated, source: 'user' });
@@ -5565,7 +5569,7 @@ describe('MCP Routes', () => {
         expect.objectContaining({
           action: 'mcp_server.updated',
           target: { type: 'mcp_server', id: 'test-server', name: 'Same Title' },
-          metadata: { source: 'DB', fields: 'headers,url' },
+          metadata: { source: 'DB', fields: 'customHeaders,url' },
         }),
       );
       expect(JSON.stringify(input)).not.toContain('secret');

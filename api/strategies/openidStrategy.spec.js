@@ -868,7 +868,10 @@ describe('setupOpenId', () => {
 
   it('syncs access groups from the userinfo claim after saving the user', async () => {
     const openidGroupSync = { claim: 'accesses', groups: { solarverso_mcp: 'Solarverso' } };
-    getAppConfig.mockResolvedValueOnce({ registration: { openidGroupSync } });
+    /** The login reads the config through `getAppConfig` and, after a role change, re-resolves
+     *  it per user; both carry the same group sync settings here. */
+    getAppConfig.mockResolvedValue({ registration: { openidGroupSync } });
+    resolveAppConfigForUser.mockResolvedValue({ registration: { openidGroupSync } });
     require('openid-client').fetchUserInfo.mockResolvedValueOnce({ accesses: ['solarverso_mcp'] });
 
     await validate(tokenset);
