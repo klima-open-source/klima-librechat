@@ -4,7 +4,7 @@ import {
   ViolationTypes,
   MIN_BALANCE_RESERVATION_TTL_MS,
   DEFAULT_BALANCE_RESERVATION_TTL_MS,
-  getRefillEligibilityDate,
+  getNextRefillDate,
 } from 'librechat-data-provider';
 import type {
   BalanceReservationRequest,
@@ -65,12 +65,9 @@ async function getRefillAt(
     if (!record?.autoRefillEnabled || !record.lastRefill || !(record.refillAmount > 0)) {
       return undefined;
     }
-    const due = getRefillEligibilityDate(
-      new Date(record.lastRefill),
-      record.refillIntervalValue ?? 0,
-      record.refillIntervalUnit ?? 'days',
-    );
-    return Number.isFinite(due.getTime()) ? due.toISOString() : undefined;
+    /** Same schedule the refill itself follows, including the record's refill anchor. */
+    const due = getNextRefillDate(record);
+    return due != null && Number.isFinite(due.getTime()) ? due.toISOString() : undefined;
   } catch (error) {
     logger.debug('[Balance.check] Could not resolve next refill date', { user, error });
     return undefined;

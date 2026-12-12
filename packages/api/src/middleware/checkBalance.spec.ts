@@ -119,6 +119,46 @@ describe('checkBalance', () => {
     );
   });
 
+  describe('refill date on a refused request', () => {
+    const refusedWith = async (record: Partial<IBalance> | null) => {
+      const deps = createMockDeps({
+        reserveBalance: jest.fn().mockResolvedValue({ reserved: false, balance: 0 }),
+        findBalanceByUser: jest.fn().mockResolvedValue(record),
+      });
+      await expect(checkBalance({ req, res, txData: baseTxData }, deps)).rejects.toThrow();
+      return (deps.logViolation as jest.Mock).mock.calls[0][3].refillAt as string | undefined;
+    };
+    const autoRefill = {
+      autoRefillEnabled: true,
+      refillAmount: 1000,
+      refillIntervalValue: 1,
+      refillIntervalUnit: 'weeks' as const,
+      lastRefill: new Date('2026-11-11T09:30:00.000Z'),
+    };
+
+    it('reports one interval after the last refill without an anchor', async () => {
+      await expect(refusedWith({ ...autoRefill, refillAnchor: null })).resolves.toBe(
+        '2026-11-18T09:30:00.000Z',
+      );
+    });
+
+    it('reports the next anchored boundary, not one interval after the last refill', async () => {
+      await expect(
+        refusedWith({ ...autoRefill, refillAnchor: '2026-11-02T00:00:00.000Z' }),
+      ).resolves.toBe('2026-11-16T00:00:00.000Z');
+    });
+
+    it('omits the date when auto-refill is off or the interval is missing', async () => {
+      await expect(refusedWith({ ...autoRefill, autoRefillEnabled: false })).resolves.toBe(
+        undefined,
+      );
+      await expect(
+        refusedWith({ ...autoRefill, refillIntervalValue: undefined }),
+      ).resolves.toBeUndefined();
+      await expect(refusedWith(null)).resolves.toBeUndefined();
+    });
+  });
+
   it('propagates a failure of the balance store instead of reporting a balance violation', async () => {
     const deps = createMockDeps({
       reserveBalance: jest.fn().mockRejectedValue(new Error('DB unavailable')),
