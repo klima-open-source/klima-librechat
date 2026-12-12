@@ -18,6 +18,8 @@ jest.mock('~/auth/domain', () => ({
 const mockRegistryInstance = {
   getServerConfig: jest.fn(),
   isAppServerConfig: jest.fn().mockResolvedValue(false),
+  isHiddenFromPrincipal: jest.fn().mockResolvedValue(false),
+  getUserHiddenServerNames: jest.fn().mockResolvedValue(new Set<string>()),
   resolveAllowlists: jest.fn(async () => ({
     allowedDomains: null,
     allowedAddresses: null,
