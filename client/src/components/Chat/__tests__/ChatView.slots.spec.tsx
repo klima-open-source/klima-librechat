@@ -94,10 +94,16 @@ jest.mock('../Footer', () => ({
 }));
 
 describe('ChatView message list', () => {
-  test('hands the screen the on-demand list and no message slots', () => {
+  test('hands the screen the on-demand list, with the mascot in its gutter, and no message slots', () => {
     render(<ChatView />);
     const props = mockScreenProps.mock.calls.at(-1)?.[0];
-    expect(props?.renderMessages).toBe(renderMessages);
+    const listProps = {} as Parameters<typeof renderMessages>[0];
+    const list = props?.renderMessages?.(listProps);
+    if (!React.isValidElement<{ slots?: unknown }>(list)) {
+      throw new Error('renderMessages did not return an element');
+    }
+    expect(list.type).toBe(renderMessages(listProps).type);
+    expect(list.props.slots).toEqual({ gutter: expect.anything() });
     expect(props?.messagesSlots).toBeUndefined();
   });
 
