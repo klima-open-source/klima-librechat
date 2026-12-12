@@ -4,7 +4,7 @@
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { interfaceSchema } from 'librechat-data-provider';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TStartupConfig } from 'librechat-data-provider';
 import { SESSION_KEY } from '~/utils/redirect';
 import SocialButton from '../SocialButton';
@@ -152,7 +152,21 @@ it('shows inline terms before redirecting on modal-acceptance deployments @scena
   expect(window.location.pathname).toBe('/librechat/oauth/openid');
 });
 
+/** The auto-redirect screen holds the manual sign-in button back until the redirect has had
+ *  time to leave the page, so an ordinary redirect never flashes it. */
+const MANUAL_REDIRECT_FALLBACK_MS = 6000;
+const revealManualRedirect = () => {
+  act(() => {
+    jest.advanceTimersByTime(MANUAL_REDIRECT_FALLBACK_MS);
+  });
+};
+
+afterEach(() => {
+  jest.useRealTimers();
+});
+
 it('falls back to OpenIDIcon on auto-redirect image error, recovers on source change, and keeps the img mounted for the same URL', () => {
+  jest.useFakeTimers();
   const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
   mockConfig = {
     ...mockConfig,
@@ -169,6 +183,7 @@ it('falls back to OpenIDIcon on auto-redirect image error, recovers on source ch
   );
 
   expect(window.location.pathname).toBe('/librechat/oauth/openid');
+  revealManualRedirect();
   const openidLink = screen.getByTestId('openid');
   const img = openidLink.querySelector('img');
   expect(img).toHaveAttribute('src', 'https://cdn.example.com/oidc-broken.png');
@@ -229,6 +244,7 @@ it('falls back to OpenIDIcon on auto-redirect image error, recovers on source ch
 });
 
 it('falls back directly to OpenIDIcon when auto-redirect openidImageUrl is blank or uses an unsafe scheme', () => {
+  jest.useFakeTimers();
   const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
   mockConfig = {
     ...mockConfig,
@@ -244,6 +260,7 @@ it('falls back directly to OpenIDIcon when auto-redirect openidImageUrl is blank
     </MemoryRouter>,
   );
 
+  revealManualRedirect();
   const openidLink = screen.getByTestId('openid');
   expect(openidLink.querySelector('img')).toBeNull();
   expect(openidLink.querySelector('svg#openid')).toBeInTheDocument();

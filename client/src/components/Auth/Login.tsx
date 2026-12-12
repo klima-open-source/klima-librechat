@@ -124,6 +124,18 @@ function Login() {
     }
   }, [shouldAutoRedirect, requiresConsent, startupConfig]);
 
+  const [showManualRedirect, setShowManualRedirect] = useState(false);
+  const isRedirecting = shouldAutoRedirect && !requiresConsent;
+
+  /* Hooks stay above the consent dialog's early return so the hook order never changes. */
+  useEffect(() => {
+    if (!isRedirecting) {
+      return;
+    }
+    const timer = setTimeout(() => setShowManualRedirect(true), MANUAL_REDIRECT_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [isRedirecting]);
+
   if (requiresConsent) {
     return (
       <OGDialog open onOpenChange={(open) => !open && setIsAutoRedirectDisabled(true)}>
@@ -172,16 +184,6 @@ function Login() {
       </OGDialog>
     );
   }
-
-  const [showManualRedirect, setShowManualRedirect] = useState(false);
-
-  useEffect(() => {
-    if (!shouldAutoRedirect) {
-      return;
-    }
-    const timer = setTimeout(() => setShowManualRedirect(true), MANUAL_REDIRECT_FALLBACK_MS);
-    return () => clearTimeout(timer);
-  }, [shouldAutoRedirect]);
 
   if (shouldAutoRedirect) {
     return (
