@@ -2,6 +2,7 @@ import type { Schema, Query, Aggregate } from 'mongoose';
 import type { TenantDocument, TenantUpdate } from '~/tenant/policy';
 import {
   tenantFilter,
+  tenantPartition,
   scopeReplacement,
   currentTenantScope,
   resolveTenantScope,
@@ -26,6 +27,24 @@ export function _resetStrictCache(): void {
 }
 
 warnOnInvalidStrictSetting();
+
+/** Rows of exactly one tenant partition: the active tenant's, or the tenantless ones. */
+export type TenantPartitionFilter =
+  | { tenantId: string }
+  | { $or: [{ tenantId: { $exists: false } }, { tenantId: { $in: [null, ''] } }] };
+
+/**
+ * Mongoose binding of `tenantPartition`, for reads that merge several rows into one answer. The
+ * tenantless form spells out `$exists: false` so it does not lean on `null` also matching a
+ * missing field. Strict mode still refuses a read with no tenant context, as every query does.
+ */
+export function tenantPartitionFilter(operation: string): TenantPartitionFilter {
+  const tenantId = tenantPartition(resolveTenantScope(operation));
+  if (tenantId != null) {
+    return { tenantId };
+  }
+  return { $or: [{ tenantId: { $exists: false } }, { tenantId: { $in: [null, ''] } }] };
+}
 
 const TENANT_ISOLATION_APPLIED = Symbol.for('librechat:tenantIsolation');
 
@@ -206,22 +225,17 @@ export function applyTenantIsolation(schema: Schema): void {
     tenantStampStates.delete(this as unknown as TenantSaveDocument);
   });
 
-  schema.post('save', { errorHandler: true }, function (error: Error, _document, next): void {
+  schema.post('save', { errorHandler: true }, function (error: Error): void {
     restoreTenantStamp(this as unknown as TenantSaveDocument);
-    next(error);
+    throw error;
   });
 
-  schema.pre('insertMany', function (next, docs) {
-    try {
-      const scope = resolveTenantScope('insertMany');
-      if (Array.isArray(docs)) {
-        for (const doc of docs) {
-          stampTenantOnDocument(scope, doc as TenantDocument);
-        }
+  schema.pre('insertMany', function (docs: TenantDocument[]) {
+    const scope = resolveTenantScope('insertMany');
+    if (Array.isArray(docs)) {
+      for (const doc of docs) {
+        stampTenantOnDocument(scope, doc);
       }
-    } catch (error) {
-      return next(error as Error);
     }
-    next();
   });
 }

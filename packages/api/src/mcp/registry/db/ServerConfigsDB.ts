@@ -18,9 +18,14 @@ import {
   withoutShadowedRawHeaders,
   applyCustomHeaderVariables,
 } from '~/mcp/registry/headers';
-import { getUserApiKeyVariable, requireApiKeyReentryForRebinding } from '~/mcp/registry/binding';
+import {
+  getUserApiKeyVariable,
+  preserveOmittedOAuthBindingFields,
+  getChangedOAuthSecretBindingFields,
+} from '~/mcp/registry/binding';
+import { MCPCommittedWriteError, MCPOAuthSecretReentryRequiredError } from '~/mcp/errors';
+import { requireApiKeyReentryForRebinding } from '~/mcp/registry/reentry';
 import { normalizeLegacyHeaderMaps } from '~/mcp/registry/compat';
-import { MCPOAuthSecretReentryRequiredError } from '~/mcp/errors';
 import { AccessControlService } from '~/acl/accessControlService';
 import { isGeneratedUserApiKeyVariable } from '~/mcp/headers';
 
@@ -40,8 +45,6 @@ const DANGEROUS_CREDENTIAL_PATTERNS = [
 ];
 
 const BLOCKED_USER_OAUTH_ENDPOINT_PARAMS = ['audience', 'resource'] as const;
-
-type OAuthConfig = NonNullable<ParsedServerConfig['oauth']>;
 
 type CustomHeaderConfig = ParsedServerConfig & { customHeaders?: MCPCustomHeader[] };
 
@@ -130,118 +133,15 @@ function sanitizeUserManagedOAuthConfig(config: ParsedServerConfig): ParsedServe
   };
 }
 
-function normalizeOAuthUrl(value?: string): string | undefined {
-  if (!value) {
-    return value;
-  }
+type AgentGrantCandidate = Pick<IAgent, '_id' | 'author' | 'mcpServerGrants'>;
 
-  try {
-    return new URL(value).href;
-  } catch {
-    return value;
-  }
-}
-
-function normalizeOAuthMethods(values?: readonly string[]): string | undefined {
-  if (!values?.length) {
-    return undefined;
-  }
-  return JSON.stringify([...new Set(values)].sort());
-}
-
-function preserveOmittedOAuthBindingFields(
-  existingOAuth: OAuthConfig,
-  updatedOAuth: OAuthConfig,
-): OAuthConfig {
-  return {
-    ...updatedOAuth,
-    ...(updatedOAuth.token_endpoint_auth_methods_supported === undefined &&
-      existingOAuth.token_endpoint_auth_methods_supported !== undefined && {
-        token_endpoint_auth_methods_supported: existingOAuth.token_endpoint_auth_methods_supported,
-      }),
-    ...(updatedOAuth.revocation_endpoint === undefined &&
-      existingOAuth.revocation_endpoint !== undefined && {
-        revocation_endpoint: existingOAuth.revocation_endpoint,
-      }),
-    ...(updatedOAuth.revocation_endpoint_auth_methods_supported === undefined &&
-      existingOAuth.revocation_endpoint_auth_methods_supported !== undefined && {
-        revocation_endpoint_auth_methods_supported:
-          existingOAuth.revocation_endpoint_auth_methods_supported,
-      }),
-  };
-}
-
-function getChangedOAuthSecretBindingFields(
-  existingConfig: MCPServerDocument['config'],
-  updatedConfig: ParsedServerConfig,
-): string[] {
-  const existingOAuth = existingConfig.oauth;
-  const updatedOAuth = updatedConfig.oauth;
-  if (!existingOAuth || !updatedOAuth) {
-    return [];
-  }
-
-  const fields = [
-    [
-      'url',
-      normalizeOAuthUrl('url' in existingConfig ? existingConfig.url : undefined),
-      normalizeOAuthUrl(updatedConfig.url),
-    ],
-    [
-      'oauth.authorization_url',
-      normalizeOAuthUrl(existingOAuth.authorization_url),
-      normalizeOAuthUrl(updatedOAuth.authorization_url),
-    ],
-    [
-      'oauth.token_url',
-      normalizeOAuthUrl(existingOAuth.token_url),
-      normalizeOAuthUrl(updatedOAuth.token_url),
-    ],
-    ['oauth.client_id', existingOAuth.client_id, updatedOAuth.client_id],
-    [
-      'oauth.token_exchange_method',
-      existingOAuth.token_exchange_method,
-      updatedOAuth.token_exchange_method,
-    ],
-    [
-      'oauth.token_endpoint_auth_methods_supported',
-      normalizeOAuthMethods(existingOAuth.token_endpoint_auth_methods_supported),
-      normalizeOAuthMethods(updatedOAuth.token_endpoint_auth_methods_supported),
-    ],
-    [
-      'oauth.revocation_endpoint',
-      normalizeOAuthUrl(existingOAuth.revocation_endpoint),
-      normalizeOAuthUrl(updatedOAuth.revocation_endpoint),
-    ],
-    [
-      'oauth.revocation_endpoint_auth_methods_supported',
-      normalizeOAuthMethods(existingOAuth.revocation_endpoint_auth_methods_supported),
-      normalizeOAuthMethods(updatedOAuth.revocation_endpoint_auth_methods_supported),
-    ],
-  ] as const;
-
-  return fields.filter(([, existing, updated]) => existing !== updated).map(([field]) => field);
-}
-
-/** Unions `mcpServerNames` over the candidate agents the caller can access. */
-function unionMCPServerNames(
-  candidates: Array<Pick<IAgent, '_id' | 'mcpServerNames'>>,
-  accessibleAgentIds: Types.ObjectId[],
-): string[] {
-  if (accessibleAgentIds.length === 0) {
-    return [];
-  }
-  const accessible = new Set(accessibleAgentIds.map((id) => id.toString()));
-  const serverNames = new Set<string>();
-  for (const agent of candidates) {
-    if (!accessible.has(agent._id.toString())) {
-      continue;
-    }
-    for (const serverName of agent.mcpServerNames ?? []) {
-      serverNames.add(serverName);
-    }
-  }
-  return Array.from(serverNames);
+function hasMatchingGrant(agent: AgentGrantCandidate, server: MCPServerDocument): boolean {
+  return (agent.mcpServerGrants ?? []).some(
+    (grant) =>
+      grant.name === server.serverName &&
+      grant.source === 'user' &&
+      grant.dbId === server._id.toString(),
+  );
 }
 
 /**
@@ -261,35 +161,85 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     this._aclService = new AccessControlService(mongoose);
   }
 
-  /**
-   * Checks if user has access to an MCP server via an agent they can VIEW.
-   * Starts from the agents that reference `serverName` (typically few, and an
-   * index-covered lookup) and bounds the ACL query to those ids, instead of
-   * materializing every accessible agent and scanning it (#14016).
-   * @param serverName - The MCP server name to check
-   * @param userId - The user ID (optional - if not provided, checks publicly accessible agents)
-   * @returns true if user has VIEW access to at least one agent that has this MCP server
-   */
-  private async hasAccessViaAgent(serverName: string, userId?: string): Promise<boolean> {
-    const candidateIds = await this._dbMethods.getAgentIdsByMCPServerName(serverName);
-    if (candidateIds.length === 0) {
-      return false;
-    }
-
-    const accessibleAgentIds = userId
-      ? await this._aclService.findAccessibleResources({
-          userId,
+  /** The agent's author must still be able to VIEW the exact database server. */
+  private async eligibleAgentIds(
+    agents: AgentGrantCandidate[],
+    server: MCPServerDocument,
+  ): Promise<Set<string>> {
+    const matched = agents.filter((agent) => hasMatchingGrant(agent, server));
+    const authors = [
+      ...new Set(
+        matched
+          .map((agent) => agent.author?.toString())
+          .filter((author): author is string => Boolean(author) && Types.ObjectId.isValid(author)),
+      ),
+    ];
+    const allowed = await Promise.all(
+      authors.map(async (author) => {
+        const principalsList = await this._aclService.getUserPrincipals({ userId: author });
+        const ids = await this._aclService.findAccessibleResourcesForPrincipals({
+          principalsList,
+          resourceType: ResourceType.MCPSERVER,
           requiredPermissions: PermissionBits.VIEW,
-          resourceType: ResourceType.AGENT,
-          resourceIds: candidateIds,
-        })
-      : await this._aclService.findPubliclyAccessibleResources({
-          resourceType: ResourceType.AGENT,
-          requiredPermissions: PermissionBits.VIEW,
-          resourceIds: candidateIds,
+          resourceIds: [server._id],
         });
+        return ids.some((id) => id.toString() === server._id.toString()) ? author : undefined;
+      }),
+    );
+    const allowedAuthors = new Set(allowed.filter((author): author is string => Boolean(author)));
+    return new Set(
+      matched
+        .filter((agent) => allowedAuthors.has(agent.author.toString()))
+        .map((agent) => agent._id.toString()),
+    );
+  }
 
-    return accessibleAgentIds.length > 0;
+  /** Batch each author's current server permissions across the full getAll candidate set. */
+  private async eligibleServers(
+    agents: AgentGrantCandidate[],
+    servers: MCPServerDocument[],
+  ): Promise<MCPServerDocument[]> {
+    const byAuthor = new Map<string, Set<Types.ObjectId>>();
+    for (const agent of agents) {
+      const author = agent.author?.toString();
+      if (!author || !Types.ObjectId.isValid(author)) continue;
+      for (const server of servers) {
+        if (!hasMatchingGrant(agent, server)) continue;
+        const ids = byAuthor.get(author) ?? new Set<Types.ObjectId>();
+        ids.add(server._id);
+        byAuthor.set(author, ids);
+      }
+    }
+    const allowed = await Promise.all(
+      [...byAuthor].map(async ([author, ids]) => {
+        const principalsList = await this._aclService.getUserPrincipals({ userId: author });
+        const visible = await this._aclService.findAccessibleResourcesForPrincipals({
+          principalsList,
+          resourceType: ResourceType.MCPSERVER,
+          requiredPermissions: PermissionBits.VIEW,
+          resourceIds: [...ids],
+        });
+        return { author, ids: new Set(visible.map((id) => id.toString())) };
+      }),
+    );
+    const byAllowedAuthor = new Map(allowed.map(({ author, ids }) => [author, ids]));
+    return servers.filter((server) =>
+      agents.some(
+        (agent) =>
+          hasMatchingGrant(agent, server) &&
+          byAllowedAuthor.get(agent.author.toString())?.has(server._id.toString()),
+      ),
+    );
+  }
+
+  private async hasAccessViaAgent(server: MCPServerDocument): Promise<boolean> {
+    const agents = await this._dbMethods.getAgentsByMCPServerName(server.serverName);
+    const eligible = await this.eligibleAgentIds(agents, server);
+    if (!eligible.size) return false;
+    const ids = await this.findAccessibleAgentIds(
+      agents.filter((agent) => eligible.has(agent._id.toString())).map((agent) => agent._id),
+    );
+    return ids.length > 0;
   }
 
   /**
@@ -327,18 +277,24 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       author: userId,
       reservedServerNames,
     });
-    await this._aclService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: userId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: createdServer._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: userId,
-    });
-    return {
+    const created = {
       serverName: createdServer.serverName,
       config: await this.mapDBServerToParsedConfig(createdServer),
     };
+    try {
+      await this._aclService.grantPermission({
+        principalType: PrincipalType.USER,
+        principalId: userId,
+        resourceType: ResourceType.MCPSERVER,
+        resourceId: createdServer._id,
+        accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
+        grantedBy: userId,
+      });
+    } catch (error) {
+      /** The server exists already, so the failure must not read as a create that never happened. */
+      throw new MCPCommittedWriteError(created, error);
+    }
+    return created;
   }
 
   /**
@@ -351,7 +307,29 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     serverName: string,
     config: ParsedServerConfig,
     userId?: string,
-  ): Promise<void> {
+  ): Promise<ParsedServerConfig> {
+    const configToSave = await this.prepareUpdate(serverName, config, userId);
+    const saved = await this._dbMethods.updateMCPServer(serverName, { config: configToSave });
+    if (!saved) {
+      throw new Error(`[ServerConfigsDB.update] MCP server "${serverName}" no longer exists.`);
+    }
+    return await this.mapDBServerToParsedConfig(saved);
+  }
+
+  public async updateWithPrevious(serverName: string, config: ParsedServerConfig, userId: string) {
+    const configToSave = await this.prepareUpdate(serverName, config, userId);
+    const change = await this._dbMethods.replaceMCPServerConfig(serverName, configToSave);
+    if (!change) {
+      throw new Error(`[ServerConfigsDB.update] MCP server "${serverName}" no longer exists.`);
+    }
+    const [previous, next] = await Promise.all([
+      this.mapDBServerToParsedConfig(change.previous),
+      this.mapDBServerToParsedConfig(change.next),
+    ]);
+    return { previous, next };
+  }
+
+  private async prepareUpdate(serverName: string, config: ParsedServerConfig, userId?: string) {
     if (!userId) {
       throw new Error(
         '[ServerConfigsDB.update] User ID is required to update a database-stored MCP server.',
@@ -427,7 +405,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       };
     }
 
-    await this._dbMethods.updateMCPServer(serverName, { config: configToSave });
+    return configToSave;
   }
 
   /**
@@ -446,7 +424,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
           'Config-source servers should use configCacheRepo, not dbConfigsRepo.',
       );
     }
-    return this.update(serverName, config, userId);
+    await this.update(serverName, config, userId);
   }
 
   /**
@@ -454,18 +432,23 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @param serverName - The serverName of the server to remove
    * @param userId - User performing the deletion (for logging)
    */
-  public async remove(serverName: string, userId?: string): Promise<void> {
+  public async remove(serverName: string, userId?: string): Promise<boolean> {
     logger.debug(`[ServerConfigsDB.remove] removing ${serverName}. UserId: ${userId}`);
     const deletedServer = await this._dbMethods.deleteMCPServer(serverName);
     if (deletedServer && deletedServer._id) {
       logger.debug(`[ServerConfigsDB.remove] removing all permissions entries of ${serverName}.`);
-      await this._aclService.removeAllPermissions({
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: deletedServer._id!,
-      });
-      return;
+      try {
+        await this._aclService.removeAllPermissions({
+          resourceType: ResourceType.MCPSERVER,
+          resourceId: deletedServer._id!,
+        });
+      } catch (error) {
+        throw new MCPCommittedWriteError(true, error);
+      }
+      return true;
     }
     logger.warn(`[ServerConfigsDB.remove] server with serverName ${serverName} does not exist`);
+    return false;
   }
 
   /**
@@ -474,55 +457,76 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @param userId - the user id provide the scope of the request. If the user Id is not provided, only publicly visible servers are returned.
    * @returns The parsed server config or undefined if not found. If accessed via agent, consumeOnly will be true.
    */
-  public async get(serverName: string, userId?: string): Promise<ParsedServerConfig | undefined> {
-    const server = await this._dbMethods.findMCPServerByServerName(serverName);
-    if (!server) return undefined;
+  public async get(
+    serverName: string,
+    userId?: string,
+    role?: string,
+  ): Promise<ParsedServerConfig | undefined> {
+    if (userId) {
+      /** Each lookup is bounded to this server or the agents that reference it. Resolve the
+       *  principal set once so direct and agent ACL checks can start together. */
+      const [server, principalsList, candidates] = await Promise.all([
+        this._dbMethods.findMCPServerByServerName(serverName),
+        this._aclService.getUserPrincipals({ userId, role }),
+        this._dbMethods.getAgentsByMCPServerName(serverName),
+      ]);
+      if (!server) return undefined;
 
-    if (!userId) {
-      const directlyAccessibleMCPIds = (
-        await this._aclService.findPubliclyAccessibleResources({
+      const [directlyAccessibleIds, accessibleAgentIds] = await Promise.all([
+        this._aclService.findAccessibleResourcesForPrincipals({
+          principalsList,
           resourceType: ResourceType.MCPSERVER,
           requiredPermissions: PermissionBits.VIEW,
-        })
-      ).map((id) => id.toString());
-      if (directlyAccessibleMCPIds.indexOf(server._id.toString()) > -1) {
+          resourceIds: [server._id],
+        }),
+        this.findAccessibleAgentIds(
+          candidates.map((agent) => agent._id),
+          userId,
+          principalsList,
+        ),
+      ]);
+      if (directlyAccessibleIds.some((id) => id.toString() === server._id.toString())) {
+        logger.debug(
+          `[ServerConfigsDB.get] getting ${serverName} for user with the UserId: ${userId}`,
+        );
         return await this.mapDBServerToParsedConfig(server);
       }
-
-      const hasAgentAccess = await this.hasAccessViaAgent(serverName);
-      if (hasAgentAccess) {
+      const eligible =
+        accessibleAgentIds.length > 0
+          ? await this.eligibleAgentIds(
+              candidates.filter((agent) =>
+                accessibleAgentIds.some((id) => id.toString() === agent._id.toString()),
+              ),
+              server,
+            )
+          : new Set<string>();
+      if (eligible.size > 0) {
         logger.debug(
-          `[ServerConfigsDB.get] accessing ${serverName} via public agent (consumeOnly)`,
+          `[ServerConfigsDB.get] user ${userId} accessing ${serverName} via agent (consumeOnly)`,
         );
         return {
           ...(await this.mapDBServerToParsedConfig(server)),
           consumeOnly: true,
         };
       }
-
       return undefined;
     }
 
-    const userHasDirectAccess = await this._aclService.checkPermission({
-      userId,
-      resourceType: ResourceType.MCPSERVER,
-      requiredPermission: PermissionBits.VIEW,
-      resourceId: server._id,
-    });
-
-    if (userHasDirectAccess) {
-      logger.debug(
-        `[ServerConfigsDB.get] getting ${serverName} for user with the UserId: ${userId}`,
-      );
+    const server = await this._dbMethods.findMCPServerByServerName(serverName);
+    if (!server) return undefined;
+    const directlyAccessibleMCPIds = (
+      await this._aclService.findPubliclyAccessibleResources({
+        resourceType: ResourceType.MCPSERVER,
+        requiredPermissions: PermissionBits.VIEW,
+      })
+    ).map((id) => id.toString());
+    if (directlyAccessibleMCPIds.indexOf(server._id.toString()) > -1) {
       return await this.mapDBServerToParsedConfig(server);
     }
 
-    /** Check agent access (user can VIEW an agent that has this MCP server) */
-    const hasAgentAccess = await this.hasAccessViaAgent(serverName, userId);
+    const hasAgentAccess = await this.hasAccessViaAgent(server);
     if (hasAgentAccess) {
-      logger.debug(
-        `[ServerConfigsDB.get] user ${userId} accessing ${serverName} via agent (consumeOnly)`,
-      );
+      logger.debug(`[ServerConfigsDB.get] accessing ${serverName} via public agent (consumeOnly)`);
       return {
         ...(await this.mapDBServerToParsedConfig(server)),
         consumeOnly: true,
@@ -612,32 +616,37 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       `[ServerConfigsDB.getAll] resolving access for ${userId ?? 'public'}; ${agentCandidates.length} agent candidate(s) reference MCP servers`,
     );
 
-    const agentMCPServerNames = unionMCPServerNames(agentCandidates, accessibleAgentIds);
-
     const parsedConfigs: Record<string, ParsedServerConfig> = {};
     const directData = directResults.data || [];
-    const directServerNames = new Set(directData.map((s: MCPServerDocument) => s.serverName));
-
+    const directNames = new Set(directData.map((server) => server.serverName));
     const directParsed = await Promise.all(
-      directData.map((s: MCPServerDocument) => this.mapDBServerToParsedConfig(s)),
+      directData.map((server) => this.mapDBServerToParsedConfig(server)),
     );
-    directData.forEach((s: MCPServerDocument, i: number) => {
-      parsedConfigs[s.serverName] = directParsed[i];
+    directData.forEach((server, i) => {
+      parsedConfigs[server.serverName] = directParsed[i];
     });
 
-    const agentOnlyServerNames = agentMCPServerNames.filter((name) => !directServerNames.has(name));
-
-    if (agentOnlyServerNames.length > 0) {
-      const agentServers = await this._dbMethods.getListMCPServersByNames({
-        names: agentOnlyServerNames,
-      });
-
-      const agentData = agentServers.data || [];
-      const agentParsed = await Promise.all(
-        agentData.map((s: MCPServerDocument) => this.mapDBServerToParsedConfig(s)),
+    const accessible = new Set(accessibleAgentIds.map((id) => id.toString()));
+    const candidates = agentCandidates.filter((agent) => accessible.has(agent._id.toString()));
+    const names = [
+      ...new Set(
+        candidates.flatMap((agent) =>
+          (agent.mcpServerGrants ?? [])
+            .filter(
+              (grant) => grant.source === 'user' && grant.dbId && !directNames.has(grant.name),
+            )
+            .map((grant) => grant.name),
+        ),
+      ),
+    ];
+    if (names.length > 0) {
+      const agentServers = await this._dbMethods.getListMCPServersByNames({ names });
+      const valid = await this.eligibleServers(candidates, agentServers.data ?? []);
+      const parsed = await Promise.all(
+        valid.map((server) => this.mapDBServerToParsedConfig(server)),
       );
-      agentData.forEach((s: MCPServerDocument, i: number) => {
-        parsedConfigs[s.serverName] = { ...agentParsed[i], consumeOnly: true };
+      valid.forEach((server, i) => {
+        parsedConfigs[server.serverName] = { ...parsed[i], consumeOnly: true };
       });
     }
 

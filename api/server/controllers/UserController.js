@@ -1,25 +1,45 @@
 const mongoose = require('mongoose');
-const { logger } = require('@librechat/data-schemas');
+const {
+  logger,
+  runAsSystem,
+  tenantStorage,
+  createSubscriptions,
+} = require('@librechat/data-schemas');
 const {
   getNewS3URL,
   needsRefresh,
+  comparePassword,
+  checkEmailConfig,
+  createEmailChangeService,
+  createEmailChangeDeps,
+  resolveEmailChangeSettings,
   GenerationJobManager,
   getAppConfigOptionsFromUser,
   normalizeHttpError,
   getWebSearchInstallEntries,
   getWebSearchUninstallFields,
   openCheckpointDeletion,
-  isStopConfirmed,
-  waitForGenerationPersistence,
+  stopUserGenerations,
   deleteAllSharedLinksWithCleanup,
+  eraseAccountData,
+  isRagEnabled,
+  createUserDeletionAttempt,
+  deleteUserMCPServers,
   revokeUserCodeEnvironmentWorkers,
   finalizeMCPAuthorizationMutation,
+  getMCPAuthEntries,
+  saveMCPAuthEntries,
+  clearSessionHintCookie,
+  compareSecret,
+  sanitizeUserForResponse,
+  sanitizeAzureAvatar,
+  getAzureResponseEndpoint,
 } = require('@librechat/api');
-const { Tools, Constants, FileSources, ResourceType } = require('librechat-data-provider');
+const { Tools, Constants, FileSources } = require('librechat-data-provider');
 const { updateUserPluginAuth, deleteUserPluginAuth } = require('~/server/services/PluginService');
 const { verifyOTPOrBackupCode } = require('~/server/services/twoFactorService');
 const { verifyEmail, resendVerificationEmail } = require('~/server/services/AuthService');
-const { getMCPManager } = require('~/config');
+const { getMCPManager, getMCPServersRegistry } = require('~/config');
 const { maybeUninstallOAuthMCP } = require('~/server/services/MCP/oauthCleanup');
 const { invalidateCachedTools } = require('~/server/services/Config/getCachedTools');
 const {
@@ -40,38 +60,29 @@ const {
   quiesceUserSchedules,
   restoreUserSchedulesFromDeletion,
 } = require('~/server/services/Schedules');
+const { sendEmail } = require('~/server/utils');
 const db = require('~/models');
 
-const PUBLIC_USER_RESPONSE_FIELDS = [
-  '_id',
-  'id',
-  'name',
-  'username',
-  'email',
-  'emailVerified',
-  'avatar',
-  'provider',
-  'role',
-  'plugins',
-  'twoFactorEnabled',
-  'termsAccepted',
-  'personalization',
-  'favorites',
-  'skillStates',
-  'createdAt',
-  'updatedAt',
-  'tenantId',
-];
-
-const sanitizeUserForResponse = (user) => {
-  const source = user.toObject != null ? user.toObject() : user;
-  return PUBLIC_USER_RESPONSE_FIELDS.reduce((userData, field) => {
-    if (source[field] !== undefined) {
-      userData[field] = source[field];
-    }
-    return userData;
-  }, {});
-};
+const emailChangeService = createEmailChangeService(
+  createEmailChangeDeps({
+    store: {
+      findUser: db.findUser,
+      getUserById: db.getUserById,
+      updateUser: db.updateUser,
+      findToken: db.findToken,
+      replaceTokenIfCurrent: db.replaceTokenIfCurrent,
+      deleteTokens: db.deleteTokens,
+    },
+    withTenant: (tenantId, operation) =>
+      tenantId ? tenantStorage.run({ tenantId }, operation) : runAsSystem(operation),
+    comparePassword: (user, password) =>
+      comparePassword(user, password, { compare: compareSecret }),
+    sendEmail,
+    getAppConfig,
+    clientDomain: process.env.DOMAIN_CLIENT ?? 'http://localhost:3080',
+    appName: process.env.APP_TITLE || 'LibreChat',
+  }),
+);
 
 const getUserController = async (req, res) => {
   const appConfig = req.config ?? (await getAppConfig(getAppConfigOptionsFromUser(req.user)));
@@ -91,7 +102,7 @@ const getUserController = async (req, res) => {
       logger.error('Error getting new S3 URL for avatar:', error);
     }
   }
-  res.status(200).send(userData);
+  res.status(200).send(sanitizeAzureAvatar(userData, getAzureResponseEndpoint(process.env)));
 };
 
 const getTermsStatusController = async (req, res) => {
@@ -126,100 +137,35 @@ const acceptTermsController = async (req, res) => {
   }
 };
 
-const deleteUserFiles = async (req) => {
-  try {
-    const userFiles = await db.getFiles({ user: req.user.id });
-    await processDeleteRequest({
-      req,
-      files: userFiles,
-    });
-  } catch (error) {
-    logger.error('[deleteUserFiles]', error);
-  }
-};
-
-/**
- * Deletes MCP servers solely owned by the user and cleans up their ACLs.
- * Disconnects live sessions for deleted servers before removing DB records.
- * Servers with other owners are left intact; the caller is responsible for
- * removing the user's own ACL principal entries separately.
- *
- * Also handles legacy (pre-ACL) MCP servers that only have the author field set,
- * ensuring they are not orphaned if no permission migration has been run.
- * @param {string} userId - The ID of the user.
- */
-const deleteUserMcpServers = async (userId) => {
-  try {
-    const MCPServer = mongoose.models.MCPServer;
-    const AclEntry = mongoose.models.AclEntry;
-    if (!MCPServer) {
-      return;
-    }
-
-    const userObjectId = new mongoose.Types.ObjectId(userId);
-    const soleOwnedIds = await db.getSoleOwnedResourceIds(userObjectId, ResourceType.MCPSERVER);
-
-    const authoredServers = await MCPServer.find({ author: userObjectId })
-      .select('_id serverName')
-      .lean();
-
-    const migratedEntries =
-      authoredServers.length > 0
-        ? await AclEntry.find({
-            resourceType: ResourceType.MCPSERVER,
-            resourceId: { $in: authoredServers.map((s) => s._id) },
-          })
-            .select('resourceId')
-            .lean()
-        : [];
-    const migratedIds = new Set(migratedEntries.map((e) => e.resourceId.toString()));
-    const legacyServers = authoredServers.filter((s) => !migratedIds.has(s._id.toString()));
-    const legacyServerIds = legacyServers.map((s) => s._id);
-
-    const allServerIdsToDelete = [...soleOwnedIds, ...legacyServerIds];
-
-    if (allServerIdsToDelete.length === 0) {
-      return;
-    }
-
-    const aclOwnedServers =
-      soleOwnedIds.length > 0
-        ? await MCPServer.find({ _id: { $in: soleOwnedIds } })
-            .select('serverName')
-            .lean()
-        : [];
-    const allServersToDelete = [...aclOwnedServers, ...legacyServers];
-
-    const mcpManager = getMCPManager();
-    await Promise.allSettled(
-      allServersToDelete.map(async (s) => {
-        try {
-          await invalidateCachedTools({ userId, serverName: s.serverName });
-        } catch (error) {
-          logger.warn(
-            `[deleteUserMcpServers] Failed to invalidate tools for ${s.serverName}:`,
-            error,
-          );
-        } finally {
-          try {
-            await mcpManager?.disconnectUserConnection(userId, s.serverName);
-          } catch (error) {
-            logger.warn(`[deleteUserMcpServers] Failed to disconnect ${s.serverName}:`, error);
-          }
-        }
+/** Runtime hooks for MCP servers removed with a deleted account. */
+const createMCPServerCleanup = (userId) => ({
+  findUserErasableMCPServers: db.findUserErasableMCPServers,
+  deleteMCPServersWithAcl: db.deleteMCPServersWithAcl,
+  invalidateMCPServerTools: (serverName) => invalidateCachedTools({ userId, serverName }),
+  disconnectMCPServer: async (serverName) => {
+    await getMCPManager()?.disconnectUserConnection(userId, serverName);
+  },
+  findMCPServerOAuthTokenUserIds: db.findMCPServerOAuthTokenUserIds,
+  findMCPServerViewerEntries: db.findMCPServerViewerEntries,
+  findMCPServerViewerUserIds: db.findMCPServerViewerUserIds,
+  mcpOAuth: {
+    getServerConfig: (serverName) =>
+      getMCPServersRegistry().getServerConfig(serverName, userId, undefined, undefined, {
+        includeHidden: true,
       }),
-    );
+    getUserPrincipals: (candidateId) => db.getUserPrincipals({ userId: candidateId }),
+    resolveAllowlists: (candidateId) =>
+      getMCPServersRegistry().resolveAllowlists({ userId: candidateId }),
+    invalidateUserTools: (candidateId, serverName) =>
+      invalidateCachedTools({ userId: candidateId, serverName }),
+    disconnectUser: (candidateId, serverName) =>
+      getMCPManager()?.disconnectUserConnection(candidateId, serverName),
+    uninstallOAuthMCP: maybeUninstallOAuthMCP,
+  },
+});
 
-    await AclEntry.deleteMany({
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: { $in: allServerIdsToDelete },
-    });
-
-    await MCPServer.deleteMany({ _id: { $in: allServerIdsToDelete } });
-  } catch (error) {
-    logger.error('[deleteUserMcpServers] General error:', error);
-  }
-};
+const deleteUserMcpServers = (userId) =>
+  deleteUserMCPServers(userId, createMCPServerCleanup(userId));
 
 const updateUserPluginsController = async (req, res) => {
   const appConfig = req.config ?? (await getAppConfig(getAppConfigOptionsFromUser(req.user)));
@@ -234,9 +180,9 @@ const updateUserPluginsController = async (req, res) => {
       return res.status(200).send();
     }
 
-    let authEntries = Object.entries(auth);
-
     const isMCPTool = pluginKey.startsWith('mcp_') || pluginKey.includes(Constants.mcp_delimiter);
+    let authEntries =
+      isMCPTool && action === 'install' ? getMCPAuthEntries(auth) : Object.entries(auth);
 
     // Early exit condition:
     // If auth is empty (meaning auth: {} was likely sent for uninstall or install)
@@ -279,21 +225,41 @@ const updateUserPluginsController = async (req, res) => {
           : getWebSearchUninstallFields(webSearchConfig).map((field) => [field, '']);
     }
 
-    if (action === 'install') {
+    if (action === 'install' && isMCPTool) {
+      const saved = await saveMCPAuthEntries(authEntries, {
+        update: (field, value) =>
+          updateUserPluginAuth(
+            user.id,
+            field,
+            pluginKey,
+            value,
+            appConfig?.credentials?.writeFormat,
+          ),
+        remove: (field) => deleteUserPluginAuth(user.id, field, false, pluginKey),
+      });
+      mcpCredentialMutationResults.push(...saved.results);
+      if (saved.error) {
+        logger.error('[authService]', saved.error);
+        ({ status, message } = normalizeHttpError(saved.error));
+      }
+    } else if (action === 'install') {
       for (const [field, value] of authEntries) {
         authService =
           pluginKey === Tools.web_search && value === ''
             ? await deleteUserPluginAuth(user.id, field)
-            : await updateUserPluginAuth(user.id, field, pluginKey, value);
+            : await updateUserPluginAuth(
+                user.id,
+                field,
+                pluginKey,
+                value,
+                appConfig?.credentials?.writeFormat,
+              );
         if (authService instanceof Error) {
           logger.error('[authService]', authService);
           ({ status, message } = normalizeHttpError(authService));
           if (pluginKey === Tools.web_search) {
             break;
           }
-        }
-        if (isMCPTool) {
-          mcpCredentialMutationResults.push(authService);
         }
       }
     } else if (action === 'uninstall') {
@@ -399,6 +365,7 @@ const deleteUserController = async (req, res) => {
   let triggerDeletionFence;
   let scheduleSuspensionToken;
   let userDeleted = false;
+  const deletionAttempt = createUserDeletionAttempt();
 
   try {
     const existingUser = await db.getUserById(
@@ -420,7 +387,11 @@ const deleteUserController = async (req, res) => {
     // Block new trigger admissions across replicas while preserving the user
     // principal so a transient cleanup failure remains retryable.
     triggerDeletionFence = new Date();
-    const fenceState = await db.beginAgentTriggerUserDeletion(user.id, triggerDeletionFence);
+    const fenceState = await db.beginAgentTriggerUserDeletion(
+      user.id,
+      triggerDeletionFence,
+      deletionAttempt.id,
+    );
     if (fenceState === 'in_progress') {
       triggerDeletionFence = undefined;
       throw new Error('Agent trigger account deletion is already in progress');
@@ -442,39 +413,7 @@ const deleteUserController = async (req, res) => {
     if (!(await quiesceUserSchedules(user.id, scheduleSuspensionToken))) {
       throw new Error('Scheduled executions could not be confirmed stopped');
     }
-    const activeAgentRuns = await GenerationJobManager.getAccountCleanupJobIdsForUser(
-      user.id,
-      tenantId,
-    );
-    const activeAgentJobs = await Promise.all(
-      activeAgentRuns.map(async (streamId) => ({
-        streamId,
-        job: await GenerationJobManager.getCleanupJob(streamId),
-      })),
-    );
-    const ownedAgentJobs = activeAgentJobs.filter(
-      ({ job }) =>
-        job?.metadata?.userId === user.id &&
-        (!job.metadata.tenantId || job.metadata.tenantId === tenantId),
-    );
-    const stopResults = await Promise.all(
-      ownedAgentJobs.map(({ streamId, job }) =>
-        GenerationJobManager.abortJob(streamId, {
-          expectedCreatedAt: job.createdAt,
-          awaitProviderDrain: true,
-        }),
-      ),
-    );
-    if (stopResults.some((result) => !isStopConfirmed(result))) {
-      throw new Error('Agent generations could not be confirmed stopped');
-    }
-    await Promise.all(
-      ownedAgentJobs.map(({ streamId, job }) =>
-        waitForGenerationPersistence(streamId, job.createdAt, (id) =>
-          GenerationJobManager.getCleanupJob(id),
-        ),
-      ),
-    );
+    await stopUserGenerations(user.id, tenantId, GenerationJobManager);
 
     const appConfig =
       req.config ??
@@ -483,49 +422,35 @@ const deleteUserController = async (req, res) => {
         userId: user.id,
         tenantId,
       }));
-    const checkpointer = appConfig?.endpoints?.agents?.checkpointer;
-    const checkpointDeletion = await openCheckpointDeletion(
-      user.id,
-      tenantId,
-      undefined,
-      checkpointer,
-    );
-    await db.deleteConvos(
-      user.id,
-      {},
+    await eraseAccountData(
       {
-        allowEmpty: true,
-        beforeDelete: (ids) => checkpointDeletion.remember(ids),
+        userId: user.id,
+        deletionAttemptId: deletionAttempt.id,
+        tenantId,
+        checkpointer: appConfig?.endpoints?.agents?.checkpointer,
+        fileConfig: appConfig?.fileConfig,
+        ragEnabled: isRagEnabled(process.env.RAG_API_URL),
+      },
+      {
+        ...db,
+        openCheckpointDeletion,
+        deleteSharedLinks: (id) => deleteAllSharedLinksWithCleanup(id, { awaitCleanup: true }),
+        deleteSubscriptions: (id) => createSubscriptions(mongoose).purge(id),
+        deleteStoredFiles: (files) =>
+          processDeleteRequest({
+            req: Object.assign(Object.create(req), { body: {}, config: appConfig }),
+            files,
+          }),
+        ...createMCPServerCleanup(user.id),
+        onSessionsDeleted: () => clearSessionHintCookie(res),
       },
     );
-    await checkpointDeletion.cleanup();
-    await checkpointDeletion.acknowledge();
-
-    await db.deleteMessages({ user: user.id });
-    await db.deleteAllUserSessions({ userId: user.id });
-    await db.deleteTransactions({ user: user.id });
-    await db.deleteUserKey({ userId: user.id, all: true });
-    await db.deleteBalances({ user: user._id });
-    await db.deletePresets(user.id);
-    await deleteUserPluginAuth(user.id, null, true);
-    await deleteAllSharedLinksWithCleanup(user.id);
-    await deleteUserFiles(req);
-    await db.deleteFiles(null, user.id);
-    await db.deleteToolCalls(user.id);
-    await db.deleteUserAgents(user.id);
-    await db.deleteAllAgentApiKeys(user._id);
-    await db.deleteAssistants({ user: user.id });
-    await db.deleteConversationTags({ user: user.id });
-    await db.deleteAllUserMemories(user.id);
-    await db.deleteUserPrompts(user.id);
-    await db.deleteUserSkills(user.id);
-    await deleteUserMcpServers(user.id);
-    await db.deleteActions({ user: user.id });
-    await db.deleteTokens({ userId: user.id });
-    await db.removeUserFromAllGroups(user.id);
-    await db.deleteAclEntries({ principalId: user._id });
-    await db.deleteSchedulesByUser(user.id);
-    const deleteResult = await db.deleteUserById(user.id);
+    const deleteResult = await deletionAttempt.commit(() =>
+      db.deleteUserById(user.id, {
+        startedAt: triggerDeletionFence,
+        attemptId: deletionAttempt.id,
+      }),
+    );
     if (deleteResult.deletedCount !== 1) {
       throw new Error('User disappeared before account deletion could commit');
     }
@@ -552,7 +477,7 @@ const deleteUserController = async (req, res) => {
       logger.error('[deleteUserController] code environment cache invalidation failed:', error);
     });
     await purgeAgentTriggerDeliveriesForUser(user.id);
-    logger.info(`User deleted account. Email: ${user.email} ID: ${user.id}`);
+    logger.info(`User deleted account. ID: ${user.id} Tenant: ${tenantId ?? 'none'}`);
     res.status(200).send({ message: 'User deleted' });
   } catch (err) {
     // The account survives this failed attempt, so its schedules must too: restore the
@@ -592,7 +517,14 @@ const deleteUserController = async (req, res) => {
         );
       }
       try {
-        await db.cancelAgentTriggerUserDeletion(user.id, triggerDeletionFence);
+        await deletionAttempt.cancel(
+          {
+            userId: user.id,
+            startedAt: triggerDeletionFence,
+            deletionAttemptId: deletionAttempt.id,
+          },
+          db,
+        );
       } catch (fenceError) {
         logger.error('[deleteUserController] Failed to release trigger deletion fence', fenceError);
       }
@@ -630,12 +562,46 @@ const resendVerificationController = async (req, res) => {
   }
 };
 
+const requestEmailChangeController = async (req, res) => {
+  try {
+    const userId = req.user?._id?.toString?.() ?? req.user?.id?.toString?.();
+    if (!userId) {
+      return res.status(401).json({ message: 'Unauthorized' });
+    }
+    const result = await emailChangeService.requestEmailChange({
+      body: req.body,
+      userId,
+      tenantId: req.user?.tenantId,
+      allowedDomains: req.config?.registration?.allowedDomains,
+      settings: resolveEmailChangeSettings(req.config?.emailChange),
+      emailEnabled: checkEmailConfig(),
+      ip: req.ip,
+    });
+    return res.status(result.status).json({ message: result.message, code: result.code });
+  } catch (error) {
+    logger.error('[requestEmailChangeController]', error);
+    return res.status(500).json({ message: 'Something went wrong.' });
+  }
+};
+
+const confirmEmailChangeController = async (req, res) => {
+  try {
+    const result = await emailChangeService.confirmEmailChange({ body: req.body, ip: req.ip });
+    return res.status(result.status).json({ message: result.message, code: result.code });
+  } catch (error) {
+    logger.error('[confirmEmailChangeController]', error);
+    return res.status(500).json({ message: 'Something went wrong.' });
+  }
+};
+
 module.exports = {
   getUserController,
   getTermsStatusController,
   acceptTermsController,
   deleteUserController,
   verifyEmailController,
+  requestEmailChangeController,
+  confirmEmailChangeController,
   updateUserPluginsController,
   resendVerificationController,
   deleteUserMcpServers,

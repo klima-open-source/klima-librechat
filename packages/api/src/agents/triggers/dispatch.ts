@@ -10,7 +10,12 @@ export interface AgentTriggerDispatchContext {
   idempotencyKey: string;
   /** Durable delivery attempt metadata, when dispatched by the queue engine. */
   attempt?: number;
+  requeued?: boolean;
   maxAttempts?: number;
+  /** Exact queue lease that owns this preparation. */
+  deliveryClaimToken?: string;
+  completionSettleUntil?: Date;
+  requiredWorkerCapability?: string;
   signal?: AbortSignal;
 }
 
@@ -44,7 +49,15 @@ export interface AgentTriggerDispatchHandlers<FireResult, ContinueResult, SteerR
 export function dispatchAgentTrigger<FireResult, ContinueResult, SteerResult>(
   envelope: unknown,
   handlers: AgentTriggerDispatchHandlers<FireResult, ContinueResult, SteerResult>,
-  options?: { signal?: AbortSignal; attempt?: number; maxAttempts?: number },
+  options?: {
+    signal?: AbortSignal;
+    attempt?: number;
+    requeued?: boolean;
+    maxAttempts?: number;
+    deliveryClaimToken?: string;
+    completionSettleUntil?: Date;
+    requiredWorkerCapability?: string;
+  },
 ): Promise<ContinueResult | FireResult | SteerResult> {
   let normalized: AgentTriggerEnvelope;
   try {
@@ -55,7 +68,15 @@ export function dispatchAgentTrigger<FireResult, ContinueResult, SteerResult>(
   const context: AgentTriggerDispatchContext = {
     idempotencyKey: getAgentTriggerIdempotencyKey(normalized),
     ...(options?.attempt != null && { attempt: options.attempt }),
+    ...(options?.requeued && { requeued: true }),
     ...(options?.maxAttempts != null && { maxAttempts: options.maxAttempts }),
+    ...(options?.deliveryClaimToken != null && { deliveryClaimToken: options.deliveryClaimToken }),
+    ...(options?.requiredWorkerCapability != null && {
+      requiredWorkerCapability: options.requiredWorkerCapability,
+    }),
+    ...(options?.completionSettleUntil != null && {
+      completionSettleUntil: options.completionSettleUntil,
+    }),
     ...(options?.signal != null && { signal: options.signal }),
   };
   if (normalized.mode === 'fire') {

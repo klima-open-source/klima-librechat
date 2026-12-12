@@ -12,6 +12,7 @@ const mockDeleteTokens = jest.fn();
 
 jest.mock('cookie');
 jest.mock('@librechat/api', () => ({
+  clearSessionHintCookie: (res) => res.clearCookie('session_hint'),
   isEnabled: (...args) => mockIsEnabled(...args),
   math: (_value, fallback) => fallback,
   clearCloudFrontCookies: (...args) => mockClearCloudFrontCookies(...args),
@@ -259,7 +260,7 @@ describe('LogoutController', () => {
   });
 
   describe('error handling', () => {
-    it('returns 500 on logoutUser error', async () => {
+    it('returns 500 with a fixed message on logoutUser error', async () => {
       mockLogoutUser.mockRejectedValue(new Error('session error'));
       const req = buildReq();
       const res = buildRes();
@@ -267,7 +268,7 @@ describe('LogoutController', () => {
       await logoutController(req, res);
 
       expect(res.status).toHaveBeenCalledWith(500);
-      expect(res.json).toHaveBeenCalledWith({ message: 'session error' });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Logout failed' });
     });
   });
 
@@ -340,6 +341,7 @@ describe('LogoutController', () => {
       expect(mockLogoutUser).not.toHaveBeenCalled();
       expect(req.session.openidTokens).toBeDefined();
       expect(res.status).toHaveBeenCalledWith(500);
+      expect(res.json).toHaveBeenCalledWith({ message: 'Logout failed' });
     });
 
     it('fails closed before deleting auth state when the refresh-flight fence fails', async () => {
@@ -353,6 +355,7 @@ describe('LogoutController', () => {
       expect(mockLogoutUser).not.toHaveBeenCalled();
       expect(req.session.openidTokens).toBeDefined();
       expect(res.status).toHaveBeenCalledWith(500);
+      expect(res.json).toHaveBeenCalledWith({ message: 'Logout failed' });
     });
   });
 
@@ -400,6 +403,7 @@ describe('LogoutController', () => {
       expect(res.clearCookie).toHaveBeenCalledWith('openid_access_token');
       expect(res.clearCookie).toHaveBeenCalledWith('openid_id_token');
       expect(res.clearCookie).toHaveBeenCalledWith('openid_user_id');
+      expect(res.clearCookie).toHaveBeenCalledWith('session_hint');
       expect(res.clearCookie).toHaveBeenCalledWith('token_provider');
     });
 

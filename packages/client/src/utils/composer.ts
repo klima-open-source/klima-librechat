@@ -1,3 +1,5 @@
+import type { ClassValue } from 'clsx';
+import { disabledFillClasses } from './theme';
 import { cn } from './utils';
 
 /**
@@ -7,15 +9,27 @@ import { cn } from './utils';
  * padding, and feature-specific overrides stay with each owner.
  */
 export const composerSurfaceClasses = (): string =>
-  cn('border border-border-light bg-surface-chat text-text-primary transition-all duration-200');
+  cn(
+    'border border-border-light bg-surface-composer text-text-primary transition-[color,background-color,border-color,box-shadow] duration-theme-normal motion-reduce:transition-none',
+  );
 
-/** Elevation and focus-border states for the composer surface. `within` is the CSS-only
+/**
+ * The composer's travel between placements: `margin-bottom` eases with `max-width`, carrying the
+ * composer between the landing clearance and the conversation one on the same form node, so the
+ * band slides instead of jumping. Reduced motion takes the new position outright.
+ */
+export const composerPlacementTransition = (): string =>
+  cn('transition-[max-width,margin-bottom] duration-300 motion-reduce:transition-none');
+
+/** Elevation states for the composer surface. `within` is the CSS-only
  *  equivalent of the managed focused/blurred pair for surfaces that do not
- *  track focus in state. */
+ *  track focus in state. A theme whose `fieldFocusStyle` is `border` also swaps
+ *  the focused composer's edge to `border-field-focus`, as it does for a field. */
 export const composerSurfaceShadow = {
-  focused: 'shadow-lg border-border-focus',
+  focused: 'shadow-lg theme-field-border:border-border-field-focus',
   blurred: 'shadow-md',
-  within: 'shadow-md focus-within:shadow-lg focus-within:border-border-focus',
+  within:
+    'shadow-md focus-within:shadow-lg theme-field-border:focus-within:border-border-field-focus',
 } as const;
 
 /**
@@ -35,12 +49,10 @@ export const composerSubmitClasses = (): string =>
   cn(
     'flex items-center justify-center',
     'size-theme-control touch:size-theme-control-touch',
-    'rounded-theme-control-round bg-composer-submit p-theme-compact text-text-on-accent',
-    'outline-offset-4 transition-all duration-theme-normal',
-    'disabled:cursor-not-allowed disabled:bg-text-primary disabled:text-text-secondary disabled:opacity-10',
-    /* The icon sets its own on-accent colour; on the light disabled fill in dark
-       mode that is white on white, so it inverts like the pre-accent icon did. */
-    '[&:disabled_svg]:text-text-inverted',
+    'rounded-theme-composer-action bg-surface-inverted p-theme-compact text-text-inverted',
+    'outline-offset-4 transition-[color,background-color,border-color,opacity] duration-theme-normal motion-reduce:transition-none',
+    'disabled:cursor-not-allowed disabled:text-text-secondary disabled:opacity-10',
+    disabledFillClasses,
   );
 
 /**
@@ -53,8 +65,18 @@ export const composerSubmitClasses = (): string =>
  */
 export const composerControlClasses = (): string =>
   cn(
-    'group relative inline-flex items-center justify-center gap-theme-compact',
+    'group relative inline-flex items-center justify-center gap-theme-control-gap',
     'h-theme-control rounded-theme-control-round border border-border-medium',
-    'bg-transparent text-sm font-medium text-text-primary shadow-sm transition-all',
-    'hover:bg-surface-hover hover:shadow-md active:shadow-inner',
+    'bg-transparent text-sm font-medium text-text-primary transition-[color,background-color,border-color,opacity,box-shadow] duration-theme-fast motion-reduce:transition-none',
+    /** No elevation: a row of raised pills inside the composer competes with the
+     *  composer itself. The edge stays, because a fill alone against the composer
+     *  surface is under 1.2:1 and would leave the control with no visible boundary. */
+    'hover:bg-surface-hover',
   );
+
+/**
+ * Merges composer class names so a later utility replaces one from the same theme group
+ * (`h-8` takes the place of `h-theme-control`, `gap-1.5` of `gap-theme-control-gap`).
+ * Chat components call this where they extend `composerControlClasses()`.
+ */
+export const mergeComposerClasses = (...inputs: ClassValue[]): string => cn(...inputs);

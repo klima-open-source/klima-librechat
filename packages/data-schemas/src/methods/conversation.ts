@@ -1,14 +1,21 @@
 import { Buffer } from 'node:buffer';
-import { RetentionMode } from 'librechat-data-provider';
+import {
+  RetentionMode,
+  isForcedTemporaryRetention,
+  UNSEEN_REPLY_WATERMARK,
+  canonicalizeCodeWorkspaceSelections,
+} from 'librechat-data-provider';
 import type {
   AnyBulkWriteOperation,
   DeleteResult,
-  FilterQuery,
+  QueryFilter,
   Model,
-  SortOrder,
   Types,
+  UpdateQuery,
 } from 'mongoose';
+import type { CodeApprovalMode } from 'librechat-data-provider';
 import type { SearchParams } from 'meilisearch';
+import type { ClientSession } from 'mongoose';
 import type {
   IAgentEventActorCheckpoint,
   IAgentEventActorReconciliation,
@@ -18,21 +25,33 @@ import type {
   IAgentEventBindingRecord,
   IAgentTriggerDeliveryDocument,
   AppConfig,
+  FileExclusionResult,
   IChatProjectDocument,
   IActiveSubagentThreadLease,
   IConversation,
+  IMessage,
   ISharedLink,
   ISubagentThreadReservation,
+  IUser,
 } from '~/types';
 import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import type { FixedScheduleWrites } from './fixedSchedule';
 import type { MessageMethods } from './message';
 import {
+  MAX_EXCLUDED_FILES,
   MAX_AGENT_EVENT_ACTOR_DISCOVERED_TOOLS,
   MAX_AGENT_EVENT_ACTOR_ENCODING_LENGTH,
   MAX_AGENT_EVENT_ACTOR_SKILLS,
   MAX_AGENT_EVENT_ACTOR_SUMMARY_LENGTH,
   MAX_AGENT_EVENT_ACTOR_TOOL_NAME_LENGTH,
 } from '~/types/convo';
+import {
+  closeResponseScopes,
+  eraseResponseRecords,
+  createResponseRetention,
+  discoverResponseOwners,
+  createResponseConversationReplacement,
+} from './responseScope';
 import {
   activeExpirationFilter,
   buildRetentionVisibilityFilter,
@@ -43,28 +62,70 @@ import {
   updateChatProjectLastConversationForUser,
 } from './chatProject';
 import { createChatExpirationDate, createTempChatExpirationDate } from '~/utils/tempChatRetention';
+import { createGenerationFenceStorage, getGenerationWrites } from './generationFence';
+import { getTenantId, SYSTEM_TENANT_ID, runAsSystem } from '~/config/tenantContext';
 import { isAgentFadingTier, isAgentFadingTierEntries } from '~/utils/fading';
 import { isCompactionSemanticIndexProjection } from '~/types/compaction';
 import { withoutMeiliIndexing } from '~/models/plugins/mongoMeili';
+import { prepareSubagentContentDeletion } from './subagentContent';
+import { allowsLegacyProjection } from '~/common/legacySearch';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { holdFiles, holdRows, holdScope } from './fileHolds';
+import { createConversationRetention } from './retention';
+import { runAfterTransaction } from '~/utils/postCommit';
 import { isValidObjectIdString } from '~/utils/objectId';
+import { FixedScheduleConflict } from './fixedSchedule';
 import { decrementTagCounts } from './conversationTag';
+import { fixedScheduleClaim } from './fixedSchedule';
 import logger from '~/config/winston';
 
 const ACTOR_CHECKPOINT_FIELDS = [
   'agentEventActor',
+  'messageDeletionInProgress',
+  'playgroundPublication',
+  'playgroundSequence',
+  'playgroundReceipt',
+  'messageHistoryRevision',
+  'agentEventActorEpoch',
   'agentEventActorCleanup',
   'agentEventActorReconciliations',
   'agentEventActorSuspension',
 ] as const;
 
-function stripActorCheckpointFields(record: Record<string, unknown>): void {
+/** Removes each field and every dotted path beneath it, which Mongo reads as a write to the field. */
+function stripFields(record: Record<string, unknown>, fields: readonly string[]): void {
   for (const key of Object.keys(record)) {
-    if (ACTOR_CHECKPOINT_FIELDS.some((field) => key === field || key.startsWith(`${field}.`))) {
+    if (fields.some((field) => key === field || key.startsWith(`${field}.`))) {
       delete record[key];
     }
   }
 }
+
+function stripActorCheckpointFields(record: Record<string, unknown>): void {
+  stripFields(record, ACTOR_CHECKPOINT_FIELDS);
+}
+
+/** Written only by the lane methods, so no save, unset or import may reach them. */
+const LANE_PRIVATE_FIELDS = [
+  'laneGit',
+  'laneGitSeq',
+  'codeAttachmentEpoch',
+  'codeRestoreGrant',
+  'codeRunGrant',
+  'codeRestoreCommit',
+  'codeRestoredLane',
+] as const;
+
+/** The lane state a reader may see; the sequence number that fences writes stays private. */
+export type ConvoLaneGitView = Omit<NonNullable<IConversation['laneGit']>, 'seq'>;
+
+/** What a lane recorder needs to place and fence its writes, read once when its tool is created. */
+export type ConvoLaneContext = {
+  subagentThread?: IConversation['subagentThread'] | null;
+  /** Counts the owner's moves and detaches of the workspace the report is written to (the visible
+   *  root for a subagent thread); 0 until the first. */
+  codeAttachmentEpoch: number;
+};
 
 const AGENT_EVENT_ACTOR_RECEIPT_RETENTION_MS = 90 * 24 * 60 * 60_000;
 const MAX_AGENT_EVENT_ACTOR_SUSPENSION_BYTES = 64 * 1_024;
@@ -73,6 +134,11 @@ const MEILI_SEARCH_LIMIT = 1000;
 /** Ceiling for a single conversation page; the sidebar's largest request is 100. */
 const MAX_CONVO_PAGE_SIZE = 100;
 const DEFAULT_CONVO_PAGE_SIZE = 25;
+const nextMonotonicStamp = (previous?: Date): Date => {
+  const previousMs = previous?.getTime() ?? 0;
+  return new Date(Math.max(Date.now(), Number.isFinite(previousMs) ? previousMs + 1 : 0));
+};
+
 const escapeMeiliFilterValue = (value: string): string =>
   value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 
@@ -172,6 +238,14 @@ export interface AgentEventActorReconciliationStorageMetrics {
 }
 
 const ARCHIVE_CONVERSATION_BATCH_SIZE = 500;
+/**
+ * How many chats of an archive-all batch take their retention at once. Fixed on purpose, like the
+ * batch size and the project refresh beside it: it paces one request's own writes and changes
+ * nothing about which chats are archived or how they are retained, so there is no behavior to
+ * configure. Database load is already bounded by the connection pool (`MONGO_MAX_POOL_SIZE`, the
+ * driver's 100 by default), and ten keeps one user's sweep from holding most of that pool.
+ */
+const ARCHIVE_RETENTION_CONCURRENCY = 10;
 const PROJECT_STATS_REFRESH_CONCURRENCY = 10;
 const PROJECT_STATS_REFRESH_MAX_PASSES = 2;
 const PROJECT_DISCOVERY_MAX_ATTEMPTS = 3;
@@ -193,7 +267,7 @@ const subagentThreadReadRecord = (conversation: IConversation): SubagentThreadRe
 
 async function discoverProjectIds(
   Conversation: Model<IConversation>,
-  filter: FilterQuery<IConversation>,
+  filter: QueryFilter<IConversation>,
 ): Promise<string[]> {
   let lastError: unknown;
   for (let attempt = 0; attempt < PROJECT_DISCOVERY_MAX_ATTEMPTS; attempt++) {
@@ -249,43 +323,175 @@ async function refreshChatProjectStatsInBatches(
   }
 }
 
+type ArchiveCandidate = Pick<
+  IConversation,
+  '_id' | 'chatProjectId' | 'conversationId' | 'expiredAt' | 'tenantId'
+>;
+
+/** The retention an archive-all sweep gives the chats it archives, resolved once per sweep. */
+type ArchiveRetention = { temporary: boolean; deadline: Date };
+
+/** What every batch of one archive-all sweep shares. */
+type ArchiveSweep = {
+  user: string;
+  filter: QueryFilter<IConversation>;
+  archivedAt: Date;
+  retention: ArchiveRetention | null;
+};
+
+/**
+ * What the request's mode does to a chat it archives, mirroring `saveConvo`: under `all` a chat
+ * without a deadline gets the general-chat one, under `ephemeral` a chat becomes temporary on the
+ * temporary-chat deadline unless it already holds one. `null` when the mode leaves chats as they are.
+ */
+function resolveArchiveRetention(
+  interfaceConfig?: AppConfig['interfaceConfig'],
+): ArchiveRetention | null {
+  const temporary = isForcedTemporaryRetention(interfaceConfig?.retentionMode);
+  if (!temporary && interfaceConfig?.retentionMode !== RetentionMode.ALL) {
+    return null;
+  }
+  try {
+    return {
+      temporary,
+      deadline: temporary
+        ? createTempChatExpirationDate(interfaceConfig)
+        : createChatExpirationDate(interfaceConfig, false),
+    };
+  } catch (error) {
+    logger.error('[archiveAllConvos] Error creating chat expiration date:', error);
+    return { temporary, deadline: createFallbackRetentionDate() };
+  }
+}
+
+/**
+ * Runs `task` over `items`, a bounded slice at a time. Every task of a slice settles before a
+ * failure is rethrown, so none is still writing once the sweep reports it.
+ */
+async function forEachInSlices<T>(items: T[], task: (item: T) => Promise<void>): Promise<void> {
+  for (let index = 0; index < items.length; index += ARCHIVE_RETENTION_CONCURRENCY) {
+    const results = await Promise.allSettled(
+      items.slice(index, index + ARCHIVE_RETENTION_CONCURRENCY).map(task),
+    );
+    const failure = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (failure) {
+      throw failure.reason;
+    }
+  }
+}
+
+export type ConversationTitleState = Pick<
+  IConversation,
+  'title' | 'titleSetByUser' | 'titleRevision'
+>;
+
+/** A conversation's code approval mode, and when its owner last chose it outside a turn. */
+export interface StoredCodeApprovalMode {
+  mode?: CodeApprovalMode;
+  /** Epoch ms; absent when no choice was made outside a turn. */
+  changedAt?: number;
+}
+
+type SaveConversationContext = {
+  userId: string;
+  isTemporary?: boolean;
+  expiredAt?: Date;
+  interfaceConfig?: AppConfig['interfaceConfig'];
+  /** Approved title for this exact new session, including an error-only first turn. */
+  initialSession?: { conversationId: string; title: string };
+  /** A subscription fire must still be current at the first write, with this destination. */
+  initialProject?: {
+    id: string | null;
+    conversationId: string;
+    tenantId: string | null;
+    verify: () => Promise<boolean>;
+  };
+};
+
+type ConversationProjection = {
+  /** Omit message references from the MongoDB result, not from the stored conversation. */
+  omitMessages?: boolean;
+};
+
 export interface ConversationMethods {
   getConvoFiles(conversationId: string): Promise<string[]>;
   searchConversation(
     conversationId: string,
     fieldsToSelect?: string | null,
   ): Promise<IConversation | null>;
-  deleteNullOrEmptyConversations(): Promise<{
-    conversations: { deletedCount?: number };
-    messages: { deletedCount?: number };
-  }>;
   saveConvo(
-    ctx: {
-      userId: string;
-      isTemporary?: boolean;
-      expiredAt?: Date;
-      interfaceConfig?: AppConfig['interfaceConfig'];
-    },
+    ctx: SaveConversationContext,
     data: { conversationId: string; newConversationId?: string; [key: string]: unknown },
-    metadata?: {
+    metadata?: ConversationProjection & {
       context?: string;
       unsetFields?: Record<string, number>;
       noUpsert?: boolean;
       createdAtOnInsert?: Date;
       preserveUpdatedAt?: boolean;
+      titleSource?: 'manual' | 'generated';
       /** Same-tenant persisted agent already resolved by the request layer. */
       initialAgentId?: string | null;
       /** `_id`s of messages this save just wrote. When present, they are appended with
        *  `$addToSet` and the O(n) read-and-rewrite of the `messages` array is skipped;
        *  every save without this option still rebuilds the array from the database. */
-      appendMessageIds?: Types.ObjectId[];
+      /** Casts plain string ids, so callers outside this package need not name the id type. */
+      appendMessageIds?: Array<Types.ObjectId | string>;
+      /** Advance the reply version and clear the catch-up after persisting an assistant reply. */
+      stampReply?: boolean;
+      /** Durable messageId paired atomically with a reply stamp. */
+      replyMessageId?: string;
     },
   ): Promise<IConversation | { message: string } | null>;
+  /**
+   * Stamps forced-temporary retention onto an existing conversation and, optionally, some of its
+   * messages, for writes that bypass the retention-aware save path. Reuses the stored deadline
+   * rather than opening a new window, never upserts, never rewrites `messages`, and releases the
+   * conversation's bookmark counts exactly once when it stops being visible.
+   */
+  stampForcedRetention(
+    ctx: { userId: string; interfaceConfig?: AppConfig['interfaceConfig'] },
+    target: { conversationId: string; messageIds?: string[] },
+  ): Promise<Date | undefined>;
+  setConvoCodeApprovalMode(
+    user: string,
+    conversationId: string,
+    mode: CodeApprovalMode,
+  ): Promise<void>;
+  /**
+   * Records the owner's choice made outside a turn, stamped so a turn already running reads it
+   * and its own later writes leave it in place. False when the caller owns no such conversation.
+   */
+  changeConvoCodeApprovalMode(
+    user: string,
+    conversationId: string,
+    mode: CodeApprovalMode,
+  ): Promise<boolean>;
+  /** The stored mode and when the owner last changed it outside a turn. */
+  getConvoCodeApprovalMode(user: string, conversationId: string): Promise<StoredCodeApprovalMode>;
+  /**
+   * Records a turn's mode unless the owner changed it at or after `since` (epoch ms), so a
+   * turn's late write never undoes a choice made while it ran. True when the mode was written.
+   */
+  recordTurnCodeApprovalMode(
+    user: string,
+    conversationId: string,
+    mode: CodeApprovalMode,
+    since: number,
+  ): Promise<boolean>;
   setConvoPinned(
     user: string,
     conversationId: string,
     pinned: boolean,
   ): Promise<IConversation | null>;
+  getConvoExcludedFiles(conversationId: string, user?: string): Promise<string[]>;
+  setConvoFileExclusion(
+    user: string,
+    conversationId: string,
+    fileIds: string[],
+    excluded: boolean,
+  ): Promise<FileExclusionResult>;
   appendConvoMessageReference(
     user: string,
     conversationId: string,
@@ -298,12 +504,54 @@ export interface ConversationMethods {
     IConversation,
     'conversationId' | 'codeEnvironmentMode' | 'codeWorkspaces' | 'codeEnvironmentRevision'
   > | null>;
+  reserveConvoLaneGitSeq(user: string, conversationId: string): Promise<number | null>;
+  getConvoLaneContext(user: string, conversationId: string): Promise<ConvoLaneContext | null>;
+  setConvoLaneGit(input: {
+    user: string;
+    conversationId: string;
+    laneGit: Pick<NonNullable<IConversation['laneGit']>, 'branch' | 'head'>;
+    repo?: string;
+    /** A pull request the command's output linked to; replaces the one recorded for the lane. */
+    pullRequest?: number;
+    /** Reserved with `reserveConvoLaneGitSeq` when the command settled. */
+    seq: number;
+    /** The workspace the command ran in; the write applies only while the chat is still on it. */
+    workspace?: {
+      environmentId: string;
+      workspaceId: string;
+      required?: boolean;
+      /** The attachment epoch read when the tool was created; see `getConvoLaneContext`. */
+      epoch?: number;
+    };
+  }): Promise<boolean>;
+  getConvoLaneGit(
+    user: string,
+    conversationId: string,
+  ): Promise<Omit<NonNullable<IConversation['laneGit']>, 'seq'> | null>;
+  getConvosLaneGit(
+    user: string,
+    conversationIds: string[],
+  ): Promise<Array<{ conversationId: string; laneGit: ConvoLaneGitView }>>;
+  addConvoToolApprovalAllows(input: {
+    user: string;
+    conversationId: string;
+    toolNames: string[];
+    max: number;
+  }): Promise<boolean>;
+  readScheduleRetryCodeEnvironmentDecision(scope: {
+    user: string;
+    tenantId: string | null;
+    conversationId: string;
+  }): Promise<Pick<
+    IConversation,
+    'conversationId' | 'codeEnvironmentMode' | 'codeWorkspaces' | 'codeAttachmentEpoch'
+  > | null>;
   readAdmittedConvoCodeEnvironmentDecision(
     user: string,
     conversationId: string,
   ): Promise<Pick<
     IConversation,
-    'conversationId' | 'codeEnvironmentMode' | 'codeWorkspaces'
+    'conversationId' | 'codeEnvironmentMode' | 'codeWorkspaces' | 'codeAttachmentEpoch'
   > | null>;
   replaceConvoCodeEnvironmentDecision(
     params: {
@@ -334,6 +582,11 @@ export interface ConversationMethods {
       sortBy?: string;
       sortDirection?: string;
       projectId?: string;
+      updatedAfter?: Date;
+      createdAfter?: Date;
+      endpoints?: string[];
+      hasFiles?: boolean;
+      sharedOnly?: boolean;
     },
   ): Promise<{ conversations: IConversation[]; nextCursor: string | null }>;
   getConvosQueried(
@@ -346,7 +599,20 @@ export interface ConversationMethods {
     nextCursor: string | null;
     convoMap: Record<string, unknown>;
   }>;
-  getConvo(user: string, conversationId: string): Promise<IConversation | null>;
+  getConvo(
+    user: string,
+    conversationId: string,
+    options?: ConversationProjection,
+  ): Promise<IConversation | null>;
+  getSessionStartState(
+    user: string,
+    conversationId: string,
+  ): Promise<Pick<IConversation, 'sessionStarted' | 'isTemporary' | 'expiredAt'> | null>;
+  getConvoForDisplay(
+    user: string,
+    conversationId: string,
+  ): Promise<(IConversation & { messageDeletionLocked?: boolean }) | null>;
+  getConvoTitleState(user: string, conversationId: string): Promise<ConversationTitleState | null>;
   getSubagentThreadForParent(input: {
     user: string;
     parentConversationId: string;
@@ -388,6 +654,7 @@ export interface ConversationMethods {
     settlementAuthority?: AgentEventActorSettlementAuthority;
   }): Promise<AgentEventActorCommitResult>;
   storeAgentEventActorSuspension(input: {
+    expectedEpoch?: number;
     user: string;
     conversationId: string;
     tenantId?: string;
@@ -522,25 +789,60 @@ export interface ConversationMethods {
     user: string,
     conversationId: string,
     tenantId?: string | null,
-  ): Promise<Pick<IConversation, 'user' | 'tenantId' | 'subagentThread'> | null>;
+  ): Promise<Pick<
+    IConversation,
+    | 'user'
+    | 'tenantId'
+    | 'subagentThread'
+    | 'messageHistoryRevision'
+    | 'playgroundSequence'
+    | 'playgroundPublication'
+  > | null>;
   getConvoRetention(
     user: string,
     conversationId: string,
   ): Promise<Pick<IConversation, 'expiredAt' | 'isTemporary'> | null>;
   getConvoTitle(user: string, conversationId: string): Promise<string | null>;
+  markConvoSeen(
+    user: string,
+    conversationId: string,
+    observedResponseAt?: Date,
+  ): Promise<{ modified: boolean }>;
+  markConvoUnread(
+    user: string,
+    conversationId: string,
+  ): Promise<{
+    modified: boolean;
+    lastResponseAt?: Date;
+    lastResponseMessageId?: string;
+    lastResponseIsManual?: boolean;
+    isMarkedUnread?: boolean;
+  }>;
+  stampConvoLastResponse(
+    user: string,
+    conversationId: string,
+    responseMessageId: string,
+  ): Promise<{ lastResponseAt: Date; lastResponseMessageId: string; updatedAt?: Date } | null>;
   deleteConvos(
     user: string,
-    filter: FilterQuery<IConversation>,
+    filter: QueryFilter<IConversation>,
     options?: {
       beforeDelete?: (conversationIds: string[]) => Promise<void>;
       allowEmpty?: boolean;
     },
   ): Promise<DeleteResult & { messages: DeleteResult; conversationIds: string[] }>;
-  archiveAllConvos(user: string): Promise<{ archivedCount: number }>;
+  /** Applies the request's retention mode to each chat it archives, as archiving one chat does. */
+  archiveAllConvos(
+    user: string,
+    interfaceConfig?: AppConfig['interfaceConfig'],
+  ): Promise<{ archivedCount: number }>;
 }
 
 export interface ConversationMethodDeps
-  extends Pick<MessageMethods, 'getMessages' | 'deleteMessages'> {
+  extends Pick<MessageMethods, 'getMessages' | 'deleteMessages'>,
+    FixedScheduleWrites {
+  /** Private data-schemas transaction for canonical response turn saves. */
+  saveSession?: ClientSession;
   searchMessages?: MessageMethods['searchMessages'];
   deleteAgentQueuedTurns?: (
     user: string,
@@ -554,13 +856,88 @@ export interface ConversationMethodDeps
     user: string,
     conversationIds: string[],
   ) => Promise<void>;
+  /** Whether the deployment serves shared links; omitted means enabled. */
+  allowSharedLinks?: boolean;
 }
 
 export function createConversationMethods(
   mongoose: typeof import('mongoose'),
   deps?: ConversationMethodDeps,
 ): ConversationMethods {
+  const retainResponses = createResponseRetention(mongoose, deps?.saveSession);
+  const { convertToTemporary, stampForcedRetention } = createConversationRetention(
+    mongoose,
+    deps?.saveSession,
+    deps,
+  );
+  const allowSharedLinks = deps?.allowSharedLinks !== false;
+  const prepareResponseReplacement = createResponseConversationReplacement(mongoose);
   let legacyReceiptExpiryCursor: Types.ObjectId | undefined;
+
+  /**
+   * Stamps a real assistant reply with a strictly increasing server value.
+   *
+   * The read and write are a classic compare-and-set pair so this remains compatible with
+   * DocumentDB: concurrent writers that read the same value retry against the winner and use
+   * `max(now, previous + 1ms, updatedAt + 1ms)`. Advancing both versions makes the reply itself
+   * distinguishable from a metadata-only promotion. Only a successful write supplies a stamp.
+   */
+  async function stampReplyWithCas(
+    Conversation: Model<IConversation>,
+    filter: QueryFilter<IConversation>,
+    responseMessageId: string,
+    projection?: Record<string, 0 | 1>,
+  ): Promise<{ stamp: Date; conversation: Partial<IConversation> } | null> {
+    const replyFilter = { ...filter, isTemporary: { $ne: true } };
+    for (;;) {
+      const current = await Conversation.findOne(replyFilter)
+        .select({ lastResponseAt: 1, updatedAt: 1 })
+        .lean<Pick<IConversation, 'lastResponseAt' | 'updatedAt'> | null>();
+      if (!current) {
+        return null;
+      }
+      const previous = current.lastResponseAt;
+      const latestActivity =
+        current.updatedAt && (!previous || current.updatedAt > previous)
+          ? current.updatedAt
+          : previous;
+      const stamp = nextMonotonicStamp(latestActivity);
+      const casFilter: QueryFilter<IConversation> =
+        previous == null
+          ? {
+              ...replyFilter,
+              updatedAt: current.updatedAt ?? null,
+              $or: [{ lastResponseAt: null }, { lastResponseAt: { $exists: false } }],
+            }
+          : { ...replyFilter, lastResponseAt: previous, updatedAt: current.updatedAt ?? null };
+      const stamped = await Conversation.findOneAndUpdate(
+        casFilter,
+        {
+          $set: {
+            lastResponseAt: stamp,
+            lastResponseMessageId: responseMessageId,
+            isMarkedUnread: false,
+            lastSeenAt: new Date(UNSEEN_REPLY_WATERMARK),
+          },
+          $unset: { lastResponseIsManual: '' },
+          $max: { updatedAt: stamp },
+        },
+        { new: true, projection, timestamps: false },
+      ).lean<Partial<IConversation> | null>();
+      if (stamped) {
+        return { stamp, conversation: stamped };
+      }
+    }
+  }
+  async function generationFilter(user: string, conversationId: string) {
+    const fence = getGenerationWrites();
+    if (!fence || fence.user !== user || fence.conversationId !== conversationId) return {};
+    const target = await createGenerationFenceStorage(mongoose).reserveConversation(
+      fence,
+      fence.epoch,
+    );
+    return target ? { _id: target.id, generationWriteEpoch: fence.epoch } : null;
+  }
 
   function getMessageMethods() {
     if (!deps) {
@@ -569,13 +946,13 @@ export function createConversationMethods(
     return deps;
   }
 
-  function getVisibleConversationRetentionFilter(): FilterQuery<IConversation> {
+  function getVisibleConversationRetentionFilter(): QueryFilter<IConversation> {
     return buildRetentionVisibilityFilter<IConversation>();
   }
 
   /** Child threads are durable execution records, not user-navigable conversations. */
-  function getHumanConversationFilter(): FilterQuery<IConversation> {
-    return { subagentThread: { $exists: false } } as FilterQuery<IConversation>;
+  function getHumanConversationFilter(): QueryFilter<IConversation> {
+    return { subagentThread: { $exists: false } };
   }
 
   /**
@@ -598,14 +975,53 @@ export function createConversationMethods(
   /**
    * Retrieves a single conversation for a given user and conversation ID.
    */
-  async function getConvo(user: string, conversationId: string) {
+  async function getConvo(user: string, conversationId: string, options?: ConversationProjection) {
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      return await Conversation.findOne({ user, conversationId }).lean<IConversation>();
+      return await Conversation.findOne(
+        { user, conversationId },
+        options?.omitMessages ? { messages: 0 } : undefined,
+      )
+        .select('+sessionStarted')
+        .lean<IConversation>();
     } catch (error) {
       logger.error('[getConvo] Error getting single conversation', error);
       throw new Error('Error getting single conversation');
     }
+  }
+
+  async function getSessionStartState(user: string, conversationId: string) {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    return Conversation.findOne({ user, conversationId })
+      .select('sessionStarted isTemporary expiredAt -_id')
+      .lean<Pick<IConversation, 'sessionStarted' | 'isTemporary' | 'expiredAt'>>();
+  }
+
+  /** Expose the history-edit capability without returning private actor state to the browser. */
+  async function getConvoForDisplay(user: string, conversationId: string) {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const stored = await Conversation.findOne({ user, conversationId })
+      .select('+agentEventActor +agentEventActorSuspension')
+      .lean<IConversation>();
+    if (!stored) return null;
+    const { agentEventActor, agentEventActorSuspension } = stored;
+    delete stored.agentEventActor;
+    delete stored.agentEventActorSuspension;
+    const locked =
+      agentEventActor?.checkpoint != null ||
+      agentEventActor?.summary != null ||
+      (agentEventActorSuspension != null && agentEventActorSuspension.status !== 'closed');
+    return locked ? Object.assign(stored, { messageDeletionLocked: true }) : stored;
+  }
+
+  async function getConvoTitleState(
+    user: string,
+    conversationId: string,
+  ): Promise<ConversationTitleState | null> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    return Conversation.findOne({ user, conversationId })
+      .select('title titleSetByUser titleRevision -_id')
+      .lean<ConversationTitleState>();
   }
 
   /** Resolves a child only through its owning parent and includes its private live lease. */
@@ -745,6 +1161,7 @@ export function createConversationMethods(
 
   /** Publishes one SDK-issued suspension, or atomically replaces its exact claimed predecessor. */
   async function storeAgentEventActorSuspension(input: {
+    expectedEpoch?: number;
     user: string;
     conversationId: string;
     tenantId?: string;
@@ -765,7 +1182,7 @@ export function createConversationMethods(
       input.previous,
     );
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const predecessor: FilterQuery<IConversation> =
+    const predecessor: QueryFilter<IConversation> =
       input.previous == null
         ? {
             $or: [
@@ -780,6 +1197,9 @@ export function createConversationMethods(
             'agentEventActorSuspension.resumeAttemptId': input.previous.resumeAttemptId,
           };
     const ownership = {
+      messageDeletionInProgress: null,
+      playgroundPublication: null,
+      agentEventActorEpoch: input.expectedEpoch || null,
       user: input.user,
       conversationId: input.conversationId,
       subagentThread: { $exists: true },
@@ -974,7 +1394,7 @@ export function createConversationMethods(
     claimedResumeAttemptId?: string;
   }): Promise<{ status: 'cancelled' | 'stale' }> {
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const suspensionOwner =
+    const suspensionOwner: QueryFilter<IConversation> =
       input.claimedResumeAttemptId == null
         ? { 'agentEventActorSuspension.status': { $in: ['pending', 'pending_owned'] } }
         : {
@@ -1108,7 +1528,9 @@ export function createConversationMethods(
      * the head fields unchanged, so the CAS must also require the invalidation
      * epoch observed at preparation. `null` matches a document that has never
      * been invalidated. */
-    const expectedFilter: FilterQuery<IConversation> = {
+    const expectedFilter: QueryFilter<IConversation> = {
+      messageDeletionInProgress: null,
+      playgroundPublication: null,
       agentEventActorEpoch: input.expectedEpoch === 0 ? null : input.expectedEpoch,
       /** A legacy turn in flight has not yet persisted its messages, so no
        * fork rebuild can be complete — refuse the commit outright rather than
@@ -1155,7 +1577,7 @@ export function createConversationMethods(
               input.expected.requiresColdStart === true ? true : { $ne: true },
           }),
     };
-    const settlementFilter: FilterQuery<IConversation> =
+    const settlementFilter: QueryFilter<IConversation> =
       input.settlementAuthority == null
         ? {}
         : {
@@ -1319,7 +1741,7 @@ export function createConversationMethods(
     token: string;
   }): Promise<boolean> {
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const ownership: FilterQuery<IConversation> = {
+    const ownership: QueryFilter<IConversation> = {
       user: input.user,
       conversationId: input.conversationId,
       subagentThread: { $exists: true },
@@ -1810,7 +2232,12 @@ export function createConversationMethods(
 
   /** Bounded mixed-version cleanup for terminal receipts embedded by older
    * builds. New receipts expire through the delivery collection TTL index,
-   * but dormant legacy conversations need an independent retirement path. */
+   * but dormant legacy conversations need an independent retirement path.
+   * Each call reads one page and the next resumes after it, restarting at the
+   * end. Only a page holding an expired receipt reports `activity`: a page of
+   * live conversations is not work, and counting it would hold the caller's
+   * idle back-off at its base interval for as long as the collection spans
+   * more than one page, which is the whole walk. */
   async function expireLegacyAgentEventActorReceipts(
     now: Date,
     limit = 100,
@@ -1854,9 +2281,6 @@ export function createConversationMethods(
       return 0;
     }
     legacyReceiptExpiryCursor = candidates[candidates.length - 1]._id;
-    // A full page is not an empty sweep: later conversations may contain
-    // expired receipts. Keep scanning at base cadence until the page walk ends.
-    if (activity != null && candidates.length === boundedLimit) activity.found = true;
     const expiredInvocationIds = [
       ...new Set(
         candidates.flatMap((candidate) =>
@@ -1960,7 +2384,7 @@ export function createConversationMethods(
     }
   }
 
-  function subagentLeaseTenantFilter(tenantId?: string): FilterQuery<IConversation> {
+  function subagentLeaseTenantFilter(tenantId?: string): QueryFilter<IConversation> {
     return tenantId == null ? { tenantId: { $exists: false } } : { tenantId };
   }
 
@@ -2112,8 +2536,18 @@ export function createConversationMethods(
           ...tenantFilter,
           ...activeExpirationFilter<IConversation>(),
         },
-        'user tenantId subagentThread',
-      ).lean<Pick<IConversation, 'user' | 'tenantId' | 'subagentThread'>>();
+        'user tenantId subagentThread messageHistoryRevision +playgroundSequence +playgroundPublication',
+      ).lean<
+        Pick<
+          IConversation,
+          | 'user'
+          | 'tenantId'
+          | 'subagentThread'
+          | 'messageHistoryRevision'
+          | 'playgroundSequence'
+          | 'playgroundPublication'
+        >
+      >();
     } catch (error) {
       logger.error('[getConvoOwnership] Error checking conversation ownership', error);
       throw new Error('Error checking conversation ownership');
@@ -2135,38 +2569,6 @@ export function createConversationMethods(
     } catch (error) {
       logger.error('[getConvoRetention] Error getting conversation retention fields', error);
       throw new Error('Error getting conversation retention fields');
-    }
-  }
-
-  /**
-   * Deletes conversations and messages with null or empty IDs.
-   */
-  async function deleteNullOrEmptyConversations() {
-    try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      const { deleteMessages } = getMessageMethods();
-      const filter = {
-        $or: [
-          { conversationId: null },
-          { conversationId: '' },
-          { conversationId: { $exists: false } },
-        ],
-      };
-
-      const result = await Conversation.deleteMany(filter);
-      const messageDeleteResult = await deleteMessages(filter);
-
-      logger.info(
-        `[deleteNullOrEmptyConversations] Deleted ${result.deletedCount} conversations and ${messageDeleteResult.deletedCount} messages`,
-      );
-
-      return {
-        conversations: result,
-        messages: messageDeleteResult,
-      };
-    } catch (error) {
-      logger.error('[deleteNullOrEmptyConversations] Error deleting conversations', error);
-      throw new Error('Error deleting conversations with null or empty conversationId');
     }
   }
 
@@ -2194,12 +2596,9 @@ export function createConversationMethods(
       isTemporary,
       expiredAt,
       interfaceConfig,
-    }: {
-      userId: string;
-      isTemporary?: boolean;
-      expiredAt?: Date;
-      interfaceConfig?: AppConfig['interfaceConfig'];
-    },
+      initialProject,
+      initialSession,
+    }: SaveConversationContext,
     {
       conversationId,
       newConversationId,
@@ -2209,16 +2608,21 @@ export function createConversationMethods(
       newConversationId?: string;
       [key: string]: unknown;
     },
-    metadata?: {
-      context?: string;
-      unsetFields?: Record<string, number>;
-      noUpsert?: boolean;
-      createdAtOnInsert?: Date;
-      preserveUpdatedAt?: boolean;
-      initialAgentId?: string | null;
-      appendMessageIds?: Types.ObjectId[];
-    },
+    metadata?: Parameters<ConversationMethods['saveConvo']>[2],
   ) {
+    const claim = fixedScheduleClaim(deps);
+    const fence = getGenerationWrites();
+    const fenced = fence?.user === userId && fence.conversationId === conversationId;
+    const reserved = fenced
+      ? await createGenerationFenceStorage(mongoose).reserveConversation(fence, fence.epoch)
+      : undefined;
+    if (reserved === null) return null;
+    const target = reserved?.id;
+    const strictProject =
+      initialProject?.conversationId === (newConversationId ?? conversationId) &&
+      metadata?.noUpsert !== true
+        ? initialProject
+        : undefined;
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       const { getMessages } = getMessageMethods();
@@ -2229,9 +2633,28 @@ export function createConversationMethods(
 
       const appendMessageIds = metadata?.appendMessageIds;
       const update: Record<string, unknown> = { ...convo, user: userId };
+      delete update.generationWriteEpoch;
       delete update.isTemporary;
       delete update.expiredAt;
+      /* Read-state fields are server-owned. A stale marker must never be reintroduced by a
+       * metadata save after a real reply cleared it. */
+      delete update.lastResponseIsManual;
+      delete update.isMarkedUnread;
+      delete update.lastResponseAt;
+      delete update.lastResponseMessageId;
       delete update.initial_agent_id;
+      delete update.titleSetByUser;
+      delete update.sessionStarted;
+      delete update.titleRevision;
+      if (metadata?.titleSource === 'manual') {
+        update.titleSetByUser = true;
+      }
+      /* Remembered tool approvals are granted only by a validated resume. */
+      delete update.toolApprovalAllows;
+      /* The left-out files change one id at a time through `setConvoFileExclusion`; a save that
+       * carries a copy of the list would put back what another tab just changed. */
+      delete update.excludedFiles;
+      stripFields(update, LANE_PRIVATE_FIELDS);
       /** Ordinary saves may seed a decision, but only an explicit move may replace it. */
       const decisionOnInsert = {
         ...(convo.codeEnvironmentMode != null && {
@@ -2240,62 +2663,87 @@ export function createConversationMethods(
         ...(convo.codeWorkspaces != null && { codeWorkspaces: convo.codeWorkspaces }),
       };
       delete update.codeEnvironmentRevision;
+      delete update.codeApprovalModeChangedAt;
       delete update.codeEnvironmentMode;
       delete update.codeWorkspaces;
       stripActorCheckpointFields(update);
+      stripFields(update, [
+        'retentionAligned',
+        'retentionTags',
+        'retentionDeadline',
+        'fixedScheduleHold',
+        'fixedScheduleClaim',
+      ]);
       if (appendMessageIds == null) {
         update.messages = await getMessages({ conversationId, user: userId }, '_id');
       } else {
         delete update.messages;
       }
       const unsetFields: Record<string, number> = { ...(metadata?.unsetFields ?? {}) };
+      delete unsetFields.generationWriteEpoch;
+      delete unsetFields.lastResponseIsManual;
+      delete unsetFields.isMarkedUnread;
+      delete unsetFields.lastResponseMessageId;
+      delete unsetFields.lastResponseAt;
       delete unsetFields.initial_agent_id;
+      delete unsetFields.titleSetByUser;
+      delete unsetFields.sessionStarted;
+      delete unsetFields.titleRevision;
+      delete unsetFields.toolApprovalAllows;
+      delete unsetFields.excludedFiles;
+      stripFields(unsetFields, LANE_PRIVATE_FIELDS);
       delete unsetFields.codeEnvironmentRevision;
+      delete unsetFields.codeApprovalModeChangedAt;
       delete unsetFields.codeEnvironmentMode;
       delete unsetFields.codeWorkspaces;
       stripActorCheckpointFields(unsetFields);
-
-      if (Object.prototype.hasOwnProperty.call(update, 'chatProjectId') && update.chatProjectId) {
-        const chatProjectId = typeof update.chatProjectId === 'string' ? update.chatProjectId : '';
-        let isValidChatProject = isValidObjectIdString(chatProjectId);
-
-        if (isValidChatProject) {
+      stripFields(unsetFields, [
+        'retentionAligned',
+        'retentionTags',
+        'retentionDeadline',
+        'fixedScheduleHold',
+        'fixedScheduleClaim',
+      ]);
+      let chatProjectIdOnInsert: string | undefined;
+      // Turn saves may seed a new conversation, never move or detach an existing one.
+      const candidate = strictProject?.id ?? update.chatProjectId;
+      delete update.chatProjectId;
+      delete unsetFields.chatProjectId;
+      if (strictProject == null && metadata?.noUpsert !== true && typeof candidate === 'string') {
+        if (isValidObjectIdString(candidate)) {
           const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
           const project = await ChatProject.exists({
-            _id: new mongoose.Types.ObjectId(chatProjectId),
+            _id: new mongoose.Types.ObjectId(candidate),
             user: userId,
-          });
-          isValidChatProject = project != null;
+          }).session(deps?.saveSession ?? null);
+          if (project != null) {
+            chatProjectIdOnInsert = candidate;
+          }
         }
-
-        if (!isValidChatProject) {
-          delete update.chatProjectId;
-          unsetFields.chatProjectId = 1;
-        }
-      }
-
-      const mayChangeProjectMembership =
-        Object.prototype.hasOwnProperty.call(update, 'chatProjectId') ||
-        Object.prototype.hasOwnProperty.call(unsetFields, 'chatProjectId');
-      let previousChatProjectId: string | null = null;
-      if (mayChangeProjectMembership) {
-        const existing = await Conversation.findOne(
-          { conversationId, user: userId },
-          'chatProjectId',
-        ).lean<{ chatProjectId?: string | null } | null>();
-        previousChatProjectId = existing?.chatProjectId ?? null;
       }
 
       if (newConversationId) {
         update.conversationId = newConversationId;
       }
 
-      let retentionOnInsert: { expiredAt: Date; isTemporary: false } | undefined;
+      let retentionOnInsert: { expiredAt: Date; isTemporary: boolean } | undefined;
+      const forcedTemporary = isForcedTemporaryRetention(interfaceConfig?.retentionMode);
       if (expiredAt instanceof Date && !Number.isNaN(expiredAt.getTime())) {
-        if (typeof isTemporary === 'boolean') {
+        if (forcedTemporary) {
+          update.isTemporary = true;
+        } else if (typeof isTemporary === 'boolean') {
           update.isTemporary = isTemporary;
         }
         update.expiredAt = expiredAt;
+      } else if (forcedTemporary) {
+        update.isTemporary = true;
+        try {
+          update.expiredAt = createTempChatExpirationDate(interfaceConfig);
+        } catch (err) {
+          logger.error('Error creating temporary chat expiration date:', err);
+          logger.info(`---\`saveConvo\` context: ${metadata?.context}`);
+          update.expiredAt = createFallbackRetentionDate();
+        }
       } else if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
         if (typeof isTemporary === 'boolean') {
           update.isTemporary = isTemporary;
@@ -2340,6 +2788,73 @@ export function createConversationMethods(
         update.expiredAt = null;
       }
 
+      const responseDeadline =
+        update.expiredAt instanceof Date ? update.expiredAt : retentionOnInsert?.expiredAt;
+      const retention =
+        responseDeadline != null || interfaceConfig?.retentionMode === RetentionMode.ALL;
+      const claimWrite =
+        claim &&
+        (() => claim({ user: userId, conversationId }, { retention, session: deps?.saveSession }));
+      /** Files the conversation lists are made safe before it is saved, as for a message. */
+      await holdFiles(
+        mongoose,
+        Array.isArray(update.files) ? (update.files as string[]) : [],
+        holdScope(userId),
+        { expiredAt: responseDeadline },
+      );
+      if (forcedTemporary && responseDeadline) {
+        // Only the insert may set a deadline directly. Existing parents select a single
+        // deadline through stampForcedRetention, even when two cached turns race.
+        retentionOnInsert = { expiredAt: responseDeadline, isTemporary: true };
+        delete update.expiredAt;
+        delete update.isTemporary;
+        delete unsetFields.expiredAt;
+        delete unsetFields.isTemporary;
+      }
+      const replacingConversationId = newConversationId && newConversationId !== conversationId;
+      if ((!forcedTemporary && responseDeadline) || replacingConversationId) {
+        const stored = await Conversation.findOne({ user: userId, conversationId })
+          .session(deps?.saveSession ?? null)
+          .select('tenantId expiredAt isTemporary')
+          .lean<
+            Pick<IConversation, 'tenantId' | 'expiredAt' | 'isTemporary'> & { _id: Types.ObjectId }
+          >();
+        const contextTenant = getTenantId();
+        const responseOwner = {
+          userId,
+          tenantId:
+            stored?.tenantId ?? (contextTenant === SYSTEM_TENANT_ID ? undefined : contextTenant),
+        };
+        // Conversation IDs are shared foreign keys for messages, approvals, jobs
+        // and checkpoints. newConversationId assigns an initial ID, never renames
+        // a persisted conversation independently of those resources.
+        if (
+          replacingConversationId &&
+          (stored || !(await prepareResponseReplacement(responseOwner, conversationId)))
+        ) {
+          return { message: 'Conversation ID cannot be replaced after persistence.' };
+        }
+        const deadline = responseDeadline ?? stored?.expiredAt;
+        if (deadline) {
+          if (claimWrite) await claimWrite();
+          await retainResponses(
+            responseOwner,
+            newConversationId || conversationId,
+            stored?.expiredAt && stored.expiredAt < deadline ? stored.expiredAt : deadline,
+          );
+        }
+        /* The write below would hide a stored chat while it still counted toward its bookmarks;
+         * converting it first, as `stampForcedRetention` does, releases them once. */
+        if (
+          stored != null &&
+          stored.isTemporary !== true &&
+          update.isTemporary === true &&
+          update.expiredAt instanceof Date
+        ) {
+          await convertToTemporary(userId, stored._id, update.expiredAt);
+        }
+      }
+
       const createdAtOnInsert =
         metadata?.createdAtOnInsert instanceof Date &&
         !Number.isNaN(metadata.createdAtOnInsert.getTime())
@@ -2360,7 +2875,7 @@ export function createConversationMethods(
         timestampOptions.timestamps = false;
       }
 
-      const canUpsert = metadata?.noUpsert !== true;
+      const canUpsert = metadata?.noUpsert !== true && metadata?.titleSource !== 'generated';
       const initialAgentId =
         canUpsert &&
         typeof metadata?.initialAgentId === 'string' &&
@@ -2368,13 +2883,43 @@ export function createConversationMethods(
           ? metadata.initialAgentId
           : null;
 
+      const titleOnInsert =
+        canUpsert && initialSession?.conversationId === (newConversationId ?? conversationId)
+          ? initialSession.title
+          : undefined;
+      if (titleOnInsert) {
+        delete update.title;
+        delete unsetFields.title;
+      }
+
       const buildOperation = (setFields: Record<string, unknown>) => {
-        const operation: Record<string, unknown> = { $set: setFields };
+        const operation: Record<string, unknown> = {
+          $set: target ? { ...setFields, conversationId } : setFields,
+        };
+        if (metadata?.titleSource === 'manual') {
+          operation.$inc = { titleRevision: 1 };
+        }
         if (appendMessageIds != null && appendMessageIds.length > 0) {
           operation.$addToSet = { messages: { $each: appendMessageIds } };
         }
+        /* Two responses can persist concurrently, and the older one can reach the write last.
+         * `$max` keeps whichever stamp is later without a pipeline update, which the
+         * DocumentDB targets rule out. */
+        if (setFields.lastResponseAt instanceof Date) {
+          const { lastResponseAt, ...withoutReplyStamp } = setFields;
+          operation.$set = {
+            ...withoutReplyStamp,
+            isMarkedUnread: false,
+            lastSeenAt: new Date(UNSEEN_REPLY_WATERMARK),
+          };
+          operation.$max = { lastResponseAt };
+          operation.$unset = { lastResponseIsManual: '' };
+        }
         if (Object.keys(unsetFields).length > 0) {
-          operation.$unset = unsetFields;
+          operation.$unset = {
+            ...(operation.$unset as Record<string, unknown> | undefined),
+            ...unsetFields,
+          };
         }
         const createdAtForInsert = updatesArchiveState
           ? (createdAtOnInsert ??
@@ -2382,26 +2927,112 @@ export function createConversationMethods(
           : createdAtOnInsert;
         operation.$setOnInsert = {
           initial_agent_id: initialAgentId,
+          ...(titleOnInsert && {
+            title: titleOnInsert,
+            titleSetByUser: true,
+            sessionStarted: true,
+          }),
           ...decisionOnInsert,
           ...retentionOnInsert,
+          ...(chatProjectIdOnInsert ? { chatProjectId: chatProjectIdOnInsert } : {}),
           ...(createdAtForInsert ? { createdAt: createdAtForInsert } : {}),
         };
         return operation;
       };
 
-      const baseFilter = { conversationId, user: userId };
+      const baseFilter = {
+        ...(target && fence
+          ? { _id: target, generationWriteEpoch: fence.epoch }
+          : { conversationId, user: userId }),
+        // Initial ID assignment must never match a source inserted after the
+        // absence check. Upsert may create the new ID, but cannot rename that row.
+        ...(replacingConversationId ? { _id: { $exists: false } } : {}),
+        ...(metadata?.titleSource === 'generated' && {
+          titleSetByUser: { $ne: true },
+          title: { $in: [null, '', 'New Chat'] },
+        }),
+      };
+      const projection = metadata?.omitMessages ? { messages: 0 as const } : undefined;
       const runUpdate = (
         filter: Record<string, unknown>,
         operation: Record<string, unknown>,
         upsert: boolean,
-      ) =>
-        Conversation.findOneAndUpdate(filter, operation, {
-          new: true,
-          upsert,
-          includeResultMetadata: true,
-          ...timestampOptions,
-        }) as unknown as Promise<ConversationUpdateResult>;
+      ) => {
+        const write = (
+          where: Record<string, unknown>,
+          update: Record<string, unknown>,
+          insert: boolean,
+          materializing = false,
+        ) =>
+          Conversation.findOneAndUpdate(where, update, {
+            new: true,
+            upsert: insert,
+            includeResultMetadata: true,
+            projection,
+            session: deps?.saveSession,
+            ...timestampOptions,
+            ...(materializing && {
+              overwriteImmutable: true,
+              timestamps: { createdAt: false, updatedAt: timestampOptions.timestamps !== false },
+            }),
+          }) as unknown as Promise<ConversationUpdateResult>;
+        if (!target) return write(filter, operation, upsert);
+        const stored = { ...filter, conversationId, user: userId };
+        // A row this generation already stored is no longer a placeholder.
+        if (!upsert || reserved?.fresh === false) return write(stored, operation, false);
+        return (async () => {
+          const { $setOnInsert, $set, ...rest } = operation;
+          const unset = rest.$unset;
+          const fresh = await write(
+            { ...filter, conversationId: `generation-reservation:${target}` },
+            {
+              ...rest,
+              $set: {
+                createdAt: new Date(),
+                // The placeholder's own expiry must not outlive it into the conversation.
+                ...(!(unset && typeof unset === 'object' && 'expiredAt' in unset) && {
+                  expiredAt: null,
+                }),
+                ...($setOnInsert as object),
+                ...($set as object),
+              },
+            },
+            false,
+            true,
+          );
+          if (fresh.value) {
+            fresh.lastErrorObject = { ...fresh.lastErrorObject, updatedExisting: false };
+            return fresh;
+          }
+          return write(stored, operation, false);
+        })();
+      };
 
+      // Keep the verification next to the upsert, after other awaited write preparation.
+      if (strictProject != null) {
+        const id = strictProject.id;
+        if (id == null) {
+          if (!(await strictProject.verify())) throw new Error('Event automation changed');
+        } else {
+          if (!isValidObjectIdString(id)) throw new Error('Project context unavailable');
+          const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+          const [project, verified] = await Promise.all([
+            ChatProject.exists({
+              _id: new mongoose.Types.ObjectId(id),
+              user: userId,
+              tenantId: strictProject.tenantId,
+            }).session(deps?.saveSession ?? null),
+            strictProject.verify(),
+          ]);
+          if (project == null || !verified) throw new Error('Project context unavailable');
+          chatProjectIdOnInsert = id;
+        }
+      }
+
+      if (claimWrite) await claimWrite();
+      if (target && !canUpsert) {
+        Object.assign(baseFilter, { user: userId, conversationId });
+      }
       let conversationResult: ConversationUpdateResult;
       if (update.isArchived === true) {
         /** DocumentDB documents no support for pipeline-form updates on any engine
@@ -2436,7 +3067,7 @@ export function createConversationMethods(
          * That is a live conversation, so confirm it is really gone before letting the
          * route answer 404, and retry the pair when it is not. */
         for (let attempt = 0; !conversationResult.value && attempt < 2; attempt++) {
-          if (!(await Conversation.exists(baseFilter))) {
+          if (!(await Conversation.exists(baseFilter).session(deps?.saveSession ?? null))) {
             break;
           }
           conversationResult = await runArchiveWrites();
@@ -2448,7 +3079,9 @@ export function createConversationMethods(
           /** Alternating archive and unarchive requests can split every attempt, so
            * exhausting the retries still proves nothing about whether the chat exists.
            * Answer with its actual current state rather than reporting it missing. */
-          const current = await Conversation.findOne(baseFilter);
+          const current = await Conversation.findOne(baseFilter, projection).session(
+            deps?.saveSession ?? null,
+          );
           if (current) {
             conversationResult = {
               value: current as unknown as ConversationUpdateResult['value'],
@@ -2464,10 +3097,25 @@ export function createConversationMethods(
         );
       }
       const conversation = conversationResult.value;
+      const fenceFilter = target && fence ? { generationWriteEpoch: fence.epoch } : {};
 
       if (!conversation) {
         logger.debug('[saveConvo] Conversation not found, skipping update');
         return null;
+      }
+      if (reserved) reserved.fresh = false;
+
+      if (forcedTemporary) {
+        const deadline = await stampForcedRetention(
+          { userId, interfaceConfig },
+          { conversationId: conversation.conversationId },
+          responseDeadline,
+        );
+        if (deadline) {
+          conversation.isTemporary = true;
+          conversation.expiredAt = deadline;
+          conversation.tags = [];
+        }
       }
 
       /** `$setOnInsert` only reaches a chat this save creates, yet a chat whose earlier turns never
@@ -2484,11 +3132,12 @@ export function createConversationMethods(
         const seeded = await Conversation.updateOne(
           {
             _id: conversation._id,
+            ...fenceFilter,
             codeEnvironmentMode: { $in: [null] },
             $or: [{ codeWorkspaces: { $in: [null] } }, { codeWorkspaces: { $size: 0 } }],
           },
           { $set: decisionOnInsert },
-          { timestamps: false },
+          { timestamps: false, session: deps?.saveSession },
         );
         if (seeded.modifiedCount > 0) {
           Object.assign(conversation, decisionOnInsert);
@@ -2506,17 +3155,63 @@ export function createConversationMethods(
           interfaceConfig,
           conversation.isTemporary === true,
         );
+        if (claimWrite) await claimWrite();
+        await retainResponses(
+          { userId, tenantId: conversation.tenantId },
+          conversationId,
+          deadline,
+        );
         const result = await Conversation.updateOne(
           {
             _id: conversation._id,
+            ...fenceFilter,
             expiredAt: null,
             isTemporary: conversation.isTemporary === true ? true : { $ne: true },
           },
           { $set: { expiredAt: deadline } },
-          { timestamps: false },
+          { timestamps: false, session: deps?.saveSession },
         );
         if (result.modifiedCount > 0) {
           conversation.expiredAt = deadline;
+        }
+      }
+
+      /* Advance the version and reset catch-up atomically. The database CAS orders
+       * concurrent replies even when their application hosts disagree about wall-clock time. */
+      let replyStampApplied = false;
+      if (metadata?.stampReply === true) {
+        const responseMessageId = metadata.replyMessageId;
+        if (typeof responseMessageId === 'string' && responseMessageId.length > 0) {
+          try {
+            const stamped = await stampReplyWithCas(
+              Conversation,
+              { _id: conversation._id, ...fenceFilter },
+              responseMessageId,
+              {
+                lastResponseAt: 1,
+                lastResponseMessageId: 1,
+                lastResponseIsManual: 1,
+                isMarkedUnread: 1,
+                lastSeenAt: 1,
+                updatedAt: 1,
+              },
+            );
+            if (stamped) {
+              /* The caller hands this document to the client as the turn's conversation, and the
+               * seen acknowledgement is bound to the stamp it carries. */
+              replyStampApplied = true;
+              conversation.lastResponseAt = stamped.stamp;
+              conversation.lastResponseMessageId = stamped.conversation.lastResponseMessageId;
+              conversation.lastResponseIsManual = stamped.conversation.lastResponseIsManual;
+              conversation.isMarkedUnread = stamped.conversation.isMarkedUnread;
+              conversation.lastSeenAt = stamped.conversation.lastSeenAt;
+              if (stamped.conversation.updatedAt) {
+                conversation.updatedAt = stamped.conversation.updatedAt;
+              }
+            }
+          } catch (error) {
+            logger.error('[saveConvo] Failed to stamp persisted reply', error);
+          }
         }
       }
 
@@ -2528,78 +3223,149 @@ export function createConversationMethods(
       ) {
         /* This backfill runs after the main write, so it needs the same timestamp
            suppression: otherwise the first pin or archive of a legacy chat under
-           `RetentionMode.ALL` bumps `updatedAt` here and lands in Today anyway. */
+           `RetentionMode.ALL` bumps `updatedAt` here and lands in Today anyway.
+           A reply stamp is the same case for a different reason: the CAS above set `updatedAt`
+           to the stamp deliberately, and an away tab that has never cached this conversation
+           reads the two disagreeing as a metadata-only promotion, withholding the reply's
+           chime and desktop notification. */
         await Conversation.updateOne(
-          { _id: conversation._id, isTemporary: { $ne: false } },
+          { _id: conversation._id, ...fenceFilter, isTemporary: { $ne: false } },
           { $set: { isTemporary: false } },
-          preserveUpdatedAt ? { timestamps: false } : {},
+          {
+            ...(preserveUpdatedAt || replyStampApplied ? { timestamps: false } : {}),
+            session: deps?.saveSession,
+          },
         );
         conversation.isTemporary = false;
       }
 
-      const newChatProjectId = conversation.chatProjectId ?? null;
-      const projectMembershipChanged = previousChatProjectId !== newChatProjectId;
+      /* The conversation and its reply stamp are durable by now, and the caller hands this
+         document to the client as the turn's conversation. Project statistics are maintenance
+         on a different collection: letting one of their failures reach the catch below would
+         answer a successful save with an error, dropping the stamp from the terminal event and
+         presenting a reply the user already watched arrive as unread on the next refresh. */
+      const maintainProject = async () => {
+        try {
+          if (conversation.chatProjectId) {
+            const isRetentionVisibilityUpdate =
+              typeof update.isTemporary === 'boolean' ||
+              Object.prototype.hasOwnProperty.call(convo, 'expiredAt') ||
+              Object.prototype.hasOwnProperty.call(unsetFields, 'isTemporary') ||
+              Object.prototype.hasOwnProperty.call(unsetFields, 'expiredAt');
+            /**
+             * Saving a conversation that is itself archived or retention-hidden (e.g.
+             * renaming or title generation on an archived project chat) must recompute
+             * stats rather than take the incremental fast path, otherwise the project's
+             * lastConversationAt/Id would point at a chat the project workspace hides.
+             */
+            const isConversationHidden =
+              conversation.isArchived === true ||
+              conversation.isTemporary === true ||
+              (conversation.expiredAt != null &&
+                new Date(conversation.expiredAt).getTime() <= Date.now());
+            const isNewConversation = conversationResult.lastErrorObject?.updatedExisting === false;
+            const shouldRefreshProjectStats =
+              isNewConversation ||
+              typeof update.isArchived === 'boolean' ||
+              Object.prototype.hasOwnProperty.call(unsetFields, 'isArchived') ||
+              isRetentionVisibilityUpdate ||
+              isConversationHidden;
 
-      /**
-       * A chat that moved between projects (e.g. a stale tab re-submitting an
-       * older project id) must fully recompute the stats of the project it left;
-       * the incremental path only ever touches the project it now belongs to.
-       */
-      if (projectMembershipChanged && previousChatProjectId) {
-        await refreshChatProjectStatsForUser(mongoose, userId, previousChatProjectId);
-      }
-
-      if (conversation.chatProjectId) {
-        const isRetentionVisibilityUpdate =
-          typeof update.isTemporary === 'boolean' ||
-          Object.prototype.hasOwnProperty.call(convo, 'expiredAt') ||
-          Object.prototype.hasOwnProperty.call(unsetFields, 'isTemporary') ||
-          Object.prototype.hasOwnProperty.call(unsetFields, 'expiredAt');
-        /**
-         * Saving a conversation that is itself archived or retention-hidden (e.g.
-         * renaming or title generation on an archived project chat) must recompute
-         * stats rather than take the incremental fast path, otherwise the project's
-         * lastConversationAt/Id would point at a chat the project workspace hides.
-         */
-        const isConversationHidden =
-          conversation.isArchived === true ||
-          conversation.isTemporary === true ||
-          (conversation.expiredAt != null &&
-            new Date(conversation.expiredAt).getTime() <= Date.now());
-        /**
-         * A move into this project (projectMembershipChanged) also needs a full
-         * refresh: the incremental path only bumps the count for brand-new inserts,
-         * so a pre-existing chat joining the project would otherwise be uncounted.
-         */
-        const isNewConversation = conversationResult.lastErrorObject?.updatedExisting === false;
-        const shouldRefreshProjectStats =
-          projectMembershipChanged ||
-          isNewConversation ||
-          typeof update.isArchived === 'boolean' ||
-          Object.prototype.hasOwnProperty.call(unsetFields, 'isArchived') ||
-          isRetentionVisibilityUpdate ||
-          isConversationHidden;
-
-        if (shouldRefreshProjectStats) {
-          await refreshChatProjectStatsForUser(mongoose, userId, conversation.chatProjectId);
-        } else {
-          await updateChatProjectLastConversationForUser(
-            mongoose,
-            userId,
-            conversation.chatProjectId,
-            conversation,
-          );
+            if (shouldRefreshProjectStats) {
+              await refreshChatProjectStatsForUser(mongoose, userId, conversation.chatProjectId);
+            } else if (!preserveUpdatedAt) {
+              await updateChatProjectLastConversationForUser(
+                mongoose,
+                userId,
+                conversation.chatProjectId,
+                conversation,
+              );
+            }
+          }
+        } catch (error) {
+          logger.error('[saveConvo] Failed to maintain project statistics', error);
         }
-      }
+      };
+      await runAfterTransaction(deps?.saveSession, maintainProject);
 
       return conversation.toObject();
     } catch (error) {
+      if (deps?.saveSession || strictProject != null || error instanceof FixedScheduleConflict)
+        throw error;
       logger.error('[saveConvo] Error saving conversation', error);
       if (metadata?.context) {
         logger.info(`[saveConvo] ${metadata.context}`);
       }
       return { message: 'Error saving conversation' };
     }
+  }
+
+  async function setConvoCodeApprovalMode(
+    user: string,
+    conversationId: string,
+    mode: CodeApprovalMode,
+  ): Promise<void> {
+    const scope = await generationFilter(user, conversationId);
+    if (!scope) return;
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    await Conversation.updateOne(
+      { conversationId, user, ...scope },
+      { $set: { codeApprovalMode: mode } },
+      { timestamps: false },
+    );
+  }
+
+  async function changeConvoCodeApprovalMode(
+    user: string,
+    conversationId: string,
+    mode: CodeApprovalMode,
+  ): Promise<boolean> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const result = await Conversation.updateOne(
+      { conversationId, user },
+      { $set: { codeApprovalMode: mode, codeApprovalModeChangedAt: new Date() } },
+      { timestamps: false },
+    );
+    return result.matchedCount > 0;
+  }
+
+  async function getConvoCodeApprovalMode(
+    user: string,
+    conversationId: string,
+  ): Promise<StoredCodeApprovalMode> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const stored = await Conversation.findOne({ conversationId, user })
+      .select('codeApprovalMode +codeApprovalModeChangedAt -_id')
+      .lean<Pick<IConversation, 'codeApprovalMode' | 'codeApprovalModeChangedAt'>>();
+    return {
+      mode: stored?.codeApprovalMode ?? undefined,
+      changedAt: stored?.codeApprovalModeChangedAt?.getTime(),
+    };
+  }
+
+  async function recordTurnCodeApprovalMode(
+    user: string,
+    conversationId: string,
+    mode: CodeApprovalMode,
+    since: number,
+  ): Promise<boolean> {
+    const scope = await generationFilter(user, conversationId);
+    if (!scope) return false;
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const result = await Conversation.updateOne(
+      {
+        conversationId,
+        ...scope,
+        user,
+        $or: [
+          { codeApprovalModeChangedAt: { $exists: false } },
+          { codeApprovalModeChangedAt: { $lt: new Date(since) } },
+        ],
+      },
+      { $set: { codeApprovalMode: mode } },
+      { timestamps: false },
+    );
+    return result.modifiedCount > 0;
   }
 
   /**
@@ -2628,6 +3394,81 @@ export function createConversationMethods(
   }
 
   /**
+   * The file ids a conversation leaves out of later turns; none for one that is not stored.
+   * With `user`, none for a conversation that is not theirs either, which is what a request
+   * answering a client must pass.
+   */
+  async function getConvoExcludedFiles(conversationId: string, user?: string): Promise<string[]> {
+    try {
+      const Conversation = mongoose.models.Conversation as Model<IConversation>;
+      const conversation = await Conversation.findOne(
+        user == null ? { conversationId } : { conversationId, user },
+        'excludedFiles',
+      ).lean<IConversation>();
+      return conversation?.excludedFiles ?? [];
+    } catch (error) {
+      logger.error('[getConvoExcludedFiles] Error getting excluded files', error);
+      throw new Error('Error getting excluded files');
+    }
+  }
+
+  /**
+   * Leaves files out of a conversation's later turns, or takes them back in. One direction per
+   * call, so each is a single atomic array update and two tabs changing different files cannot
+   * overwrite each other. `timestamps: false` because choosing files is not activity and must
+   * not reorder the sidebar.
+   *
+   * The list is bounded: an exclusion that would carry it past `MAX_EXCLUDED_FILES` matches no
+   * document. The bound is on the list as it would be afterwards, so ids that are on it already
+   * take no room and repeating a change that landed succeeds again. Only when nothing matched is
+   * the conversation read again, to tell a full list from one that is not this user's or does
+   * not exist.
+   */
+  async function setConvoFileExclusion(
+    user: string,
+    conversationId: string,
+    fileIds: string[],
+    excluded: boolean,
+  ): Promise<FileExclusionResult> {
+    try {
+      const Conversation = mongoose.models.Conversation as Model<IConversation>;
+      const options = { new: true, timestamps: false, projection: 'excludedFiles' };
+      if (!excluded) {
+        const updated = await Conversation.findOneAndUpdate(
+          { conversationId, user },
+          { $pull: { excludedFiles: { $in: fileIds } } },
+          options,
+        ).lean<IConversation>();
+        return updated == null
+          ? { ok: false, error: { code: 'not_found' } }
+          : { ok: true, value: updated.excludedFiles ?? [] };
+      }
+      const updated = await Conversation.findOneAndUpdate(
+        {
+          conversationId,
+          user,
+          $expr: {
+            $lte: [
+              { $size: { $setUnion: [{ $ifNull: ['$excludedFiles', []] }, fileIds] } },
+              MAX_EXCLUDED_FILES,
+            ],
+          },
+        },
+        { $addToSet: { excludedFiles: { $each: fileIds } } },
+        options,
+      ).lean<IConversation>();
+      if (updated != null) {
+        return { ok: true, value: updated.excludedFiles ?? [] };
+      }
+      const exists = await Conversation.exists({ conversationId, user });
+      return { ok: false, error: { code: exists == null ? 'not_found' : 'limit_exceeded' } };
+    } catch (error) {
+      logger.error('[setConvoFileExclusion] Error updating excluded files', error);
+      throw new Error('Error updating excluded files');
+    }
+  }
+
+  /**
    * Adds one message's id to a conversation's message list, and nothing else.
    *
    * A message write that failed, or that resolved falsy on a duplicate key it could not
@@ -2651,9 +3492,11 @@ export function createConversationMethods(
       return null;
     }
     try {
+      const scope = await generationFilter(user, conversationId);
+      if (!scope) return null;
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       return await Conversation.findOneAndUpdate(
-        { conversationId, user },
+        { conversationId, user, ...scope },
         { $addToSet: { messages: new mongoose.Types.ObjectId(messageId) } },
         { new: true, timestamps: false },
       ).lean<IConversation>();
@@ -2676,17 +3519,360 @@ export function createConversationMethods(
    * return the post-update decision in one round trip. A run that wins invalidates an in-flight
    * transition's revision; a transition that wins is observed by this read.
    */
+  /**
+   * Remember tools the owner approved for the rest of one conversation. Owner-scoped,
+   * idempotent (`$addToSet`), and bounded: the write matches only while the stored list
+   * plus the names it does not hold yet fits `max`, so concurrent resumes cannot grow it
+   * past the cap and a name already stored costs no room. Returns whether it applied.
+   */
+  async function addConvoToolApprovalAllows({
+    user,
+    conversationId,
+    toolNames,
+    max,
+  }: {
+    user: string;
+    conversationId: string;
+    toolNames: string[];
+    max: number;
+  }): Promise<boolean> {
+    const names = [...new Set(toolNames.filter((name) => typeof name === 'string' && name))];
+    if (names.length === 0 || names.length > max) {
+      return false;
+    }
+    const scope = await generationFilter(user, conversationId);
+    if (!scope) return false;
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const result = await withoutMeiliIndexing(
+      Conversation.updateOne(
+        {
+          user,
+          conversationId,
+          ...scope,
+          $expr: {
+            $lte: [
+              { $size: { $setUnion: [{ $ifNull: ['$toolApprovalAllows', []] }, names] } },
+              max,
+            ],
+          },
+        },
+        { $addToSet: { toolApprovalAllows: { $each: names } } },
+        { timestamps: false },
+      ),
+    );
+    return result.matchedCount === 1;
+  }
+
+  /**
+   * Reserve the next lane report sequence number for an owner's conversation. The counter lives in
+   * the database, so every replica draws from one order that no process clock can skew, and the
+   * number is taken when a command settles, before its write is attempted. Resolves to null when
+   * the conversation does not exist yet for this owner.
+   */
+  async function reserveConvoLaneGitSeq(
+    user: string,
+    conversationId: string,
+  ): Promise<number | null> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const reserved = await withoutMeiliIndexing(
+      Conversation.findOneAndUpdate(
+        { user, conversationId, ...activeExpirationFilter<IConversation>() },
+        { $inc: { laneGitSeq: 1 } },
+        { new: true, timestamps: false },
+      ),
+    )
+      .select('laneGitSeq')
+      .lean<Pick<IConversation, 'laneGitSeq'> | null>();
+    return reserved?.laneGitSeq ?? null;
+  }
+
+  /**
+   * The route and attachment epoch a lane recorder needs, in one owner-scoped read. A subagent
+   * thread's route names the visible conversation its lane belongs to. The epoch advances only
+   * when the owner moves or detaches the workspace (never when a generation is admitted), so a
+   * report captured before a move away and back to the same workspace still reads as stale.
+   * Resolves to null for a conversation that does not exist yet, or is not this owner's.
+   */
+  async function getConvoLaneContext(
+    user: string,
+    conversationId: string,
+  ): Promise<ConvoLaneContext | null> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const now = new Date();
+    /**
+     * The thread and its visible root in one operation, so the epoch cannot move between two
+     * reads. The tenant plugin scopes only the base collection of an aggregate, never the joined
+     * one, so the join is narrowed here to the same owner, tenant and visibility as the base row:
+     * a root outside them reads as absent, exactly as it did when it was read on its own.
+     */
+    const [row] = await Conversation.aggregate<{
+      subagentThread?: IConversation['subagentThread'] | null;
+      codeAttachmentEpoch?: number;
+      _root?: Array<{ codeAttachmentEpoch?: number }>;
+    }>([
+      { $match: { user, conversationId, ...activeExpirationFilter<IConversation>() } },
+      {
+        $lookup: {
+          from: 'conversations',
+          localField: 'subagentThread.rootConversationId',
+          foreignField: 'conversationId',
+          as: '_root',
+        },
+      },
+      {
+        $project: {
+          subagentThread: 1,
+          codeAttachmentEpoch: 1,
+          _root: {
+            $filter: {
+              input: '$_root',
+              as: 'r',
+              cond: {
+                $and: [
+                  { $eq: ['$$r.user', user] },
+                  { $eq: [{ $ifNull: ['$$r.tenantId', null] }, { $ifNull: ['$tenantId', null] }] },
+                  {
+                    $or: [
+                      { $eq: [{ $ifNull: ['$$r.expiredAt', null] }, null] },
+                      { $gt: ['$$r.expiredAt', now] },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      { $limit: 1 },
+    ]);
+    if (row == null) return null;
+    const rootId = row.subagentThread?.rootConversationId;
+    /** A thread's report is written to its visible root, so it is fenced by the root's epoch. */
+    const fenced = rootId && rootId !== conversationId ? row._root?.[0] : row;
+    return {
+      subagentThread: row.subagentThread ?? null,
+      codeAttachmentEpoch: fenced?.codeAttachmentEpoch ?? 0,
+    };
+  }
+
+  /**
+   * Record the branch and head a conversation's code lane last reported. Owner-scoped and fenced
+   * by the sequence number reserved when the command settled: the write matches only while the
+   * stored report carries a lower one, so a delayed older report, from this process or another
+   * replica, can never replace a newer state. When the caller names the workspace the command ran
+   * in, the write also matches only while the conversation is still attached to it, so a report
+   * queued before a move or detach cannot bring the old workspace's lane back. A conversation
+   * with no stored workspace (an agent default) accepts the report unless the caller requires a
+   * recorded one. Server-written only: generic saves and imports cannot set it. An expired
+   * temporary chat is treated as gone, here and in the reservation and the read, the way every
+   * other owner-scoped conversation access treats it. Resolves to whether the write applied; false
+   * means a newer report is already stored, the workspace no longer matches, or there is no such
+   * conversation for this owner.
+   */
+  async function setConvoLaneGit({
+    user,
+    conversationId,
+    laneGit,
+    repo,
+    pullRequest,
+    seq,
+    workspace,
+  }: {
+    user: string;
+    conversationId: string;
+    laneGit: Pick<NonNullable<IConversation['laneGit']>, 'branch' | 'head'>;
+    repo?: string;
+    pullRequest?: number;
+    seq: number;
+    workspace?: { environmentId: string; workspaceId: string; required?: boolean; epoch?: number };
+  }): Promise<boolean> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const epochFence =
+      workspace?.epoch == null
+        ? []
+        : [
+            {
+              codeAttachmentEpoch: workspace.epoch === 0 ? { $in: [null, 0] } : workspace.epoch,
+            },
+          ];
+    const workspaceFence =
+      workspace == null
+        ? []
+        : [
+            ...epochFence,
+            {
+              $or: [
+                {
+                  codeWorkspaces: {
+                    $elemMatch: {
+                      environmentId: workspace.environmentId,
+                      workspaceId: workspace.workspaceId,
+                    },
+                  },
+                },
+                ...(workspace.required === true
+                  ? []
+                  : [
+                      {
+                        codeEnvironmentMode: { $ne: 'without_attached' as const },
+                        $or: [
+                          { codeWorkspaces: { $exists: false } },
+                          { codeWorkspaces: null },
+                          { codeWorkspaces: { $size: 0 } },
+                        ],
+                      },
+                    ]),
+              ],
+            },
+          ];
+    const fences: QueryFilter<IConversation>[] = [
+      {
+        $or: [
+          { 'laneGit.seq': { $exists: false } },
+          { 'laneGit.seq': null },
+          { 'laneGit.seq': { $lt: seq } },
+        ],
+      },
+      ...workspaceFence,
+    ];
+    const write = async (
+      lane: QueryFilter<IConversation> | null,
+      update: UpdateQuery<IConversation>,
+    ): Promise<boolean> => {
+      const result = await withoutMeiliIndexing(
+        Conversation.updateOne(
+          {
+            user,
+            conversationId,
+            ...activeExpirationFilter<IConversation>(),
+            $and: lane == null ? fences : [...fences, lane],
+          },
+          update,
+          { timestamps: false },
+        ),
+      );
+      return result.modifiedCount === 1;
+    };
+    const replaced = {
+      branch: laneGit.branch,
+      head: laneGit.head,
+      ...(repo ? { repo } : {}),
+      ...(pullRequest != null ? { pullRequest } : {}),
+      seq,
+    };
+    if (pullRequest != null) return write(null, { $set: { laneGit: replaced } });
+    /**
+     * A report without a link keeps the one already recorded while the lane is still on that
+     * branch and repository, and drops it otherwise. Plain updates rather than an aggregation
+     * pipeline, which Amazon DocumentDB rejects: the first matches only the same lane and sets its
+     * fields one by one, the second only another lane and replaces the whole state. A concurrent
+     * write can move the stored lane between the two, so they are retried once.
+     */
+    const sameLane = { 'laneGit.branch': laneGit.branch, 'laneGit.repo': repo || null };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const kept = await write(sameLane, {
+        $set: {
+          'laneGit.branch': laneGit.branch,
+          'laneGit.head': laneGit.head,
+          'laneGit.seq': seq,
+        },
+      });
+      if (kept) return true;
+      if (await write({ $nor: [sameLane] }, { $set: { laneGit: replaced } })) return true;
+    }
+    return false;
+  }
+
+  /** The last reported lane state, or null when the conversation has none or is not the owner's. */
+  async function getConvoLaneGit(
+    user: string,
+    conversationId: string,
+  ): Promise<Omit<NonNullable<IConversation['laneGit']>, 'seq'> | null> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const stored = await Conversation.findOne({
+      user,
+      conversationId,
+      ...activeExpirationFilter<IConversation>(),
+    })
+      .select('laneGit')
+      .lean<Pick<IConversation, 'laneGit'> | null>();
+    if (stored?.laneGit == null) return null;
+    const { branch, head, repo, pullRequest } = stored.laneGit;
+    return {
+      branch,
+      head,
+      ...(repo ? { repo } : {}),
+      ...(pullRequest != null ? { pullRequest } : {}),
+    };
+  }
+
+  /**
+   * The last reported lane state of each of the owner's conversations that has one, in one query.
+   * A conversation that is missing, expired, another owner's or has no lane is simply absent, so a
+   * caller cannot tell them apart.
+   */
+  async function getConvosLaneGit(
+    user: string,
+    conversationIds: string[],
+  ): Promise<Array<{ conversationId: string; laneGit: ConvoLaneGitView }>> {
+    if (conversationIds.length === 0) return [];
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const stored = await Conversation.find({
+      user,
+      conversationId: { $in: conversationIds },
+      laneGit: { $exists: true, $ne: null },
+      ...activeExpirationFilter<IConversation>(),
+    })
+      .select('conversationId laneGit')
+      .lean<Array<Pick<IConversation, 'conversationId' | 'laneGit'>>>();
+    return stored.flatMap(({ conversationId, laneGit }) => {
+      if (laneGit == null || conversationId == null) return [];
+      const { branch, head, repo, pullRequest } = laneGit;
+      return [
+        {
+          conversationId,
+          laneGit: {
+            branch,
+            head,
+            ...(repo ? { repo } : {}),
+            ...(pullRequest != null ? { pullRequest } : {}),
+          },
+        },
+      ];
+    });
+  }
+
+  async function readScheduleRetryCodeEnvironmentDecision({
+    user,
+    tenantId,
+    conversationId,
+  }: Parameters<ConversationMethods['readScheduleRetryCodeEnvironmentDecision']>[0]) {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    // The tenant middleware also applies its own predicate; neither scope can replace the other.
+    return Conversation.findOne({ user, conversationId, $and: [{ tenantId }] })
+      .select('conversationId codeEnvironmentMode codeWorkspaces +codeAttachmentEpoch')
+      .lean<IConversation>();
+  }
+
+  /**
+   * The decision a run is admitted on, with the attachment epoch of that same document. The epoch
+   * is `0` for a conversation never moved, so a lane report can be fenced by exactly the snapshot
+   * the workspace came from instead of a second read that a move could slip between.
+   */
   async function readAdmittedConvoCodeEnvironmentDecision(user: string, conversationId: string) {
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    return withoutMeiliIndexing(
+    const admitted = await withoutMeiliIndexing(
       Conversation.findOneAndUpdate(
         { user, conversationId },
         { $inc: { codeEnvironmentRevision: 1 } },
         { new: true, timestamps: false },
       ),
     )
-      .select('conversationId codeEnvironmentMode codeWorkspaces')
+      .select('conversationId codeEnvironmentMode codeWorkspaces +codeAttachmentEpoch')
       .lean<IConversation>();
+    return admitted == null
+      ? admitted
+      : { ...admitted, codeAttachmentEpoch: admitted.codeAttachmentEpoch ?? 0 };
   }
 
   /**
@@ -2719,6 +3905,16 @@ export function createConversationMethods(
   )) {
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
+      const primary = (selections: NonNullable<IConversation['codeWorkspaces']>): string =>
+        JSON.stringify(
+          canonicalizeCodeWorkspaceSelections(selections).map(
+            ({ additionalWorkspaceIds: _additionalWorkspaceIds, ...selection }) => selection,
+          ),
+        );
+      const preserveLane =
+        codeEnvironmentMode === 'attached' &&
+        expected.codeWorkspaces?.length &&
+        primary(expected.codeWorkspaces) === primary(codeWorkspaces);
       return await Conversation.findOneAndUpdate(
         {
           conversationId,
@@ -2726,13 +3922,28 @@ export function createConversationMethods(
           codeEnvironmentMode: expected.codeEnvironmentMode ?? { $in: [null] },
           codeWorkspaces: expected.codeWorkspaces ?? { $in: [null] },
           codeEnvironmentRevision: expected.codeEnvironmentRevision ?? { $in: [null] },
+          codeRestoreGrant: { $exists: false },
+          codeRunGrant: { $exists: false },
         },
+        /** The reported lane belongs to the workspace being replaced, so it goes with it. */
         codeEnvironmentMode === 'attached'
-          ? { $set: { codeEnvironmentMode, codeWorkspaces }, $inc: { codeEnvironmentRevision: 1 } }
+          ? {
+              $set: { codeEnvironmentMode, codeWorkspaces },
+              $unset: {
+                codeRestoreCommit: 1,
+                ...(preserveLane ? {} : { laneGit: 1, codeRestoredLane: 1 }),
+              },
+              $inc: { codeEnvironmentRevision: 1, codeAttachmentEpoch: 1 },
+            }
           : {
               $set: { codeEnvironmentMode },
-              $unset: { codeWorkspaces: 1 },
-              $inc: { codeEnvironmentRevision: 1 },
+              $unset: {
+                codeWorkspaces: 1,
+                laneGit: 1,
+                codeRestoreCommit: 1,
+                codeRestoredLane: 1,
+              },
+              $inc: { codeEnvironmentRevision: 1, codeAttachmentEpoch: 1 },
             },
         { new: true, timestamps: false },
       ).lean<IConversation>();
@@ -2749,6 +3960,14 @@ export function createConversationMethods(
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+      await holdRows(
+        mongoose,
+        conversations.map((convo) => ({
+          user: convo.user,
+          expiredAt: convo.expiredAt,
+          ids: Array.isArray(convo.files) ? (convo.files as string[]) : [],
+        })),
+      );
 
       /**
        * Validate project ownership before persisting (mirrors saveConvo). Bulk
@@ -2813,10 +4032,27 @@ export function createConversationMethods(
       const affectedProjectStats = new Map<string, { user: string; projectId: string }>();
       const bulkOps = conversations.map((convo) => {
         const { codeEnvironmentMode, codeWorkspaces, ...sanitized } = convo;
+        /* Read state belongs to the reader who lived through the replies, so an import never
+           carries one in: the rows arrive unseen-free and unread-free. */
+        delete sanitized.lastResponseAt;
+        delete sanitized.lastResponseMessageId;
+        delete sanitized.lastResponseIsManual;
+        delete sanitized.isMarkedUnread;
+        delete sanitized.lastSeenAt;
         delete sanitized.codeApprovalMode;
+        delete sanitized.codeApprovalModeChangedAt;
         delete sanitized.initial_agent_id;
+        delete sanitized.toolApprovalAllows;
+        stripFields(sanitized, LANE_PRIVATE_FIELDS);
         delete sanitized.codeEnvironmentRevision;
         stripActorCheckpointFields(sanitized);
+        stripFields(sanitized, [
+          'retentionAligned',
+          'retentionTags',
+          'retentionDeadline',
+          'fixedScheduleHold',
+          'fixedScheduleClaim',
+        ]);
         if (typeof sanitized.user === 'string' && typeof sanitized.chatProjectId === 'string') {
           if (ownedProjects.has(`${sanitized.user}:${sanitized.chatProjectId}`)) {
             affectedProjectStats.set(`${sanitized.user}:${sanitized.chatProjectId}`, {
@@ -2886,8 +4122,7 @@ export function createConversationMethods(
     }
     /* A deployment with shared links off serves no links and renders no badge, so the
        extra round trip on the sidebar's first page would buy nothing. */
-    const allowSharedLinks = process.env.ALLOW_SHARED_LINKS;
-    if (allowSharedLinks !== undefined && allowSharedLinks.toLowerCase().trim() !== 'true') {
+    if (!allowSharedLinks) {
       return;
     }
 
@@ -2924,6 +4159,11 @@ export function createConversationMethods(
       sortBy = 'updatedAt',
       sortDirection = 'desc',
       projectId,
+      updatedAfter,
+      createdAfter,
+      endpoints,
+      hasFiles,
+      sharedOnly,
     }: {
       cursor?: string | null;
       limit?: number;
@@ -2934,6 +4174,11 @@ export function createConversationMethods(
       sortBy?: string;
       sortDirection?: string;
       projectId?: string;
+      updatedAfter?: Date;
+      createdAfter?: Date;
+      endpoints?: string[];
+      hasFiles?: boolean;
+      sharedOnly?: boolean;
     } = {},
   ) {
     const Conversation = mongoose.models.Conversation as Model<IConversation> &
@@ -2943,29 +4188,56 @@ export function createConversationMethods(
     const pageSize = Number.isFinite(limit)
       ? Math.min(Math.max(Math.trunc(limit), 1), MAX_CONVO_PAGE_SIZE)
       : DEFAULT_CONVO_PAGE_SIZE;
-    const filters: FilterQuery<IConversation>[] = [{ user } as FilterQuery<IConversation>];
+    const filters: QueryFilter<IConversation>[] = [{ user }];
     if (isArchived) {
-      filters.push({ isArchived: true } as FilterQuery<IConversation>);
+      filters.push({ isArchived: true });
     } else {
+      /* `false` or missing, as two index points: a sorted list then merges two index-only
+         scans. An `$exists: false` branch had to fetch its rows, and the merge ordered a
+         fetched row with no title ahead of every other untitled row, so title-sorted pages
+         repeated or skipped legacy chats. `$not: { $type: 'null' }` keeps an explicit null
+         out, as before, and is checked after the merge. */
       filters.push({
-        $or: [{ isArchived: false }, { isArchived: { $exists: false } }],
-      } as FilterQuery<IConversation>);
+        isArchived: { $in: [false, null], $not: { $type: 'null' } },
+      });
     }
 
     if (pinned) {
-      filters.push({ pinned: true } as FilterQuery<IConversation>);
+      filters.push({ pinned: true });
     }
 
     if (Array.isArray(tags) && tags.length > 0) {
-      filters.push({ tags: { $in: tags } } as FilterQuery<IConversation>);
+      /* Any tag match implies a first tag; naming it makes the partial tag index eligible. */
+      filters.push({
+        tags: { $in: tags },
+        'tags.0': { $exists: true },
+      });
     }
 
     if (projectId === 'unassigned') {
-      filters.push({
-        $or: [{ chatProjectId: null }, { chatProjectId: { $exists: false } }],
-      } as FilterQuery<IConversation>);
+      /* `null` already matches a missing field; the `$exists` branch only made the planner
+         fetch every row twice. */
+      filters.push({ chatProjectId: null });
     } else if (projectId) {
-      filters.push({ chatProjectId: projectId } as FilterQuery<IConversation>);
+      filters.push({ chatProjectId: projectId });
+    }
+
+    /* Ranges are half-open on purpose: the caller sends the start of the window it
+       means, and "since midnight" must not depend on how the clock rounds. */
+    if (updatedAfter instanceof Date && !Number.isNaN(updatedAfter.getTime())) {
+      filters.push({ updatedAt: { $gte: updatedAfter } });
+    }
+    if (createdAfter instanceof Date && !Number.isNaN(createdAfter.getTime())) {
+      filters.push({ createdAt: { $gte: createdAfter } });
+    }
+
+    if (Array.isArray(endpoints) && endpoints.length > 0) {
+      filters.push({ endpoint: { $in: endpoints } });
+    }
+
+    const SharedLink = mongoose.models.SharedLink;
+    if (sharedOnly && (!allowSharedLinks || !SharedLink)) {
+      return { conversations: [], nextCursor: null };
     }
 
     filters.push(getVisibleConversationRetentionFilter());
@@ -2981,16 +4253,21 @@ export function createConversationMethods(
         const [convoResults, messageHits] = await Promise.all([
           Conversation.meiliSearch(search, searchParams),
           deps?.searchMessages
-            ? deps.searchMessages(search, searchParams).then(
-                (results) => (Array.isArray(results.hits) ? results.hits : []),
-                (error) => {
-                  logger.error(
-                    '[getConvosByCursor] Message search failed, using title matches only',
-                    error,
-                  );
-                  return [];
-                },
-              )
+            ? deps
+                .searchMessages(search, {
+                  ...searchParams,
+                  attributesToRetrieve: ['messageId', 'conversationId'],
+                })
+                .then(
+                  (results) => (Array.isArray(results.hits) ? results.hits : []),
+                  (error) => {
+                    logger.error(
+                      '[getConvosByCursor] Message search failed, using title matches only',
+                      error,
+                    );
+                    return [];
+                  },
+                )
             : [],
         ]);
         const matchingIds = new Set<string>();
@@ -2999,9 +4276,41 @@ export function createConversationMethods(
             matchingIds.add(hit.conversationId);
           }
         }
-        for (const hit of messageHits) {
-          if (typeof hit.conversationId === 'string') {
-            matchingIds.add(hit.conversationId);
+        const pairs = new Map<string, Set<string>>();
+        for (const { messageId, conversationId } of messageHits) {
+          if (
+            typeof messageId !== 'string' ||
+            typeof conversationId !== 'string' ||
+            matchingIds.has(conversationId)
+          )
+            continue;
+          const ids = pairs.get(messageId) ?? new Set<string>();
+          ids.add(conversationId);
+          pairs.set(messageId, ids);
+        }
+        if (pairs.size) {
+          try {
+            const messages = await mongoose
+              .model<IMessage>('Message')
+              .find({
+                user,
+                messageId: { $in: [...pairs.keys()] },
+                ...buildRetentionVisibilityFilter<IMessage>(),
+                subagentTask: { $exists: false },
+              })
+              .select('messageId conversationId privacyRevision finish_reason -_id')
+              .read('primary')
+              .lean();
+            for (const row of messages) {
+              if (
+                pairs.get(row.messageId)?.has(row.conversationId) &&
+                allowsLegacyProjection(row)
+              ) {
+                matchingIds.add(row.conversationId);
+              }
+            }
+          } catch {
+            logger.warn('[getConvosByCursor] Message hydration failed, using title matches only');
           }
         }
         if (!matchingIds.size) {
@@ -3009,7 +4318,7 @@ export function createConversationMethods(
         }
         filters.push({
           conversationId: { $in: [...matchingIds] },
-        } as FilterQuery<IConversation>);
+        });
       } catch (error) {
         logger.error('[getConvosByCursor] Error during meiliSearch', error);
         throw new Error('Error during meiliSearch');
@@ -3033,12 +4342,28 @@ export function createConversationMethods(
        shows rather than by last activity, or its dates read out of order. */
     const secondaryField = finalSortBy === 'archivedAt' ? 'createdAt' : 'updatedAt';
 
-    let cursorFilter: FilterQuery<IConversation> | null = null;
+    let cursorFilter: QueryFilter<IConversation> | null = null;
     if (cursor) {
       try {
         const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString());
         const { primary, secondary, id } = decoded;
+        if (
+          (primary != null && typeof primary !== 'string') ||
+          (primary == null && !sortFieldIsNullable) ||
+          typeof secondary !== 'string' ||
+          (id !== undefined && (typeof id !== 'string' || !isValidObjectIdString(id)))
+        ) {
+          throw new TypeError('Invalid conversation cursor fields');
+        }
         const secondaryValue = new Date(secondary);
+        const primaryValue =
+          primary == null || finalSortBy === 'title' ? primary : new Date(primary);
+        if (
+          !Number.isFinite(secondaryValue.getTime()) ||
+          (primaryValue instanceof Date && !Number.isFinite(primaryValue.getTime()))
+        ) {
+          throw new TypeError('Invalid conversation cursor date');
+        }
         const descending = finalSortDirection !== 'asc';
         const op = descending ? '$lt' : '$gt';
         const sortsBySecondary = finalSortBy === secondaryField;
@@ -3051,7 +4376,7 @@ export function createConversationMethods(
            timestamps both repeat; `_id` is the only field guaranteed to break the
            tie, and without that last clause every row sharing the boundary's
            (sort field, updatedAt) pair is skipped instead of returned. */
-        const clauses: FilterQuery<IConversation>[] = [];
+        const clauses: QueryFilter<IConversation>[] = [];
 
         /* A title or an archive stamp can be absent, and BSON orders a missing field
            before every string and date while `$lt`/`$gt` never cross that type
@@ -3071,7 +4396,6 @@ export function createConversationMethods(
             clauses.push({ [finalSortBy]: { $ne: null } });
           }
         } else {
-          const primaryValue = finalSortBy === 'title' ? primary : new Date(primary);
           clauses.push({ [finalSortBy]: { [op]: primaryValue } });
           if (!sortsBySecondary) {
             clauses.push({
@@ -3091,7 +4415,25 @@ export function createConversationMethods(
           }
         }
 
-        cursorFilter = { $or: clauses } as FilterQuery<IConversation>;
+        cursorFilter = { $or: clauses };
+        /* A disjunction yields no index bounds, so without this every later page rescanned
+           the list from its top and discarded the rows already shown. Each clause above lies
+           on one side of the boundary's sort value; stating that side as a plain range lets
+           the scan start at the boundary. The descending missing-value group stays reachable. */
+        const inclusive = descending ? '$lte' : '$gte';
+        let range: QueryFilter<IConversation> | null = null;
+        if (primary != null && (!descending || !sortFieldIsNullable)) {
+          range = { [finalSortBy]: { [inclusive]: primaryValue } };
+        } else if (primary != null) {
+          /* `$lte` stops at its own type and an `$or` with the missing group gives no bounds;
+             `$not: { $gt }` keeps both in one range that ends at the boundary. */
+          range = { [finalSortBy]: { $not: { $gt: primaryValue } } };
+        } else if (descending) {
+          range = { [finalSortBy]: null, [secondaryField]: { [inclusive]: secondaryValue } };
+        }
+        if (range) {
+          cursorFilter = { $and: [cursorFilter, range] };
+        }
       } catch {
         logger.warn('[getConvosByCursor] Invalid cursor format, starting from beginning');
       }
@@ -3100,28 +4442,104 @@ export function createConversationMethods(
       }
     }
 
-    const query: FilterQuery<IConversation> =
-      filters.length === 1 ? filters[0] : ({ $and: filters } as FilterQuery<IConversation>);
+    const query: QueryFilter<IConversation> = filters.length === 1 ? filters[0] : { $and: filters };
 
     try {
-      const sortOrder: SortOrder = finalSortDirection === 'asc' ? 1 : -1;
-      const sortObj: Record<string, SortOrder> = { [finalSortBy]: sortOrder };
+      const sortOrder: 1 | -1 = finalSortDirection === 'asc' ? 1 : -1;
+      const sortObj: Record<string, 1 | -1> = { [finalSortBy]: sortOrder };
 
       if (finalSortBy !== secondaryField) {
         sortObj[secondaryField] = sortOrder;
       }
       sortObj._id = sortOrder;
 
-      const convos = await Conversation.find(query)
-        /* `isArchived` rides along so a row can offer archive or restore from its own state:
-           the sidebar lists archived and unarchived chats in the same session, and the
-           active list also carries the unarchived pins beside them. */
-        .select(
-          'conversationId endpoint title createdAt updatedAt archivedAt isArchived user model agent_id assistant_id spec iconURL chatProjectId pinned',
-        )
-        .sort(sortObj)
-        .limit(pageSize + 1)
-        .lean<IConversation[]>();
+      const fields =
+        'conversationId endpoint title expiredAt retentionDeadline titleSetByUser titleRevision createdAt updatedAt archivedAt isArchived user model agent_id spec iconURL chatProjectId pinned lastResponseAt lastResponseMessageId lastResponseIsManual isMarkedUnread lastSeenAt codeEnvironmentMode codeWorkspaces';
+      let convos: IConversation[];
+      if (sharedOnly || hasFiles) {
+        // DocumentDB 5.0 cannot correlate a lookup. Stream the sorted candidates and
+        // intersect bounded batches, keeping the tenant in each foreign match.
+        type Candidate = IConversation & { attached: boolean };
+        const candidates = Conversation.aggregate<Candidate>([
+          { $match: query },
+          { $sort: sortObj },
+          {
+            $project: {
+              ...Object.fromEntries(fields.split(' ').map((field) => [field, 1])),
+              tenantId: 1,
+              attached: {
+                $cond: [{ $isArray: '$files' }, { $gt: [{ $size: '$files' }, 0] }, false],
+              },
+            },
+          },
+        ]).cursor({ batchSize: MAX_CONVO_PAGE_SIZE });
+        const key = (row: Pick<IConversation, 'conversationId' | 'tenantId'>) =>
+          JSON.stringify([row.conversationId, row.tenantId ?? null]);
+        const matching = async (
+          model: Model<IMessage> | Model<ISharedLink>,
+          identities: { conversationId: string; tenantId: string | null }[],
+          filter: Record<string, unknown>,
+        ) => {
+          const pipeline = [
+            { $match: { user, $and: [{ $or: identities }, filter] } },
+            { $group: { _id: { conversationId: '$conversationId', tenantId: '$tenantId' } } },
+          ];
+          const rows = await model.aggregate<{
+            _id: Pick<IConversation, 'conversationId' | 'tenantId'>;
+          }>(pipeline);
+          return new Set(rows.map((row) => key(row._id)));
+        };
+        const active = activeExpirationFilter();
+        const Message = mongoose.models.Message as Model<IMessage> | undefined;
+        convos = [];
+        try {
+          while (convos.length <= pageSize) {
+            const batch: Candidate[] = [];
+            while (batch.length < MAX_CONVO_PAGE_SIZE) {
+              const row = await candidates.next();
+              if (!row) break;
+              batch.push(row);
+            }
+            if (!batch.length) break;
+            const identities = batch.map(({ conversationId, tenantId }) => ({
+              conversationId,
+              tenantId: tenantId ?? null,
+            }));
+            const [shares, messages] = await Promise.all([
+              sharedOnly ? matching(SharedLink, identities, active) : null,
+              hasFiles && Message
+                ? matching(Message, identities, {
+                    $or: [
+                      { 'files.0': { $exists: true } },
+                      { 'attachments.file_id': { $type: 'string' } },
+                      { 'attachments.filepath': { $type: 'string', $gt: '' } },
+                      { 'content.files.0': { $exists: true } },
+                      { 'content.file.file_id': { $type: 'string' } },
+                      { 'content.image_file.file_id': { $type: 'string' } },
+                      { 'content.file_id': { $type: 'string' } },
+                    ],
+                  })
+                : null,
+            ]);
+            for (const { attached, tenantId, ...row } of batch) {
+              const id = key({ conversationId: row.conversationId, tenantId });
+              if ((!shares || shares.has(id)) && (!hasFiles || attached || messages?.has(id))) {
+                convos.push(row as IConversation);
+                if (convos.length > pageSize) break;
+              }
+            }
+            if (batch.length < MAX_CONVO_PAGE_SIZE) break;
+          }
+        } finally {
+          await candidates.close();
+        }
+      } else {
+        convos = await Conversation.find(query)
+          .select(fields)
+          .sort(sortObj)
+          .limit(pageSize + 1)
+          .lean<IConversation[]>();
+      }
 
       let nextCursor: string | null = null;
       if (convos.length > pageSize) {
@@ -3155,7 +4573,19 @@ export function createConversationMethods(
         nextCursor = Buffer.from(JSON.stringify(composite)).toString('base64');
       }
 
-      await attachSharedFlags(user, convos);
+      /* Stamped by the replica that selected the decision, so a row from one that predates it
+         is told apart from an ordinary chat, which carries no decision either. */
+      for (const convo of convos) {
+        convo.codeDecisionListed = true;
+      }
+
+      if (sharedOnly) {
+        for (const convo of convos) {
+          convo.isShared = true;
+        }
+      } else {
+        await attachSharedFlags(user, convos);
+      }
 
       return { conversations: convos, nextCursor };
     } catch (error) {
@@ -3187,7 +4617,11 @@ export function createConversationMethods(
           getVisibleConversationRetentionFilter(),
           getHumanConversationFilter(),
         ],
-      } as FilterQuery<IConversation>).lean<IConversation[]>();
+      })
+        /* Search only needs conversation metadata; the embedded `messages` id array can hold
+           thousands of entries per conversation and is never read from these rows. */
+        .select('-messages')
+        .lean<IConversation[]>();
 
       results.sort(
         (a, b) => new Date(b.updatedAt ?? 0).getTime() - new Date(a.updatedAt ?? 0).getTime(),
@@ -3242,7 +4676,7 @@ export function createConversationMethods(
    */
   async function deleteConvos(
     user: string,
-    filter: FilterQuery<IConversation>,
+    filter: QueryFilter<IConversation>,
     options?: {
       beforeDelete?: (conversationIds: string[]) => Promise<void>;
       /** Idempotent destructive-recovery mode. An empty selection is success, while
@@ -3276,12 +4710,40 @@ export function createConversationMethods(
         .select('conversationId tenantId chatProjectId tags')
         .lean<DeletionConversation[]>();
       const recoveryConversationIds: string[] = [];
+      const recoveryResponseScopes: DeletionConversation[] = [];
+      const responseGroups = (wave: DeletionConversation[]) => {
+        const groups = new Map<string | undefined, string[]>();
+        for (const conversation of wave) {
+          const tenantId = conversation.tenantId || undefined;
+          const ids = groups.get(tenantId) ?? [];
+          ids.push(conversation.conversationId);
+          groups.set(tenantId, ids);
+        }
+        return groups;
+      };
+      const closeResponses = async (wave: DeletionConversation[]) => {
+        for (const [tenantId, ids] of responseGroups(wave))
+          await closeResponseScopes(mongoose, { userId: user, tenantId }, ids);
+      };
+      const eraseResponses = async (wave: DeletionConversation[]) => {
+        for (const [tenantId, ids] of responseGroups(wave))
+          await eraseResponseRecords(mongoose, { userId: user, tenantId }, ids);
+      };
       if (!conversations.length && typeof filter.conversationId === 'string') {
+        // Authorized delayed reservations retain the globally unique user's actual tenant.
+        // Fence it before probing legacy payloads, including when no response exists yet.
+        const owner = isValidObjectIdString(user)
+          ? await (mongoose.models.User as Model<IUser>).findById(user).select('tenantId').lean()
+          : null;
+        if (owner)
+          await closeResponses([
+            { conversationId: filter.conversationId, tenantId: owner.tenantId },
+          ]);
         /** A prior attempt may have deleted the root before a descendant read failed.
          * Resume from immutable root lineage and retain the root id for message,
          * checkpoint, and tool cleanup. The message probe distinguishes that partial
          * commit from a conversation id that never existed. */
-        const [descendants, rootMessages] = await Promise.all([
+        const [descendants, rootMessages, responseOwners] = await Promise.all([
           retryCascadeOperation(() =>
             Conversation.find({
               user,
@@ -3291,8 +4753,20 @@ export function createConversationMethods(
               .lean<DeletionConversation[]>(),
           ),
           getMessages({ user, conversationId: filter.conversationId }, '_id', { limit: 1 }),
+          discoverResponseOwners(mongoose, user, filter.conversationId),
         ]);
-        if (descendants.length === 0 && rootMessages.length === 0 && options?.allowEmpty !== true) {
+        for (const responseOwner of responseOwners) {
+          recoveryResponseScopes.push({
+            conversationId: filter.conversationId,
+            tenantId: responseOwner.tenantId,
+          });
+        }
+        if (
+          descendants.length === 0 &&
+          rootMessages.length === 0 &&
+          recoveryResponseScopes.length === 0 &&
+          options?.allowEmpty !== true
+        ) {
           throw new Error('Conversation not found or already deleted.');
         }
         conversations = descendants;
@@ -3362,6 +4836,7 @@ export function createConversationMethods(
           break;
         }
         const waveIds = wave.map((conversation) => conversation.conversationId);
+        await closeResponses(wave);
         await deps?.deleteAgentQueuedTurns?.(
           user,
           wave.map((conversation) => ({
@@ -3371,8 +4846,26 @@ export function createConversationMethods(
         );
         await options?.beforeDelete?.(waveIds);
         await deps?.prepareAgentTriggerConversationResultErasure?.(user, waveIds);
+        await retryCascadeOperation(() =>
+          prepareSubagentContentDeletion(mongoose, {
+            user,
+            conversationId: { $in: waveIds },
+          }),
+        );
+        // Like subagent content, response erasure is an irreversible part of deletion intent.
+        await eraseResponses(wave);
         const result = await Conversation.deleteMany({ user, conversationId: { $in: waveIds } });
         if (result.deletedCount > 0) {
+          /** A deleted conversation can be continued by nothing, so its watches end with it. A
+           * watch left behind by a failure here refuses its next event and expires on its own. */
+          try {
+            await mongoose.models.AgentEventWatch?.deleteMany({
+              user,
+              conversationId: { $in: waveIds },
+            });
+          } catch (error) {
+            logger.error('[deleteConvos] Watch removal deferred to expiry', error);
+          }
           /** Result erasure is irreversible. Keep receipts intact when a
            * pre-delete hook or the conversation delete itself fails, so a
            * retained conversation cannot lose a receipt-only completion. */
@@ -3405,6 +4898,12 @@ export function createConversationMethods(
       ];
 
       if (recoveryConversationIds.length > 0) {
+        // Each command retains an explicit owner/partition predicate. Request tenant
+        // middleware must not replace the partitions discovered by recovery.
+        await runAsSystem(async () => {
+          await closeResponses(recoveryResponseScopes);
+          await eraseResponses(recoveryResponseScopes);
+        });
         await deps?.deleteAgentQueuedTurns?.(
           user,
           recoveryConversationIds.map((conversationId) => ({
@@ -3437,6 +4936,15 @@ export function createConversationMethods(
         logger.error('[deleteConvos] Conversations deleted but message cleanup failed', error);
       }
 
+      try {
+        await mongoose.models.ToolApprovalGrant?.deleteMany({
+          user,
+          conversationId: { $in: conversationIds },
+        });
+      } catch {
+        logger.warn('[deleteConvos] Remembered approval cleanup failed.');
+      }
+
       // conversationIds lets callers run sibling cleanup that lives in higher layers
       // (e.g. pruning the conversations' durable agent checkpoints) without re-querying
       // documents that no longer exist.
@@ -3448,11 +4956,95 @@ export function createConversationMethods(
   }
 
   /**
+   * Archives one batch of an archive-all sweep and resolves how many chats it archived. Under a
+   * retention mode the archive write carries what archiving the chat alone would give it, so no
+   * chat is archived without its retention, and the chat's responses take its deadline first, the
+   * order `saveConvo` keeps.
+   */
+  async function archiveBatch(
+    { user, filter, archivedAt, retention }: ArchiveSweep,
+    conversations: ArchiveCandidate[],
+    ids: Types.ObjectId[],
+  ): Promise<number> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const claim = fixedScheduleClaim(deps);
+    const retain = async (conversation: ArchiveCandidate, expiredAt: Date) => {
+      try {
+        if (claim)
+          await claim({ user, conversationId: conversation.conversationId }, { retention: true });
+      } catch (error) {
+        if (error instanceof FixedScheduleConflict) return false;
+        throw error;
+      }
+      await retainResponses(
+        { userId: user, tenantId: conversation.tenantId },
+        conversation.conversationId,
+        expiredAt,
+      );
+      return true;
+    };
+
+    if (retention?.temporary) {
+      /** One write per chat: converting releases the bookmarks of the document it replaced. */
+      let converted = 0;
+      await forEachInSlices(conversations, async (conversation) => {
+        const expiredAt = conversation.expiredAt ?? retention.deadline;
+        if (!(await retain(conversation, expiredAt))) return;
+        const set = { isArchived: true, archivedAt };
+        if (
+          await convertToTemporary(user, conversation._id, expiredAt, {
+            filter,
+            set,
+            recoverable: true,
+          })
+        ) {
+          await stampForcedRetention(
+            { userId: user, interfaceConfig: { retentionMode: RetentionMode.EPHEMERAL } },
+            { conversationId: conversation.conversationId },
+          );
+          converted++;
+        }
+      });
+      return converted;
+    }
+
+    let archived = 0;
+    /** Under `all` a chat without a deadline gains the general-chat one; a held deadline stays. */
+    const pending = retention ? conversations.filter(({ expiredAt }) => expiredAt == null) : [];
+    const denied = new Set<Types.ObjectId>();
+    if (retention && pending.length > 0) {
+      await forEachInSlices(pending, async (conversation) => {
+        if (!(await retain(conversation, retention.deadline))) denied.add(conversation._id);
+      });
+      const stamped = await Conversation.updateMany(
+        {
+          ...filter,
+          _id: { $in: pending.flatMap(({ _id }) => (denied.has(_id) ? [] : [_id])) },
+          expiredAt: null,
+        },
+        {
+          $set: { isArchived: true, archivedAt, isTemporary: false, expiredAt: retention.deadline },
+        },
+        { timestamps: false },
+      );
+      archived += stamped.modifiedCount ?? 0;
+    }
+    const result = await Conversation.updateMany(
+      { ...filter, _id: { $in: denied.size ? ids.filter((id) => !denied.has(id)) : ids } },
+      { $set: { isArchived: true, archivedAt } },
+      { timestamps: false },
+    );
+    return archived + (result.modifiedCount ?? 0);
+  }
+
+  /**
    * Archives every conversation the user can currently see in one pass. Temporary and
    * retention-expired conversations are left alone: they are already hidden from the
    * chat list, so archiving them would only resurrect them in the archived view.
+   *
+   * Each chat it archives gets the retention the request's mode gives a chat archived alone.
    */
-  async function archiveAllConvos(user: string) {
+  async function archiveAllConvos(user: string, interfaceConfig?: AppConfig['interfaceConfig']) {
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
     const projectIds = new Set<string>();
     /** One stamp for the whole sweep so the archived view groups the run together
@@ -3460,6 +5052,8 @@ export function createConversationMethods(
      * recovery below can find everything this call committed without holding an id
      * per conversation in memory. */
     const archivedAt = new Date();
+    /** Resolved once, like `archivedAt`, so every chat the sweep stamps shares one deadline. */
+    const retention = resolveArchiveRetention(interfaceConfig);
     let archivedCount = 0;
     /** A write whose result never came back may still have committed, so reconciliation
      * keys off the attempt rather than off `archivedCount`: a stepdown between commit and
@@ -3474,7 +5068,7 @@ export function createConversationMethods(
           getVisibleConversationRetentionFilter(),
           getHumanConversationFilter(),
         ],
-      } as FilterQuery<IConversation>;
+      };
 
       const snapshotBoundary = await Conversation.findOne(filter)
         .select('_id')
@@ -3491,10 +5085,10 @@ export function createConversationMethods(
           ? { $gt: lastConversationId, $lte: snapshotBoundary._id }
           : { $lte: snapshotBoundary._id };
         const conversations = await Conversation.find({ ...filter, _id: idRange })
-          .select('_id chatProjectId')
+          .select('_id chatProjectId conversationId expiredAt tenantId')
           .sort({ _id: 1 })
           .limit(ARCHIVE_CONVERSATION_BATCH_SIZE)
-          .lean<Array<Pick<IConversation, '_id' | 'chatProjectId'>>>();
+          .lean<ArchiveCandidate[]>();
         if (conversations.length === 0) {
           break;
         }
@@ -3516,12 +5110,11 @@ export function createConversationMethods(
          * into the legacy group the archived table sorts and dates by `createdAt`.
          */
         attemptedArchiveWrite = true;
-        const result = await Conversation.updateMany(
-          { ...filter, _id: { $in: conversationIds } },
-          { $set: { isArchived: true, archivedAt } },
-          { timestamps: false },
+        const batchArchivedCount = await archiveBatch(
+          { user, filter, archivedAt, retention },
+          conversations,
+          conversationIds,
         );
-        const batchArchivedCount = result.modifiedCount ?? 0;
         archivedCount += batchArchivedCount;
 
         if (batchArchivedCount > 0) {
@@ -3575,20 +5168,220 @@ export function createConversationMethods(
     }
   }
 
+  /**
+   * Records that the user has caught up with a conversation's newest message.
+   *
+   * `observedResponseAt` is the reply the client actually had on screen. Filtering on it keeps
+   * the acknowledgement bound to that reply: if another device persisted a newer one in the
+   * meantime, nothing matches and the indicator survives instead of being cleared for a message
+   * nobody read. The stamp itself stays server-side, so no client clock is trusted.
+   *
+   * Deliberately bypasses `saveConvo`: this needs neither the message lookup nor the upsert,
+   * and `timestamps: false` keeps `updatedAt` untouched so reading a conversation does not
+   * reorder the sidebar.
+   */
+  async function markConvoSeen(user: string, conversationId: string, observedResponseAt?: Date) {
+    try {
+      const Conversation = mongoose.models.Conversation as Model<IConversation>;
+      const filter: QueryFilter<IConversation> = { conversationId, user };
+      if (observedResponseAt) {
+        filter.lastResponseAt = { $lte: observedResponseAt };
+      }
+      /* Never earlier than the reply being acknowledged. The filter guarantees the stored
+       * response is no newer than what the client observed, but across replicas the node
+       * writing this can be behind the one that stamped the reply, and a catch-up older than
+       * the response it acknowledges would read as unseen again on the next refetch. */
+      const now = new Date();
+      const lastSeenAt = observedResponseAt && observedResponseAt > now ? observedResponseAt : now;
+      const result = await Conversation.updateOne(
+        filter,
+        { $set: { lastSeenAt }, $unset: { isMarkedUnread: '' } },
+        { timestamps: false },
+      );
+      /* Matched, not modified: a retry of an acknowledgement that already landed writes the
+       * same value back, which MongoDB reports as zero documents modified. The client reads
+       * `modified: false` as a rejected stale acknowledgement and rolls its cache back to
+       * unseen, so success has to mean "the observed reply is still the newest", which is
+       * exactly what the filter matching does. */
+      return { modified: result.matchedCount > 0 };
+    } catch (error) {
+      logger.error('[markConvoSeen] Error marking conversation seen', error);
+      throw new Error('Error marking conversation seen');
+    }
+  }
+
+  /**
+   * Flags a conversation as unread again: the user explicitly wants the indicator back.
+   *
+   * A conversation that has never been replied to has no stamp for the dot to compare against,
+   * so the flag stamps a strictly monotonic server value and records its source explicitly.
+   * A real reply racing this write either wins first (and the clear-only path preserves it) or
+   * sees the synthetic stamp and advances past it while clearing the marker.
+   *
+   * Classic operators only. Pipeline-form updates (and `$$REMOVE`) are unsupported on every
+   * DocumentDB engine this project targets.
+   */
+  async function markConvoUnread(user: string, conversationId: string) {
+    try {
+      const Conversation = mongoose.models.Conversation as Model<IConversation>;
+      const projection = {
+        lastResponseAt: 1,
+        lastResponseMessageId: 1,
+        lastResponseIsManual: 1,
+        isMarkedUnread: 1,
+      };
+      const stamped = await Conversation.findOneAndUpdate(
+        {
+          conversationId,
+          user,
+          $or: [{ lastResponseAt: null }, { lastResponseAt: { $exists: false } }],
+        },
+        {
+          $set: { lastResponseAt: new Date(), lastResponseIsManual: true, isMarkedUnread: true },
+          $unset: { lastSeenAt: '', lastResponseMessageId: '' },
+        },
+        { timestamps: false, new: true, projection },
+      ).lean<
+        Pick<
+          IConversation,
+          'lastResponseAt' | 'lastResponseMessageId' | 'lastResponseIsManual' | 'isMarkedUnread'
+        >
+      >();
+      if (stamped) {
+        return {
+          modified: true,
+          lastResponseAt: stamped.lastResponseAt,
+          lastResponseMessageId: stamped.lastResponseMessageId,
+          lastResponseIsManual: stamped.lastResponseIsManual === true,
+          isMarkedUnread: stamped.isMarkedUnread,
+        };
+      }
+
+      const cleared = await Conversation.findOneAndUpdate(
+        { conversationId, user },
+        { $set: { isMarkedUnread: true }, $unset: { lastSeenAt: '' } },
+        { timestamps: false, new: true, projection },
+      ).lean<
+        Pick<
+          IConversation,
+          'lastResponseAt' | 'lastResponseMessageId' | 'lastResponseIsManual' | 'isMarkedUnread'
+        >
+      >();
+
+      return cleared
+        ? {
+            modified: true,
+            lastResponseAt: cleared.lastResponseAt,
+            lastResponseMessageId: cleared.lastResponseMessageId,
+            lastResponseIsManual: cleared.lastResponseIsManual === true,
+            isMarkedUnread: cleared.isMarkedUnread,
+          }
+        : { modified: false };
+    } catch (error) {
+      logger.error('[markConvoUnread] Error marking conversation unread', error);
+      throw new Error('Error marking conversation unread');
+    }
+  }
+
+  /**
+   * Stamps a persisted assistant reply for paths that save the message directly
+   * (resumed runs and terminal abort re-saves) rather than through
+   * BaseClient's saveConvo payload.
+   *
+   * The same compare-and-set write `saveConvo` uses advances the reply version and clears the
+   * previous catch-up atomically. Every persisted reply advances beyond the stored version,
+   * including concurrent replies and replies from hosts whose clocks are behind.
+   *
+   * `updatedAt` moves with it, exactly as BaseClient's reply path already does: a new reply is
+   * real activity and belongs at the top of the sidebar. It is also what the away poll pages
+   * by, so a stamp that left the order alone would hide replies to any conversation that had
+   * fallen past the first page. Contrast `markConvoSeen`, where reading must not reorder.
+   */
+  async function stampConvoLastResponse(
+    user: string,
+    conversationId: string,
+    responseMessageId: string,
+  ) {
+    try {
+      const scope = await generationFilter(user, conversationId);
+      if (!scope) return null;
+      const Conversation = mongoose.models.Conversation as Model<IConversation>;
+      const stamped = await stampReplyWithCas(
+        Conversation,
+        { conversationId, user, ...scope },
+        responseMessageId,
+        {
+          conversationId: 1,
+          chatProjectId: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          lastResponseMessageId: 1,
+        },
+      );
+
+      /* Moving `updatedAt` is only half of what `saveConvo` does for a project chat: the
+       * workspace sorts on `ChatProject.lastConversationAt`, so lifting the conversation
+       * while leaving its project behind would make the two views disagree. */
+      if (stamped?.conversation.chatProjectId) {
+        try {
+          await updateChatProjectLastConversationForUser(
+            mongoose,
+            user,
+            stamped.conversation.chatProjectId,
+            stamped.conversation as IConversation,
+          );
+        } catch (error) {
+          logger.error('[stampConvoLastResponse] Failed to update project activity', error);
+        }
+      }
+
+      /* Return the exact server-side stamp that won the CAS. Callers that deliver a terminal
+       * event can merge this into their read-state cache without inventing a browser timestamp. */
+      return stamped
+        ? {
+            lastResponseAt: stamped.stamp,
+            lastResponseMessageId: responseMessageId,
+            ...(stamped.conversation.updatedAt
+              ? { updatedAt: stamped.conversation.updatedAt }
+              : {}),
+          }
+        : null;
+    } catch (error) {
+      logger.error('[stampConvoLastResponse] Error stamping conversation reply', error);
+      throw new Error('Error stamping conversation reply');
+    }
+  }
+
   return {
     getConvoFiles,
     searchConversation,
-    deleteNullOrEmptyConversations,
+    stampForcedRetention,
     saveConvo,
     setConvoPinned,
+    setConvoCodeApprovalMode,
+    changeConvoCodeApprovalMode,
+    getConvoCodeApprovalMode,
+    recordTurnCodeApprovalMode,
+    getConvoExcludedFiles,
+    setConvoFileExclusion,
     appendConvoMessageReference,
     getConvoCodeEnvironmentDecision,
+    addConvoToolApprovalAllows,
+    reserveConvoLaneGitSeq,
+    setConvoLaneGit,
+    getConvoLaneGit,
+    getConvosLaneGit,
+    getConvoLaneContext,
+    readScheduleRetryCodeEnvironmentDecision,
     readAdmittedConvoCodeEnvironmentDecision,
     replaceConvoCodeEnvironmentDecision,
     bulkSaveConvos,
     getConvosByCursor,
     getConvosQueried,
     getConvo,
+    getSessionStartState,
+    getConvoTitleState,
+    getConvoForDisplay,
     getSubagentThreadForParent,
     listSubagentThreadsForParent,
     getAgentEventBinding,
@@ -3614,6 +5407,9 @@ export function createConversationMethods(
     getConvoOwnership,
     getConvoRetention,
     getConvoTitle,
+    markConvoSeen,
+    markConvoUnread,
+    stampConvoLastResponse,
     deleteConvos,
     archiveAllConvos,
   };

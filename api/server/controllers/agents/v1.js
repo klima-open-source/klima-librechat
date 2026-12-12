@@ -1,76 +1,76 @@
-const { z } = require('zod');
 const { load } = require('js-yaml');
 const fs = require('fs').promises;
 const { nanoid } = require('nanoid');
 const { logger } = require('@librechat/data-schemas');
 const {
+  createAgent,
+  updateAgent,
   refreshS3Url,
-  splitMCPToolKey,
-  buildServerNameAliases,
-  findShadowedServerNames,
-  agentCreateSchema,
-  agentUpdateSchema,
+  toCreatedAgent,
+  sendAgentRefusal,
+  checkAgentContent,
+  toUpdatableAgent,
+  createAgentUpdateHandler,
+  createAgentPanelCreateHandler,
+  getAgentReferenceErrorResponse,
+  isCodeInterpreterCapabilityEnabled,
   agentSubagentsSchema,
-  refreshListAvatars,
+  resolveAvatarRefresh,
+  applyCachedAvatarUrl,
   collectEdgeAgentIds,
+  validateHandoffReferences,
   replaceEdgeSourceId,
   mergeDeploymentSkillIds,
   getAgentListAccess,
-  isFullAgentListAvatarCacheEntry,
+  getAgentUploadTools,
+  getAgentChatParameters,
   getAgentListAvatarRefreshKey,
-  refreshAgentListAvatarsBeforePage,
-  refreshManagedAgentListPageAvatars,
-  mergeAgentOcrConversion,
-  sanitizeModelParameters,
-  MAX_AVATAR_REFRESH_AGENTS,
   collectToolResourceFileIds,
-  convertOcrToContextInPlace,
   normalizeToolResourceFiles,
+  resolveDuplicateToolResources,
   stripFileIdsFromToolResources,
   inspectContent,
   inspectContentWithTraversal,
-  extractAgentContent,
-  extractAssistantActionContent,
+  extractActionContent,
   extractFileContent,
-  hasActiveFilePolicy,
   hasActiveFileFieldPolicy,
   contentFilterBlockResponse,
   contentFilterUninspectableResponse,
-  getBlockedOpaqueFileField,
   getBlockedUninspectableFileField,
-  getContentTraversalFragments,
-  isContentTraversalProtected,
-  isContentTraversalLimitError,
-  resolveCanonicalFileReferences,
-  reportLocatorTraversalFailure,
   isActiveAgentWorkspaceConfiguration,
-  reconcileAgentWorkspaceDefault,
   resolveAgentWorkspaceRestoreConfiguration,
-  shouldValidateAgentWorkspaceDefaultBinding,
-  validateAgentWorkspaceDefaultBinding,
+  validateStatefulCodeEnvironment,
+  validateAgentAdditionalWorkspaceDefaults,
+  validateAgentCodeEnvironmentAllowlist,
+  marketplaceMineFilter,
+  resolveMarketplaceListQuery,
+  mapMarketplaceListError,
+  instructionsContentForScan,
+  authorizeAgentRestore,
+  applySdkAgentBindingWrite,
+  authorizeAgentTools,
+  prepareDuplicateMCP,
+  getSdkAgentWriteErrorStatus,
+  sanitizeAzureAgent,
+  sanitizeAzureAgents,
 } = require('@librechat/api');
 const {
-  Time,
+  resolveSubagents,
+  hasSubagentCapability,
   Tools,
   SkillsScope,
   CacheKeys,
-  Constants,
-  FileSources,
   ResourceType,
   AccessRoleIds,
   PrincipalType,
-  EToolResources,
-  isActionTool,
   PermissionBits,
   actionDelimiter,
-  AgentCapabilities,
   EModelEndpoint,
-  resolveAllowedStatefulCodeEnvironments,
+  FileSources,
   removeCodeExecutionCaller,
   hasActivePiiFields,
   hasActivePiiPatterns,
   openapiToFunction,
-  removeNullishValues,
 } = require('librechat-data-provider');
 const {
   findPubliclyAccessibleResources,
@@ -91,23 +91,13 @@ const {
 } = require('~/server/services/MCP');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
 const { attachOwnerContacts } = require('~/server/services/Agents/ownerContact');
+const { instructionsPromptAccess } = require('~/server/services/Agents/instructionsPrompt');
 const { getMCPServersRegistry } = require('~/config');
 const { getLogStores } = require('~/cache');
 const db = require('~/models');
 
-const systemTools = {
-  [Tools.execute_code]: true,
-  [Tools.file_search]: true,
-  [Tools.web_search]: true,
-  [Tools.memory]: true,
-};
-
 const MAX_SEARCH_LEN = 100;
 const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const getSafeModelParameters = (modelParameters) => {
-  const { useResponsesApi } = modelParameters ?? {};
-  return typeof useResponsesApi === 'boolean' ? { useResponsesApi } : {};
-};
 const hasEditBit = (permission) => (permission & PermissionBits.EDIT) === PermissionBits.EDIT;
 
 const blockFilteredActionContent = (req, res, actions) => {
@@ -156,7 +146,7 @@ const blockFilteredActionContent = (req, res, actions) => {
   });
   let traversalError;
   for (const action of filterableActions) {
-    const inspection = inspectContentWithTraversal(() => extractAssistantActionContent(action), {
+    const inspection = inspectContentWithTraversal(() => extractActionContent(action), {
       filters,
     });
     if (inspection.finding != null) {
@@ -172,86 +162,14 @@ const blockFilteredActionContent = (req, res, actions) => {
   return false;
 };
 
-const blockFilteredAgentContent = async (req, res, agentData) => {
-  const filters = req.config?.filters;
-  const definitionPolicyActive =
-    hasActivePiiPatterns(filters?.agentInstructions?.pii) ||
-    hasActivePiiPatterns(filters?.conversationStarters?.pii) ||
-    hasActivePiiPatterns(filters?.modelParameters?.pii) ||
-    hasActivePiiFields(filters?.toolArguments?.pii, ['name', 'arguments']);
-  const filePolicyActive = hasActiveFilePolicy(filters);
-  if (!definitionPolicyActive && !filePolicyActive) {
-    return false;
-  }
-  let opaqueAgentData = agentData;
-  let hydratedFiles = [];
-  if (filePolicyActive) {
-    try {
-      const fileInspection = await resolveCanonicalFileReferences({
-        onTraversalFailure: reportLocatorTraversalFailure,
-        filters,
-        input: agentData,
-        user: req.user,
-        /**
-         * Every caller prunes tool-resource IDs against current ownership or
-         * the existing agent's already-authorized resources before reaching
-         * this point. Preserve that authorization decision while hydrating the
-         * canonical rows for content inspection.
-         */
-        getFiles: ({ file_id, tenantId }, sort, select) =>
-          db.getFiles(
-            {
-              file_id,
-              ...(tenantId != null && { tenantId }),
-            },
-            sort,
-            select,
-          ),
-      });
-      opaqueAgentData = fileInspection.sanitizedInput;
-      hydratedFiles = fileInspection.hydratedFiles;
-    } catch (error) {
-      if (error?.statusCode === 400 && error?.body != null) {
-        res.status(error.statusCode).json(error.body);
-        return true;
-      }
-      throw error;
-    }
-  }
-  const avatarPath = agentData?.avatar?.filepath;
-  const uninspectableField = getBlockedOpaqueFileField(filters, opaqueAgentData);
-  if (uninspectableField != null) {
-    res.status(400).json(contentFilterUninspectableResponse(uninspectableField));
-    return true;
-  }
-  const fileFragments = hydratedFiles.flatMap(extractFileContent);
-  if (typeof avatarPath === 'string' && !avatarPath.toLowerCase().startsWith('data:')) {
-    fileFragments.push(...extractFileContent({ filepath: avatarPath }));
-  }
-  let agentFragments;
-  let traversalError;
-  try {
-    agentFragments = extractAgentContent(agentData);
-  } catch (error) {
-    if (!isContentTraversalLimitError(error)) {
-      throw error;
-    }
-    agentFragments = getContentTraversalFragments(error);
-    traversalError = error;
-  }
-  const finding = inspectContent([...agentFragments, ...fileFragments], {
-    filters,
+/** Binds the request's filters, user and file lookup to the shared agent content check. */
+const checkAgentContentForRequest = (req, agentData) =>
+  checkAgentContent({
+    filters: req.config?.filters,
+    user: req.user,
+    agentData,
+    getFiles: (filter, sort, select) => db.getFiles(filter, sort, select),
   });
-  if (finding != null) {
-    res.status(400).json(contentFilterBlockResponse(finding));
-    return true;
-  }
-  if (traversalError != null && isContentTraversalProtected({ error: traversalError, filters })) {
-    res.status(traversalError.statusCode).json(traversalError.body);
-    return true;
-  }
-  return false;
-};
 
 const sanitizeViewerSkillScope = (agent, accessibleSkillSet) => {
   const skillScopeEnabled = agent.skills_enabled === true;
@@ -362,22 +280,19 @@ const classifyAgentReferences = async (agentIds, userId, userRole) => {
  * @param {Set<string>} [allowedMissingIds]
  * @returns {Promise<{ missing: string[], unauthorized: string[] }>}
  */
-const validateEdgeAgentReferences = async (
+const validateEdgeAgentReferences = (
   edges,
   userId,
   userRole,
   allowedMissingIds = new Set(),
-) => {
-  const { missing, unauthorized } = await classifyAgentReferences(
-    collectEdgeAgentIds(edges),
-    userId,
-    userRole,
-  );
-  return {
-    missing: missing.filter((id) => !allowedMissingIds.has(id)),
-    unauthorized,
-  };
-};
+  specs,
+) =>
+  validateHandoffReferences({
+    edges,
+    specs,
+    allowedMissingIds,
+    classifySavedReferences: (ids) => classifyAgentReferences(ids, userId, userRole),
+  });
 
 /**
  * Collects every saved agent referenced by a spawn target. Graph edge
@@ -472,84 +387,17 @@ const validateSubagentReferences = async (
 const isSubagentsCapabilityEnabled = (req) => {
   const capabilities = req.config?.endpoints?.[EModelEndpoint.agents]?.capabilities;
   if (!Array.isArray(capabilities)) return false;
-  return capabilities.includes(AgentCapabilities.subagents);
-};
-
-const isCodeInterpreterCapabilityEnabled = (req) => {
-  const capabilities = req.config?.endpoints?.[EModelEndpoint.agents]?.capabilities;
-  if (!Array.isArray(capabilities)) return false;
-  return capabilities.includes(AgentCapabilities.execute_code);
-};
-
-/** Reject a newly selected stateful workspace scope that the deployment owner
- * has excluded. Disabled sessions and unrelated edits remain saveable so an
- * allowlist tightening never silently rewrites or strands an existing agent. */
-const validateStatefulCodeEnvironment = (
-  req,
-  res,
-  enabled,
-  environment,
-  environmentId,
-  environmentIdSelected = false,
-  workspaceId,
-  currentWorkspaceId,
-  currentEnvironmentId,
-) => {
-  const configuredEnvironments =
-    req.config?.endpoints?.[EModelEndpoint.agents]?.statefulCodeSessions?.environments ?? [];
-  const workspaceValidation = validateAgentWorkspaceDefaultBinding({
-    workspaceId,
-    environmentId,
-    currentWorkspaceId,
-    currentEnvironmentId,
-    environments: configuredEnvironments,
-  });
-  if (!workspaceValidation.valid) {
-    res.status(400).json({ error: workspaceValidation.error });
-    return false;
-  }
-  if (enabled !== true && !environmentIdSelected) {
-    return true;
-  }
-  if (environmentId != null) {
-    const configuredEnvironment = configuredEnvironments.find(
-      (configured) => configured.id === environmentId,
-    );
-    const pairingOnly =
-      configuredEnvironment?.pairing?.allowPrincipalWorkers === true &&
-      configuredEnvironment.pairing.workerId == null &&
-      configuredEnvironment.workerId == null;
-    if (configuredEnvironment == null || pairingOnly) {
-      res.status(400).json({
-        error: `Stateful code environment is not configured: ${environmentId}`,
-      });
-      return false;
-    }
-  }
-  if (enabled !== true) {
-    return true;
-  }
-
-  const allowedEnvironments = resolveAllowedStatefulCodeEnvironments(
-    req.config?.endpoints?.[EModelEndpoint.agents]?.statefulCodeSessions?.allowedEnvironments,
-  );
-  const resolvedEnvironment = environment ?? 'user';
-  if (allowedEnvironments.includes(resolvedEnvironment)) {
-    return true;
-  }
-
-  res.status(403).json({
-    error: `Stateful code environment is not allowed by this deployment: ${resolvedEnvironment}`,
-  });
-  return false;
+  return hasSubagentCapability(capabilities);
 };
 
 /**
+ * Returns `null` when the request needs no subagent reference check.
  * @param {import('librechat-data-provider').AgentSubagentsConfig | undefined} subagents
  * @param {Express.Request} req
- * @returns {Promise<{ status: number, body: { error: string, agent_ids: string[] } } | null>}
+ * @returns {Promise<{ missing: string[], unauthorized: string[] } | null>}
  */
-const getSubagentReferenceError = async (subagents, req, allowedMissingIds = new Set()) => {
+const checkSubagentReferences = async (subagents, req, allowedMissingIds = new Set()) => {
+  subagents = resolveSubagents(subagents, req.config?.endpoints?.agents?.capabilities ?? []);
   if (
     !isSubagentsCapabilityEnabled(req) ||
     subagents?.enabled !== true ||
@@ -558,162 +406,28 @@ const getSubagentReferenceError = async (subagents, req, allowedMissingIds = new
     return null;
   }
 
-  const { missing, unauthorized } = await validateSubagentReferences(
-    subagents,
-    req.user.id,
-    req.user.role,
-    allowedMissingIds,
-  );
-  if (missing.length > 0) {
-    return {
-      status: 400,
-      body: {
-        error: 'One or more agents referenced in subagents do not exist',
-        agent_ids: missing,
-      },
-    };
-  }
-  if (unauthorized.length > 0) {
-    return {
-      status: 403,
-      body: {
-        error: 'You do not have access to one or more agents referenced in subagents',
-        agent_ids: unauthorized,
-      },
-    };
-  }
-  return null;
+  return validateSubagentReferences(subagents, req.user.id, req.user.role, allowedMissingIds);
 };
 
 /**
- * Filters tools to only include those the user is authorized to use.
- * MCP tools must match the exact format `{toolName}_mcp_{serverName}` (exactly 2 segments).
- * Multi-delimiter keys are rejected to prevent authorization/execution mismatch.
- * Non-MCP tools must appear in availableTools (global tool cache) or systemTools.
- *
- * When `existingTools` is provided and the MCP registry is unavailable (e.g. server restart),
- * tools already present on the agent are preserved rather than stripped — they were validated
- * when originally added, and we cannot re-verify them without the registry.
- * @param {object} params
- * @param {string[]} params.tools - Raw tool strings from the request
- * @param {string} params.userId - Requesting user ID for MCP server access check
- * @param {string} [params.role] - Requesting user's role for ACL principal resolution
- * @param {object} [params.user] - Requesting user for MCP server use permission checks
- * @param {{ canUseServers: (user?: object) => Promise<boolean> }} [params.mcpPermissionContext] - Request-scoped MCP permission context
- * @param {Record<string, unknown>} params.availableTools - Global non-MCP tool cache
- * @param {string[]} [params.existingTools] - Tools already persisted on the agent document
- * @param {Record<string, unknown>} [params.configServers] - Config-source MCP servers resolved from appConfig overrides
- * @returns {Promise<string[]>} Only the authorized subset of tools
+ * @param {import('librechat-data-provider').AgentSubagentsConfig | undefined} subagents
+ * @param {Express.Request} req
+ * @returns {Promise<{ status: number, body: { error: string, agent_ids: string[] } } | null>}
  */
-const filterAuthorizedTools = async ({
-  tools,
-  userId,
-  role,
-  user,
-  mcpPermissionContext,
-  availableTools,
-  existingTools,
-  configServers,
-  resolvedServerNames,
-}) => {
-  const filteredTools = [];
-  let mcpServerConfigs;
-  /** normalized server name -> the raw key `mcpServerConfigs` is indexed by */
-  let configNamesByNormalized = new Map();
-  let shadowedServerNames = new Set();
-  let registryUnavailable = false;
-  const existingToolSet = existingTools?.length ? new Set(existingTools) : null;
-  const hasMCPTools = tools.some((tool) => tool?.includes(Constants.mcp_delimiter));
-  const canUseMCP = hasMCPTools
-    ? await (mcpPermissionContext
-        ? mcpPermissionContext.canUseServers(user)
-        : userCanUseMCPServers(user))
-    : true;
-  let loggedMCPDenied = false;
+const getSubagentReferenceError = async (subagents, req, allowedMissingIds = new Set()) =>
+  getAgentReferenceErrorResponse(
+    'subagent',
+    await checkSubagentReferences(subagents, req, allowedMissingIds),
+  );
 
-  for (const tool of tools) {
-    const isActionToolName = typeof tool === 'string' && isActionTool(tool);
-    const isMCPTool = tool?.includes(Constants.mcp_delimiter) && !isActionToolName;
-
-    if (!isMCPTool) {
-      if (availableTools[tool] || systemTools[tool] || isActionToolName) {
-        filteredTools.push(tool);
-      }
-      continue;
-    }
-
-    if (!canUseMCP) {
-      if (!loggedMCPDenied) {
-        logger.warn(`[filterAuthorizedTools] User ${userId} lacks MCP server use permission`);
-        loggedMCPDenied = true;
-      }
-      continue;
-    }
-
-    if (mcpServerConfigs === undefined) {
-      try {
-        mcpServerConfigs =
-          (role
-            ? await getMCPServersRegistry().getAllServerConfigs(userId, configServers, role)
-            : await getMCPServersRegistry().getAllServerConfigs(userId, configServers)) ?? {};
-      } catch (e) {
-        logger.warn(
-          '[filterAuthorizedTools] MCP registry unavailable, filtering all MCP tools',
-          e.message,
-        );
-        mcpServerConfigs = {};
-        registryUnavailable = true;
-      }
-      /** Shared first-wins construction — authorization must resolve a
-       *  colliding normalized key to the SAME server execution routes to,
-       *  or a tool could be authorized against one server and executed
-       *  against another. */
-      configNamesByNormalized = buildServerNameAliases(Object.keys(mcpServerConfigs));
-      shadowedServerNames = findShadowedServerNames(Object.keys(mcpServerConfigs));
-    }
-
-    /** Tool keys embed the normalized server name; the config is keyed by the raw name. */
-    const [, normalizedServerName] = splitMCPToolKey(
-      tool,
-      Array.from(configNamesByNormalized.keys()),
-    );
-    const serverName = configNamesByNormalized.get(normalizedServerName) ?? normalizedServerName;
-    if (!serverName) {
-      logger.warn(
-        `[filterAuthorizedTools] Rejected malformed MCP tool key "${tool}" for user ${userId}`,
-      );
-      continue;
-    }
-
-    if (registryUnavailable && existingToolSet?.has(tool)) {
-      filteredTools.push(tool);
-      continue;
-    }
-
-    if (!Object.hasOwn(mcpServerConfigs, serverName)) {
-      logger.warn(
-        `[filterAuthorizedTools] Rejected MCP tool "${tool}" — server "${serverName}" not accessible to user ${userId}`,
-      );
-      continue;
-    }
-
-    /** A shadowed server's tools (including its `mcp_all` wildcard) produce
-     *  the SAME normalized function names as the winning server's — in-run
-     *  dispatch could execute either. Fail closed at authorization; this map
-     *  is the full accessible set, so DB-vs-config collisions are visible. */
-    if (shadowedServerNames.has(serverName)) {
-      logger.warn(
-        `[filterAuthorizedTools] Rejected MCP tool "${tool}" — server "${serverName}" is shadowed by a name collision; rename one server to use it`,
-      );
-      continue;
-    }
-
-    resolvedServerNames?.add(serverName);
-    filteredTools.push(tool);
-  }
-
-  return filteredTools;
-};
+const filterAuthorizedTools = (params) =>
+  authorizeAgentTools(params, {
+    getAllServerConfigs: (userId, configServers, role) =>
+      role
+        ? getMCPServersRegistry().getAllServerConfigs(userId, configServers, role)
+        : getMCPServersRegistry().getAllServerConfigs(userId, configServers),
+    canUseServers: userCanUseMCPServers,
+  });
 
 /**
  * Removes file IDs from tool resources unless they are already attached to the
@@ -772,6 +486,49 @@ const pruneToolResourceFileIdsForAgent = async ({
 };
 
 /**
+ * The collaborators that decide which tools this request's user may attach.
+ * @param {ServerRequest} req
+ * @param {ReturnType<typeof createMCPPermissionContext>} mcpPermissionContext
+ */
+const getAgentToolFilterDeps = (req, mcpPermissionContext) => ({
+  getCachedTools: () => getCachedTools(),
+  resolveConfigServers: () => resolveConfigServers(req),
+  filterAuthorizedTools: (params) =>
+    filterAuthorizedTools({
+      ...params,
+      userId: req.user.id,
+      role: req.user.role,
+      user: req.user,
+      mcpPermissionContext,
+    }),
+});
+
+/**
+ * Runs the shared creation service with this request's user, config and CJS collaborators.
+ * @param {ServerRequest} req
+ * @param {unknown} input - Agent create payload.
+ */
+const createAgentForRequest = (req, input) =>
+  createAgent(input, {
+    user: req.user,
+    config: req.config,
+    request: req,
+    deps: {
+      createAgent: (agentData) => db.createAgent(agentData).then(toCreatedAgent),
+      getFiles: (filter, sort, select) => db.getFiles(filter, sort, select),
+      pruneToolResourceFileIds: pruneToolResourceFileIdsForAgent,
+      replaceSubagentGraphAgentId: replaceAndValidateSubagentGraphAgentId,
+      classifyAgentReferences: (agentIds) =>
+        classifyAgentReferences(agentIds, req.user.id, req.user.role),
+      checkSubagentReferences: (subagents, allowedMissingIds) =>
+        checkSubagentReferences(subagents, req, allowedMissingIds),
+      instructionsPromptAccess,
+      ...getAgentToolFilterDeps(req, createMCPPermissionContext(req)),
+      grantPermission: (grant) => grantPermission(grant),
+    },
+  });
+
+/**
  * Creates an Agent.
  * @route POST /Agents
  * @param {ServerRequest} req - The request object.
@@ -779,179 +536,7 @@ const pruneToolResourceFileIdsForAgent = async ({
  * @param {ServerResponse} res - The response object.
  * @returns {Promise<Agent>} 201 - success response - application/json
  */
-const createAgentHandler = async (req, res) => {
-  try {
-    /**
-     * Hydrated resource records are a client transport shape, not a persisted
-     * Agent shape. Canonicalize them before the strict IDs-only schema strips
-     * `files`, then let the schema validate the resulting `file_ids`.
-     */
-    normalizeToolResourceFiles(req.body?.tool_resources);
-    const validatedData = agentCreateSchema.parse(req.body);
-    const { tools = [], ...agentData } = removeNullishValues(validatedData);
-
-    if (
-      (!isCodeInterpreterCapabilityEnabled(req) || !tools.includes(Tools.execute_code)) &&
-      agentData.tool_options != null
-    ) {
-      agentData.tool_options = removeCodeExecutionCaller(agentData.tool_options);
-    }
-
-    if (
-      !validateStatefulCodeEnvironment(
-        req,
-        res,
-        agentData.stateful_code_sessions,
-        agentData.stateful_code_environment,
-        agentData.code_environment_id,
-        agentData.code_environment_id != null,
-        agentData.code_workspace_id,
-      )
-    ) {
-      return;
-    }
-
-    if (agentData.model_parameters && typeof agentData.model_parameters === 'object') {
-      agentData.model_parameters = removeNullishValues(
-        sanitizeModelParameters(agentData.model_parameters),
-        true,
-      );
-    }
-    const { id: userId, role: userRole } = req.user;
-    agentData.id = `agent_${nanoid()}`;
-    agentData.edges = replaceEdgeSourceId(agentData.edges, '', agentData.id);
-    agentData.subagents = replaceAndValidateSubagentGraphAgentId(
-      agentData.subagents,
-      '',
-      agentData.id,
-    );
-
-    if (agentData.tool_resources) {
-      await pruneToolResourceFileIdsForAgent({
-        tool_resources: agentData.tool_resources,
-        ownerIds: userId,
-        logPrefix: '[/Agents]',
-      });
-    }
-
-    if (await blockFilteredAgentContent(req, res, agentData)) {
-      return;
-    }
-
-    if (agentData.edges?.length) {
-      const { missing, unauthorized } = await validateEdgeAgentReferences(
-        agentData.edges,
-        userId,
-        userRole,
-        new Set([agentData.id]),
-      );
-      if (missing.length > 0) {
-        return res.status(400).json({
-          error: 'One or more agents referenced in edges do not exist',
-          agent_ids: missing,
-        });
-      }
-      if (unauthorized.length > 0) {
-        return res.status(403).json({
-          error: 'You do not have access to one or more agents referenced in edges',
-          agent_ids: unauthorized,
-        });
-      }
-    }
-
-    /**
-     * Only validate subagent ACL when the feature is actually enabled
-     * on BOTH the endpoint (capability flag in appConfig) AND the
-     * agent payload. Runtime (`initializeClient` + `run.ts`) checks
-     * `subagents?.enabled` as a truthy predicate — so `undefined` /
-     * `null` / missing `enabled` all disable the feature. The ACL
-     * check must match exactly: only enforce when `enabled === true`.
-     * Otherwise a payload that omits `enabled` (e.g. API clients, or
-     * legacy records that never set the field) could 403 here while
-     * runtime would happily no-op on the subagent tool. Disable-path
-     * is also untouched: toggling `enabled: false` always passes the
-     * gate, so a user who lost VIEW on a child can still save the
-     * disable edit.
-     */
-    const subagentReferenceError = await getSubagentReferenceError(
-      agentData.subagents,
-      req,
-      new Set([agentData.id]),
-    );
-    if (subagentReferenceError) {
-      return res.status(subagentReferenceError.status).json(subagentReferenceError.body);
-    }
-
-    agentData.author = userId;
-    agentData.tools = [];
-
-    const hasMCPTools = tools.some((t) => t?.includes(Constants.mcp_delimiter));
-    const [availableTools, configServers] = await Promise.all([
-      getCachedTools().then((t) => t ?? {}),
-      hasMCPTools ? resolveConfigServers(req) : Promise.resolve(undefined),
-    ]);
-    const mcpPermissionContext = createMCPPermissionContext(req);
-    /** Resolved during authorization, so persistence indexes the real server rather
-     *  than a suffix guess - see the note on `filterAuthorizedTools`. */
-    const resolvedServerNames = new Set();
-    agentData.tools = await filterAuthorizedTools({
-      tools,
-      userId,
-      role: req.user.role,
-      user: req.user,
-      mcpPermissionContext,
-      availableTools,
-      configServers,
-      resolvedServerNames,
-    });
-    if (hasMCPTools) {
-      agentData.mcpServerNames = Array.from(resolvedServerNames);
-    }
-
-    const agent = await db.createAgent(agentData);
-
-    try {
-      await Promise.all([
-        grantPermission({
-          principalType: PrincipalType.USER,
-          principalId: userId,
-          resourceType: ResourceType.AGENT,
-          resourceId: agent._id,
-          accessRoleId: AccessRoleIds.AGENT_OWNER,
-          grantedBy: userId,
-        }),
-        grantPermission({
-          principalType: PrincipalType.USER,
-          principalId: userId,
-          resourceType: ResourceType.REMOTE_AGENT,
-          resourceId: agent._id,
-          accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
-          grantedBy: userId,
-        }),
-      ]);
-      logger.debug(
-        `[createAgent] Granted owner permissions to user ${userId} for agent ${agent.id}`,
-      );
-    } catch (permissionError) {
-      logger.error(
-        `[createAgent] Failed to grant owner permissions for agent ${agent.id}:`,
-        permissionError,
-      );
-    }
-
-    res.status(201).json(agent);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      logger.error('[/Agents] Validation error', error.errors);
-      return res.status(400).json({ error: 'Invalid request data', details: error.errors });
-    }
-    logger.error('[/Agents] Error creating agent', error);
-    if (error?.statusCode === 409) {
-      return res.status(409).json({ error: error.message });
-    }
-    res.status(500).json({ error: error.message });
-  }
-};
+const createAgentHandler = createAgentPanelCreateHandler({ createAgent: createAgentForRequest });
 
 /**
  * Retrieves an Agent by ID.
@@ -964,7 +549,7 @@ const createAgentHandler = async (req, res) => {
  * @returns {Promise<Agent>} 200 - success response - application/json
  * @returns {Error} 404 - Agent not found
  */
-const getAgentHandler = async (req, res, expandProperties = false) => {
+const getAgentHandler = async (req, res, expandProperties) => {
   try {
     const id = req.params.id;
     const author = req.user.id;
@@ -972,7 +557,7 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
     // Permissions are validated by middleware before calling this function.
     // Load the agent with a `version` count but without the heavy `versions`
     // array; version history is fetched lazily via GET /agents/:id/versions.
-    const agent = await db.getAgentWithVersionCount({ id });
+    const agent = await db.getAgentWithVersionCount({ id }).then(toUpdatableAgent);
 
     if (!agent) {
       return res.status(404).json({ error: 'Agent not found' });
@@ -988,8 +573,6 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
         logger.warn('[/Agents/:id] Failed to refresh S3 URL', e);
       }
     }
-
-    agent.author = agent.author.toString();
 
     // Check if agent is public
     const isPublic = await hasPublicPermission({
@@ -1017,7 +600,8 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
         author: agent.author,
         provider: agent.provider,
         model: agent.model,
-        model_parameters: getSafeModelParameters(agent.model_parameters),
+        model_parameters: getAgentChatParameters(agent.model_parameters),
+        tools: getAgentUploadTools(agent.tools),
         isPublic: agent.isPublic,
         version: agent.version,
         // Safe metadata
@@ -1032,11 +616,15 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
         responseAgent.owner_contact = agent.owner_contact;
       }
 
-      return res.status(200).json(responseAgent);
+      return res.status(200).json(sanitizeAzureAgent(responseAgent));
     }
 
     // EDIT permission: Full agent details including sensitive configuration
-    return res.status(200).json(agent);
+    const presentedAgent = await instructionsPromptAccess.presentForEditor({
+      user: req.user,
+      agent,
+    });
+    return res.status(200).json(sanitizeAzureAgent(presentedAgent));
   } catch (error) {
     logger.error('[/Agents/:id] Error retrieving agent', error);
     res.status(500).json({ error: error.message });
@@ -1056,359 +644,71 @@ const getAgentHandler = async (req, res, expandProperties = false) => {
 const getAgentVersionsHandler = async (req, res) => {
   try {
     const id = req.params.id;
-    const versions = await db.getAgentVersions({ id });
+    // Independent reads: the version history and the agent's own current link (used
+    // only to flag a redacted version as `matchesCurrent`, never to render it).
+    const [versions, currentAgent] = await Promise.all([
+      db.getAgentVersions({ id }),
+      db.getAgent({ id }, { instructionsPrompt: 1, _id: 0 }),
+    ]);
 
     if (versions == null) {
       return res.status(404).json({ error: 'Agent not found' });
     }
 
-    return res.status(200).json(versions);
+    // Each snapshot carries its own independently-authorized instructionsPrompt link.
+    const presentedVersions = await instructionsPromptAccess.presentVersionsForEditor({
+      user: req.user,
+      versions,
+      currentLink: currentAgent?.instructionsPrompt ?? null,
+    });
+
+    return res.status(200).json(sanitizeAzureAgents(presentedVersions));
   } catch (error) {
     logger.error('[/Agents/:id/versions] Error retrieving agent versions', error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: 'Failed to get agent versions' });
   }
 };
 
 /**
- * Updates an Agent.
- * @route PATCH /Agents/:id
- * @param {object} req - Express Request
- * @param {object} req.params - Request params
- * @param {string} req.params.id - Agent identifier.
- * @param {AgentUpdateParams} req.body - The Agent update parameters.
- * @returns {Promise<Agent>} 200 - success response - application/json
+ * Runs the shared update service on an agent the caller authorized for EDIT, with this
+ * request's user, config and CJS collaborators.
+ * @param {ServerRequest} req
+ * @param {import('@librechat/api').AuthorizedAgent<'EDIT'>} authorized
+ * @param {unknown} input - Agent update payload.
  */
-const updateAgentHandler = async (req, res) => {
-  try {
-    const id = req.params.id;
-    /** See the create path: retain hydrated file IDs through validation. */
-    normalizeToolResourceFiles(req.body?.tool_resources);
-    const validatedData = agentUpdateSchema.parse(req.body);
-    // Preserve explicit null for avatar to allow resetting the avatar
-    const {
-      avatar: avatarField,
-      code_environment_id: codeEnvironmentIdField,
-      git_identity: gitIdentityField,
-      _id,
-      ...rest
-    } = validatedData;
-    let updateData = removeNullishValues(rest);
-    if (codeEnvironmentIdField !== undefined) {
-      updateData.code_environment_id = codeEnvironmentIdField;
-    }
-    if (gitIdentityField !== undefined) {
-      updateData.git_identity = gitIdentityField;
-    }
-    let existingAgent;
-
-    const includesStatefulConfiguration =
-      updateData.stateful_code_sessions !== undefined ||
-      updateData.stateful_code_environment !== undefined ||
-      updateData.code_environment_id !== undefined;
-    const includesWorkspaceConfiguration = updateData.code_workspace_id !== undefined;
-    const includesToolsConfiguration = Array.isArray(updateData.tools);
-    const includesToolOptionsConfiguration = updateData.tool_options !== undefined;
-    if (
-      includesStatefulConfiguration ||
-      includesWorkspaceConfiguration ||
-      includesToolsConfiguration ||
-      includesToolOptionsConfiguration
-    ) {
-      existingAgent = await db.getAgent({ id }, {});
-      if (!existingAgent) {
-        return res.status(404).json({ error: 'Agent not found' });
-      }
-
-      const codeEnvironmentSelectionChanged =
-        updateData.code_environment_id !== undefined &&
-        updateData.code_environment_id !== existingAgent.code_environment_id;
-      updateData = reconcileAgentWorkspaceDefault({
-        update: updateData,
-        request: validatedData,
-        currentEnvironmentId: existingAgent.code_environment_id,
-      });
-      const statefulConfigurationChanged =
-        (updateData.stateful_code_sessions !== undefined &&
-          (updateData.stateful_code_sessions === true) !==
-            (existingAgent.stateful_code_sessions === true)) ||
-        (updateData.stateful_code_environment !== undefined &&
-          (updateData.stateful_code_environment ?? 'user') !==
-            (existingAgent.stateful_code_environment ?? 'user')) ||
-        codeEnvironmentSelectionChanged;
-      const activatesCodeExecution =
-        includesToolsConfiguration &&
-        updateData.tools.includes(Tools.execute_code) &&
-        existingAgent.tools?.includes(Tools.execute_code) !== true;
-      const effectiveCodeWorkspaceId =
-        updateData.code_workspace_id ?? existingAgent.code_workspace_id;
-      const selectsWorkspaceDefault =
-        includesWorkspaceConfiguration &&
-        shouldValidateAgentWorkspaceDefaultBinding({
-          workspaceId: effectiveCodeWorkspaceId,
-          environmentId:
-            updateData.code_environment_id === null
-              ? undefined
-              : (updateData.code_environment_id ?? existingAgent.code_environment_id),
-          currentWorkspaceId: existingAgent.code_workspace_id,
-          currentEnvironmentId: existingAgent.code_environment_id,
-        });
-      if (statefulConfigurationChanged || selectsWorkspaceDefault || activatesCodeExecution) {
-        const effectiveStatefulSessions =
-          updateData.stateful_code_sessions ?? existingAgent.stateful_code_sessions;
-        const effectiveStatefulEnvironment =
-          updateData.stateful_code_environment ?? existingAgent.stateful_code_environment;
-        const effectiveCodeEnvironmentId =
-          updateData.code_environment_id === null
-            ? undefined
-            : (updateData.code_environment_id ?? existingAgent.code_environment_id);
-        if (
-          !validateStatefulCodeEnvironment(
-            req,
-            res,
-            effectiveStatefulSessions,
-            effectiveStatefulEnvironment,
-            effectiveCodeEnvironmentId,
-            codeEnvironmentSelectionChanged,
-            effectiveCodeWorkspaceId,
-            existingAgent.code_workspace_id,
-            existingAgent.code_environment_id,
-          )
-        ) {
-          return;
-        }
-      }
-
-      if (includesToolsConfiguration || includesToolOptionsConfiguration) {
-        const effectiveTools = updateData.tools ?? existingAgent.tools;
-        const effectiveToolOptions = updateData.tool_options ?? existingAgent.tool_options;
-        if (
-          (!isCodeInterpreterCapabilityEnabled(req) ||
-            !effectiveTools?.includes(Tools.execute_code)) &&
-          effectiveToolOptions != null
-        ) {
-          updateData.tool_options = removeCodeExecutionCaller(effectiveToolOptions);
-        }
-      }
-    }
-
-    if (updateData.model_parameters && typeof updateData.model_parameters === 'object') {
-      updateData.model_parameters = removeNullishValues(
-        sanitizeModelParameters(updateData.model_parameters),
-        true,
-      );
-    }
-    if (avatarField === null) {
-      updateData.avatar = avatarField;
-    }
-
-    if (updateData.edges !== undefined) {
-      updateData.edges = replaceEdgeSourceId(updateData.edges, '', id);
-    }
-    if (updateData.subagents !== undefined) {
-      updateData.subagents = replaceAndValidateSubagentGraphAgentId(updateData.subagents, '', id);
-    }
-    if (updateData.edges?.length) {
-      const { id: userId, role: userRole } = req.user;
-      const { missing, unauthorized } = await validateEdgeAgentReferences(
-        updateData.edges,
-        userId,
-        userRole,
-      );
-      if (missing.length > 0) {
-        return res.status(400).json({
-          error: 'One or more agents referenced in edges do not exist',
-          agent_ids: missing,
-        });
-      }
-      if (unauthorized.length > 0) {
-        return res.status(403).json({
-          error: 'You do not have access to one or more agents referenced in edges',
-          agent_ids: unauthorized,
-        });
-      }
-    }
-
-    /** Same guard as the create path: capability on the endpoint,
-     *  AND `subagents.enabled === true` on the payload (runtime's
-     *  truthy check treats `undefined` / `null` / `false` as
-     *  disabled, so the ACL check must too). Missing or explicitly-
-     *  disabled payloads always pass the gate — that preserves the
-     *  "can always save a disable edit" behavior a user might need
-     *  after losing VIEW on a referenced child. */
-    const subagentReferenceError = await getSubagentReferenceError(updateData.subagents, req);
-    if (subagentReferenceError) {
-      return res.status(subagentReferenceError.status).json(subagentReferenceError.body);
-    }
-
-    // Convert OCR to context in incoming updateData
-    convertOcrToContextInPlace(updateData);
-
-    existingAgent ??= await db.getAgent({ id }, {});
-
-    if (!existingAgent) {
-      return res.status(404).json({ error: 'Agent not found' });
-    }
-
-    // Convert legacy OCR tool resource to context format in existing agent
-    const ocrConversion = mergeAgentOcrConversion(existingAgent, updateData);
-    if (ocrConversion.tool_resources) {
-      updateData.tool_resources = ocrConversion.tool_resources;
-    }
-    if (ocrConversion.tools) {
-      updateData.tools = ocrConversion.tools;
-    }
-
-    if (updateData.tool_resources) {
-      await pruneToolResourceFileIdsForAgent({
-        tool_resources: updateData.tool_resources,
-        ownerIds: req.user.id,
-        existingToolResources: existingAgent.tool_resources,
-        logPrefix: `[/Agents/:id] Agent ${id}`,
-      });
-    }
-
-    if (await blockFilteredAgentContent(req, res, updateData)) {
-      return;
-    }
-
-    const isMCPTool = (t) =>
-      typeof t === 'string' && t.includes(Constants.mcp_delimiter) && !isActionTool(t);
-    const hasToolUpdate = updateData.tools !== undefined;
-    const editingOwnAgent = existingAgent.author?.toString() === req.user.id;
-    const existingTools = existingAgent.tools ?? [];
-    const effectiveTools = (hasToolUpdate ? updateData.tools : existingAgent.tools) ?? [];
-    const requestedMCPTools = effectiveTools.filter(isMCPTool);
-    const existingMCPTools = existingTools.filter(isMCPTool);
-
-    if (requestedMCPTools.length > 0 || (hasToolUpdate && existingMCPTools.length > 0)) {
-      const mcpPermissionContext = createMCPPermissionContext(req);
-      if (!(await mcpPermissionContext.canUseServers(req.user))) {
-        if (editingOwnAgent) {
-          updateData.tools = effectiveTools.filter((t) => !isMCPTool(t));
-          /** Every MCP tool just went away, so nothing should stay indexed. */
-          updateData.mcpServerNames = [];
-        } else if (hasToolUpdate) {
-          const existingMCPToolSet = new Set(existingMCPTools);
-          const nextTools = updateData.tools.filter(
-            (t) => !isMCPTool(t) || existingMCPToolSet.has(t),
-          );
-          const nextToolSet = new Set(nextTools);
-          for (const existingMCPTool of existingMCPTools) {
-            if (!nextToolSet.has(existingMCPTool)) {
-              nextTools.push(existingMCPTool);
-            }
-          }
-          updateData.tools = nextTools;
-          /** The agent's MCP tools are retained verbatim here, so carry its resolved
-           *  names across too. Left unset when the agent has none stored, so
-           *  `updateAgent` can still derive rather than being pinned to an empty
-           *  index that would strip agent-scoped access. */
-          if (existingAgent.mcpServerNames?.length) {
-            updateData.mcpServerNames = existingAgent.mcpServerNames;
-          }
-        }
-      } else if (hasToolUpdate) {
-        const existingToolSet = new Set(existingTools);
-        const newMCPTools = requestedMCPTools.filter((t) => !existingToolSet.has(t));
-        /** Names resolved during authorization of the newly added tools. */
-        const resolvedServerNames = new Set();
-
-        if (newMCPTools.length > 0) {
-          const [availableTools, configServers] = await Promise.all([
-            getCachedTools().then((t) => t ?? {}),
-            resolveConfigServers(req),
-          ]);
-          const approvedNew = await filterAuthorizedTools({
-            tools: newMCPTools,
-            userId: req.user.id,
-            role: req.user.role,
-            user: req.user,
-            mcpPermissionContext,
-            availableTools,
-            configServers,
-            resolvedServerNames,
-          });
-          const rejectedSet = new Set(newMCPTools.filter((t) => !approvedNew.includes(t)));
-          if (rejectedSet.size > 0) {
-            updateData.tools = updateData.tools.filter((t) => !rejectedSet.has(t));
-          }
-        }
-
-        /** Rebuild the index from the tools that survive this edit: carry a prior name
-         *  forward only while some retained tool still resolves to it, so detaching every
-         *  tool for a server revokes agent-scoped access to it. The agent's own persisted
-         *  names are the candidate set, which needs neither a registry query nor a guess. */
-        const priorNames = existingAgent.mcpServerNames ?? [];
-        if (priorNames.length > 0) {
-          const priorNameSet = new Set(priorNames);
-          for (const tool of updateData.tools ?? []) {
-            if (typeof tool !== 'string' || !tool.includes(Constants.mcp_delimiter)) {
-              continue;
-            }
-            const [, retainedName] = splitMCPToolKey(tool, priorNames);
-            if (retainedName && priorNameSet.has(retainedName)) {
-              resolvedServerNames.add(retainedName);
-            }
-          }
-        }
-        /** Supplying `[]` would pin the index empty and suppress `updateAgent`'s
-         *  derivation, so only assert it when the result is authoritative: either we
-         *  resolved names, or no MCP tool survives and the index genuinely is empty. */
-        const retainsMCPTools = (updateData.tools ?? []).some(isMCPTool);
-        if (resolvedServerNames.size > 0 || !retainsMCPTools) {
-          updateData.mcpServerNames = Array.from(resolvedServerNames);
-        }
-      }
-    }
-
-    if (updateData.code_environment_id === null) {
-      delete updateData.code_environment_id;
-      updateData.$unset = { code_environment_id: 1 };
-    }
-    if (updateData.git_identity === null) {
-      delete updateData.git_identity;
-      updateData.$unset = { ...updateData.$unset, git_identity: 1 };
-    }
-
-    let updatedAgent =
-      Object.keys(updateData).length > 0
-        ? await db.updateAgent({ id }, updateData, {
-            updatingUserId: req.user.id,
-          })
-        : existingAgent;
-
-    // Add version count to the response
-    updatedAgent.version = updatedAgent.versions ? updatedAgent.versions.length : 0;
-
-    if (updatedAgent.author) {
-      updatedAgent.author = updatedAgent.author.toString();
-    }
-
-    await attachOwnerContacts([updatedAgent]);
-
-    if (updatedAgent.author !== req.user.id) {
-      delete updatedAgent.author;
-    }
-
-    return res.json(updatedAgent);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      logger.error('[/Agents/:id] Validation error', error.errors);
-      return res.status(400).json({ error: 'Invalid request data', details: error.errors });
-    }
-
-    logger.error('[/Agents/:id] Error updating Agent', error);
-
-    if (error.statusCode === 409) {
-      return res.status(409).json({
-        error: error.message,
-        details: error.details,
-      });
-    }
-
-    res.status(500).json({ error: error.message });
-  }
+const updateAgentForRequest = (req, authorized, input) => {
+  /** Request-scoped, so the MCP use check and tool authorization share one context. */
+  const mcpPermissionContext = createMCPPermissionContext(req);
+  return updateAgent(authorized, input, {
+    user: req.user,
+    config: req.config,
+    request: req,
+    deps: {
+      updateAgent: (search, updateData, options) =>
+        db.updateAgent(search, updateData, options).then(toUpdatableAgent),
+      getFiles: (filter, sort, select) => db.getFiles(filter, sort, select),
+      pruneToolResourceFileIds: pruneToolResourceFileIdsForAgent,
+      replaceSubagentGraphAgentId: replaceAndValidateSubagentGraphAgentId,
+      classifyAgentReferences: (agentIds) =>
+        classifyAgentReferences(agentIds, req.user.id, req.user.role),
+      checkSubagentReferences: (subagents, allowedMissingIds) =>
+        checkSubagentReferences(subagents, req, allowedMissingIds),
+      instructionsPromptAccess,
+      ...getAgentToolFilterDeps(req, mcpPermissionContext),
+      canUseMCPServers: () => mcpPermissionContext.canUseServers(req.user),
+      attachOwnerContacts,
+    },
+  });
 };
+
+/**
+ * Updates an Agent. `canAccessAgentResource` has authorized and loaded it for EDIT.
+ * @route PATCH /Agents/:id
+ */
+const updateAgentHandler = createAgentUpdateHandler({
+  updateAgent: updateAgentForRequest,
+  sanitizeAgent: sanitizeAzureAgent,
+});
 
 /**
  * Duplicates an Agent based on the provided ID.
@@ -1432,6 +732,8 @@ const duplicateAgentHandler = async (req, res) => {
       });
     }
 
+    // The duplicate carries the source agent's link verbatim: no ACL VIEW, PROMPTS
+    // USE, or resolvability check.
     const {
       id: _id,
       _id: __id,
@@ -1449,39 +751,42 @@ const duplicateAgentHandler = async (req, res) => {
       hour12: false,
     })})`;
 
-    if (_tool_resources?.[EToolResources.context]) {
-      cloneData.tool_resources = {
-        [EToolResources.context]: _tool_resources[EToolResources.context],
-      };
-    }
-
-    if (_tool_resources?.[EToolResources.ocr]) {
-      cloneData.tool_resources = {
-        /** Legacy conversion from `ocr` to `context` */
-        [EToolResources.context]: {
-          ...(_tool_resources[EToolResources.context] ?? {}),
-          ..._tool_resources[EToolResources.ocr],
-        },
-      };
-    }
+    cloneData.tool_resources = resolveDuplicateToolResources(_tool_resources);
 
     const newAgentId = `agent_${nanoid()}`;
     const newAgentData = Object.assign(cloneData, {
       id: newAgentId,
       author: userId,
     });
+    applySdkAgentBindingWrite(
+      newAgentData,
+      newAgentData.sdk_runtime,
+      req.config?.endpoints?.agents,
+      req.user?.role,
+    );
     if (
-      isActiveAgentWorkspaceConfiguration(newAgentData) &&
-      !validateStatefulCodeEnvironment(
-        req,
+      sendAgentRefusal(
         res,
-        newAgentData.stateful_code_sessions,
-        newAgentData.stateful_code_environment,
-        newAgentData.code_environment_id,
-        false,
-        newAgentData.code_workspace_id,
+        validateAgentCodeEnvironmentAllowlist(req.config, newAgentData.code_environment_ids),
       )
     ) {
+      return;
+    }
+    if (
+      isActiveAgentWorkspaceConfiguration(newAgentData) &&
+      sendAgentRefusal(
+        res,
+        validateStatefulCodeEnvironment(req.config, {
+          enabled: newAgentData.stateful_code_sessions,
+          environment: newAgentData.stateful_code_environment,
+          environmentId: newAgentData.code_environment_id,
+          workspaceId: newAgentData.code_workspace_id,
+        }),
+      )
+    ) {
+      return;
+    }
+    if (sendAgentRefusal(res, validateAgentAdditionalWorkspaceDefaults(req.config, newAgentData))) {
       return;
     }
     newAgentData.edges = replaceEdgeSourceId(newAgentData.edges, id, newAgentId);
@@ -1503,6 +808,7 @@ const duplicateAgentHandler = async (req, res) => {
         userId,
         userRole,
         new Set([newAgentId]),
+        req.config?.modelSpecs?.list,
       );
       if (missing.length > 0) {
         return res.status(400).json({
@@ -1537,42 +843,14 @@ const duplicateAgentHandler = async (req, res) => {
     });
 
     if (newAgentData.tools?.length) {
-      const [availableTools, configServers] = await Promise.all([
-        getCachedTools().then((t) => t ?? {}),
-        resolveConfigServers(req),
-      ]);
-      const mcpPermissionContext = createMCPPermissionContext(req);
-      /** The duplicate carries the source agent's `mcpServerNames`; replace it with what
-       *  this user is actually authorized for, or the copy would grant the source's servers. */
-      const resolvedServerNames = new Set();
-      newAgentData.tools = await filterAuthorizedTools({
-        tools: newAgentData.tools,
-        userId,
-        role: req.user.role,
-        user: req.user,
-        mcpPermissionContext,
-        availableTools,
-        existingTools: newAgentData.tools,
-        configServers,
-        resolvedServerNames,
-      });
-      /** When the registry is unavailable, `filterAuthorizedTools` grandfathers the
-       *  source's tools without resolving them, so carry forward the source names those
-       *  retained tools still point at rather than blanking the index. */
-      const sourceNames = agent.mcpServerNames ?? [];
-      if (sourceNames.length > 0) {
-        const sourceNameSet = new Set(sourceNames);
-        for (const tool of newAgentData.tools ?? []) {
-          if (typeof tool !== 'string' || !tool.includes(Constants.mcp_delimiter)) {
-            continue;
-          }
-          const [, retainedName] = splitMCPToolKey(tool, sourceNames);
-          if (retainedName && sourceNameSet.has(retainedName)) {
-            resolvedServerNames.add(retainedName);
-          }
-        }
-      }
-      newAgentData.mcpServerNames = Array.from(resolvedServerNames);
+      Object.assign(
+        newAgentData,
+        await prepareDuplicateMCP(
+          newAgentData,
+          agent,
+          getAgentToolFilterDeps(req, createMCPPermissionContext(req)),
+        ),
+      );
     }
 
     if (newAgentData.tool_resources) {
@@ -1585,7 +863,7 @@ const duplicateAgentHandler = async (req, res) => {
     }
 
     if (
-      (!isCodeInterpreterCapabilityEnabled(req) ||
+      (!isCodeInterpreterCapabilityEnabled(req.config) ||
         !newAgentData.tools?.includes(Tools.execute_code)) &&
       newAgentData.tool_options != null
     ) {
@@ -1593,7 +871,13 @@ const duplicateAgentHandler = async (req, res) => {
     }
 
     if (
-      (await blockFilteredAgentContent(req, res, newAgentData)) ||
+      sendAgentRefusal(
+        res,
+        await checkAgentContentForRequest(
+          req,
+          instructionsContentForScan('duplicate', { data: newAgentData }),
+        ),
+      ) ||
       blockFilteredActionContent(req, res, sanitizedActions)
     ) {
       return;
@@ -1675,8 +959,14 @@ const duplicateAgentHandler = async (req, res) => {
       );
     }
 
-    return res.status(201).json({
+    // The link copies verbatim; same EDIT-scoped restricted-stub treatment as GET and update.
+    const presentedAgent = await instructionsPromptAccess.presentForEditor({
+      user: req.user,
       agent: newAgent,
+    });
+
+    return res.status(201).json({
+      agent: sanitizeAzureAgent(presentedAgent),
       actions: newActionsList,
     });
   } catch (error) {
@@ -1684,7 +974,7 @@ const duplicateAgentHandler = async (req, res) => {
     if (error?.statusCode === 409) {
       return res.status(409).json({ error: error.message });
     }
-    res.status(500).json({ error: error.message });
+    res.status(getSdkAgentWriteErrorStatus(error)).json({ error: error.message });
   }
 };
 
@@ -1717,12 +1007,19 @@ const deleteAgentHandler = async (req, res) => {
  * @param {object} req - Express Request
  * @param {object} req.query - Request query
  * @param {string} [req.query.user] - The user ID of the agent's author.
+ * @param {string} [req.query.sort] - One of 'newest' | 'oldest' | 'popular' | 'author'.
+ *   Invalid, repeated and missing values leave the order unset, so the endpoint keeps
+ *   serving its most-recently-edited order; the marketplace asks for 'newest' explicitly.
+ * @param {string} [req.query.mine] - '1' to restrict results to agents authored by the
+ *   caller; any other value is ignored.
  * @returns {Promise<AgentListResponse>} 200 - success response - application/json
  */
 const getListAgentsHandler = async (req, res) => {
   try {
     const userId = req.user.id;
     const { category, search, limit = 100, cursor, promoted } = req.query;
+    const listQuery = resolveMarketplaceListQuery(req.query);
+    const sortMode = listQuery.sort;
     let requiredPermission = req.query.requiredPermission;
     if (typeof requiredPermission === 'string') {
       requiredPermission = parseInt(requiredPermission, 10);
@@ -1747,6 +1044,10 @@ const getListAgentsHandler = async (req, res) => {
     } else if (promoted === '0') {
       filter.is_promoted = { $ne: true };
     }
+
+    // "Only my agents": the contribution comes from `marketplaceMineFilter`, which owns
+    // what the filter says; this merges it on top of the ACL-resolved `accessibleIds`.
+    Object.assign(filter, marketplaceMineFilter(listQuery, userId));
 
     // Handle search filter (escape regex and cap length)
     if (search && search.trim() !== '') {
@@ -1797,63 +1098,8 @@ const getListAgentsHandler = async (req, res) => {
           }),
     ]);
 
-    const isValidCachedRefresh = isFullAgentListAvatarCacheEntry(cachedRefreshEntry);
-
-    /**
-     * Refresh all S3 avatars for this user's accessible agent set (not only the current page)
-     * This addresses page-size limits preventing refresh of agents beyond the first page.
-     *
-     * Scoped to agents that actually carry an S3 avatar so the `MAX_AVATAR_REFRESH_AGENTS`
-     * budget is spent on agents that can do work. Unfiltered, that budget is the most
-     * recently updated accessible agents regardless of avatar, and because a refresh writes
-     * through `updateAgent` and advances `updatedAt`, the window is self-reinforcing: an
-     * S3-avatar agent ranked past the budget never enters it and its presigned URL is never
-     * regenerated. The predicate is not indexed (`avatar` is `Mixed`), so this trades docs
-     * examined for that coverage.
-     *
-     * Must settle BEFORE the list query below, and is deliberately not parallelized with
-     * it. `updateAgent` writes through `findOneAndUpdate` on a `timestamps: true` schema,
-     * so refreshing an avatar advances `updatedAt`, the very field
-     * `getListAgentsByAccess` sorts and cursors on. A refresh landing after the first
-     * page's snapshot would move that agent ahead of the returned cursor, dropping it
-     * from every later page and silently truncating the caller's flattened list.
-     * Serializing costs nothing on the common path: a cache hit returns below without
-     * issuing any query, so only the once-per-30-minutes miss pays for the ordering.
-     */
-    const resolveAvatarRefresh = async () => {
-      if (isValidCachedRefresh) {
-        logger.debug('[/Agents] S3 avatar refresh already checked, skipping');
-        return cachedRefreshEntry;
-      }
-      try {
-        const fullList = await db.getListAgentsByAccess({
-          accessibleIds,
-          otherParams: { 'avatar.source': FileSources.s3 },
-          limit: MAX_AVATAR_REFRESH_AGENTS,
-          after: null,
-        });
-        const { urlCache } = await refreshListAvatars({
-          agents: fullList?.data ?? [],
-          userId,
-          refreshS3Url,
-          updateAgent: db.updateAgent,
-        });
-        const refreshEntry = { urlCache };
-        await cache.set(refreshKey, refreshEntry, Time.THIRTY_MINUTES);
-        return refreshEntry;
-      } catch (err) {
-        logger.error('[/Agents] Error refreshing avatars for full list: %o', err);
-        return null;
-      }
-    };
-
-    const cachedRefreshBeforePage = await refreshAgentListAvatarsBeforePage(
-      accessibleIds,
-      cachedRefreshEntry,
-      resolveAvatarRefresh,
-    );
-
-    // Use the ACL-scoped or explicitly tenant-scoped list query.
+    // Use the ACL-aware function before refreshing so the requested ordering and page
+    // determine which avatars receive bounded S3 work.
     const data = await db.getListAgentsByAccess({
       accessibleIds,
       tenantId: req.user.tenantId ?? null,
@@ -1862,22 +1108,28 @@ const getListAgentsHandler = async (req, res) => {
       after: cursor,
       includeSkillConfig: true,
       includeExecutionConfig: true,
+      sort: sortMode,
     });
-
     const agents = data?.data ?? [];
-    if (!agents.length) {
-      return res.json(data);
-    }
 
-    const cachedRefresh = await refreshManagedAgentListPageAvatars({
-      accessibleIds,
+    const avatarRefresh = req.config?.endpoints?.[EModelEndpoint.agents]?.avatarRefresh;
+    const cachedRefresh = await resolveAvatarRefresh({
       agents,
-      cachedEntry: cachedRefreshBeforePage,
+      userId,
+      cachedRefreshEntry,
+      cache,
+      refreshKey,
+      cacheTtl: avatarRefresh?.coverageTtlMs,
+      coverageLimit: avatarRefresh?.coverageLimit,
+      maxAgents: avatarRefresh?.maxAgents,
+      batchSize: avatarRefresh?.batchSize,
       refreshS3Url,
-      cacheSet: cache.set.bind(cache),
-      cacheKey: refreshKey,
-      ttl: Time.THIRTY_MINUTES,
+      updateAgent: db.updateAgentAvatar,
     });
+
+    if (!agents.length) {
+      return res.json({ ...data, data: sanitizeAzureAgents(data.data ?? []) });
+    }
 
     const accessibleSkillSet = canReturnSkillConfig
       ? null
@@ -1888,7 +1140,6 @@ const getListAgentsHandler = async (req, res) => {
     const editableSet = editableIds ? new Set(editableIds) : null;
     const agentsWithContacts = await attachOwnerContacts(agents);
 
-    const urlCache = cachedRefresh?.urlCache;
     data.data = agentsWithContacts.map((agent) => {
       if (accessibleSkillSet) {
         sanitizeViewerSkillScope(agent, accessibleSkillSet);
@@ -1898,24 +1149,21 @@ const getListAgentsHandler = async (req, res) => {
           agent.isPublic = true;
         }
         agent.isEditable = editableSet == null || editableSet.has(agent?._id?.toString());
-        if (
-          urlCache &&
-          agent?.id &&
-          agent?.avatar?.source === FileSources.s3 &&
-          urlCache[agent.id]
-        ) {
-          agent.avatar = { ...agent.avatar, filepath: urlCache[agent.id] };
-        }
+        return applyCachedAvatarUrl(agent, cachedRefresh);
       } catch (err) {
         logger.warn('[/Agents] Error mapping agent %s for list response: %o', agent?.id, err);
       }
       return agent;
     });
 
-    return res.json(data);
+    return res.json({ ...data, data: sanitizeAzureAgents(data.data) });
   } catch (error) {
+    const mappedError = mapMarketplaceListError(error);
+    if (mappedError) {
+      return res.status(mappedError.status).json(mappedError.body);
+    }
     logger.error('[/Agents] Error listing Agents: %o', error);
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.message });
   }
 };
 
@@ -2017,7 +1265,13 @@ const uploadAgentAvatarHandler = async (req, res) => {
       logger.error('[/:agent_id/avatar] Error invalidating avatar refresh cache', cacheErr);
     }
 
-    res.status(201).json(updatedAgent);
+    // Same EDIT-scoped restricted-stub treatment as the other write handlers.
+    const presentedAgent = await instructionsPromptAccess.presentForEditor({
+      user: req.user,
+      agent: updatedAgent,
+    });
+
+    res.status(201).json(sanitizeAzureAgent(presentedAgent));
   } catch (error) {
     const message = 'An error occurred while updating the Agent Avatar';
     logger.error(
@@ -2051,6 +1305,7 @@ const uploadAgentAvatarHandler = async (req, res) => {
  * @throws {Error} 400 - If version_index is missing
  * @throws {Error} 403 - If user doesn't have permission to modify the agent
  * @throws {Error} 404 - If agent not found
+ * @throws {Error} 404 - If version not found
  * @throws {Error} 500 - If there's an internal server error during the reversion process
  */
 const revertAgentVersionHandler = async (req, res) => {
@@ -2069,27 +1324,51 @@ const revertAgentVersionHandler = async (req, res) => {
     }
 
     const revertVersion = existingAgent.versions?.[version_index];
-    const restoredWorkspaceConfiguration = revertVersion
-      ? resolveAgentWorkspaceRestoreConfiguration({
-          version: revertVersion,
-          current: existingAgent,
-        })
-      : undefined;
+    if (!revertVersion) {
+      return res.status(404).json({ error: `Version ${version_index} not found` });
+    }
+    applySdkAgentBindingWrite(
+      revertVersion,
+      revertVersion.sdk_runtime,
+      req.config?.endpoints?.agents,
+      req.user?.role,
+    );
     if (
-      isActiveAgentWorkspaceConfiguration(restoredWorkspaceConfiguration) &&
-      !validateStatefulCodeEnvironment(
-        req,
+      sendAgentRefusal(
         res,
-        restoredWorkspaceConfiguration.stateful_code_sessions,
-        restoredWorkspaceConfiguration.stateful_code_environment,
-        restoredWorkspaceConfiguration.code_environment_id,
-        false,
-        restoredWorkspaceConfiguration.code_workspace_id,
+        validateAgentCodeEnvironmentAllowlist(req.config, revertVersion.code_environment_ids),
       )
     ) {
       return;
     }
-    const storedRevertEdges = Array.isArray(revertVersion?.edges) ? revertVersion.edges : [];
+
+    const restoredWorkspaceConfiguration = resolveAgentWorkspaceRestoreConfiguration({
+      version: revertVersion,
+      current: existingAgent,
+    });
+    if (
+      isActiveAgentWorkspaceConfiguration(restoredWorkspaceConfiguration) &&
+      sendAgentRefusal(
+        res,
+        validateStatefulCodeEnvironment(req.config, {
+          enabled: restoredWorkspaceConfiguration.stateful_code_sessions,
+          environment: restoredWorkspaceConfiguration.stateful_code_environment,
+          environmentId: restoredWorkspaceConfiguration.code_environment_id,
+          workspaceId: restoredWorkspaceConfiguration.code_workspace_id,
+        }),
+      )
+    ) {
+      return;
+    }
+    if (
+      sendAgentRefusal(
+        res,
+        validateAgentAdditionalWorkspaceDefaults(req.config, restoredWorkspaceConfiguration),
+      )
+    ) {
+      return;
+    }
+    const storedRevertEdges = Array.isArray(revertVersion.edges) ? revertVersion.edges : [];
     const revertEdges = replaceEdgeSourceId(storedRevertEdges, '', id);
     const hasLegacyEdgeSource = storedRevertEdges.some((edge) =>
       Array.isArray(edge.from) ? edge.from.includes('') : edge.from === '',
@@ -2099,6 +1378,8 @@ const revertAgentVersionHandler = async (req, res) => {
         revertEdges,
         req.user.id,
         req.user.role,
+        undefined,
+        req.config?.modelSpecs?.list,
       );
       if (missing.length > 0) {
         return res.status(400).json({
@@ -2114,14 +1395,14 @@ const revertAgentVersionHandler = async (req, res) => {
       }
     }
 
-    const subagentReferenceError = await getSubagentReferenceError(revertVersion?.subagents, req);
+    const subagentReferenceError = await getSubagentReferenceError(revertVersion.subagents, req);
     if (subagentReferenceError) {
       return res.status(subagentReferenceError.status).json(subagentReferenceError.body);
     }
 
     // Permissions are enforced via route middleware (ACL EDIT)
 
-    const actionIds = (revertVersion?.actions ?? [])
+    const actionIds = (revertVersion.actions ?? [])
       .map((action) => (typeof action === 'string' ? action.split(actionDelimiter)[1] : undefined))
       .filter(Boolean);
     const actions =
@@ -2130,48 +1411,61 @@ const revertAgentVersionHandler = async (req, res) => {
         : [];
 
     if (
-      (await blockFilteredAgentContent(req, res, revertVersion)) ||
+      sendAgentRefusal(
+        res,
+        await checkAgentContentForRequest(
+          req,
+          instructionsContentForScan('revert', { data: revertVersion, existing: existingAgent }),
+        ),
+      ) ||
       blockFilteredActionContent(req, res, actions)
     ) {
       return;
     }
 
-    let updatedAgent = await db.revertAgentVersion({ id }, version_index);
+    const revertOptions = await authorizeAgentRestore({
+      agent: existingAgent,
+      versionTools: revertVersion.tools,
+      authorizeTools: async (request) => {
+        const [availableTools, configServers] = await Promise.all([
+          getCachedTools().then((t) => t ?? {}),
+          resolveConfigServers(req),
+        ]);
+        return filterAuthorizedTools({
+          ...request,
+          userId: req.user.id,
+          role: req.user.role,
+          user: req.user,
+          mcpPermissionContext: createMCPPermissionContext(req),
+          availableTools,
+          configServers,
+        });
+      },
+      listAgentIdsForServer: db.getAgentIdsByMCPServerName,
+      getPermissions: (resourceType, resourceIds) =>
+        getResourcePermissionsMap({
+          userId: req.user.id,
+          role: req.user.role,
+          resourceType,
+          resourceIds,
+        }),
+    });
+
+    let updatedAgent = await db.revertAgentVersion({ id }, version_index, revertOptions);
     const revertUpdates = {};
     if (
-      revertVersion &&
-      (hasLegacyEdgeSource || (!Array.isArray(revertVersion.edges) && updatedAgent.edges?.length))
+      hasLegacyEdgeSource ||
+      (!Array.isArray(revertVersion.edges) && updatedAgent.edges?.length)
     ) {
       revertUpdates.edges = revertEdges;
     }
 
-    if (updatedAgent.tools?.length) {
-      const [availableTools, configServers] = await Promise.all([
-        getCachedTools().then((t) => t ?? {}),
-        resolveConfigServers(req),
-      ]);
-      const mcpPermissionContext = createMCPPermissionContext(req);
-      const filteredTools = await filterAuthorizedTools({
-        tools: updatedAgent.tools,
-        userId: req.user.id,
-        role: req.user.role,
-        user: req.user,
-        mcpPermissionContext,
-        availableTools,
-        existingTools: updatedAgent.tools,
-        configServers,
-      });
-      if (filteredTools.length !== updatedAgent.tools.length) {
-        revertUpdates.tools = filteredTools;
-      }
-    }
-
-    const effectiveRevertTools = revertUpdates.tools ?? updatedAgent.tools;
+    const effectiveRevertTools = updatedAgent.tools;
     const hasCodeExecutionCaller = Object.values(updatedAgent.tool_options ?? {}).some((options) =>
       options.allowed_callers?.includes('code_execution'),
     );
     if (
-      (!isCodeInterpreterCapabilityEnabled(req) ||
+      (!isCodeInterpreterCapabilityEnabled(req.config) ||
         !effectiveRevertTools?.includes(Tools.execute_code)) &&
       hasCodeExecutionCaller
     ) {
@@ -2208,13 +1502,19 @@ const revertAgentVersionHandler = async (req, res) => {
       delete updatedAgent.author;
     }
 
-    return res.json(updatedAgent);
+    // Same EDIT-scoped restricted-stub treatment as GET and update.
+    const presentedAgent = await instructionsPromptAccess.presentForEditor({
+      user: req.user,
+      agent: updatedAgent,
+    });
+
+    return res.json(sanitizeAzureAgent(presentedAgent));
   } catch (error) {
     logger.error('[/agents/:id/revert] Error reverting Agent version', error);
     if (error?.statusCode === 409) {
       return res.status(409).json({ error: error.message });
     }
-    res.status(500).json({ error: error.message });
+    res.status(getSdkAgentWriteErrorStatus(error)).json({ error: error.message });
   }
 };
 /**
@@ -2225,8 +1525,10 @@ const revertAgentVersionHandler = async (req, res) => {
  */
 const getAgentCategories = async (_req, res) => {
   try {
-    const categories = await db.getCategoriesWithCounts();
-    const promotedCount = await db.countPromotedAgents();
+    const [categories, promotedCount] = await Promise.all([
+      db.getCategoriesWithCounts(),
+      db.countPromotedAgents(),
+    ]);
     const formattedCategories = categories.map((category) => ({
       value: category.value,
       label: category.label,
@@ -2261,7 +1563,11 @@ const getAgentCategories = async (_req, res) => {
 };
 module.exports = {
   createAgent: createAgentHandler,
-  getAgent: getAgentHandler,
+  createAgentForRequest,
+  updateAgentForRequest,
+  getAgentToolFilterDeps,
+  getAgent: (req, res) => getAgentHandler(req, res, false),
+  getAgentExpanded: (req, res) => getAgentHandler(req, res, true),
   getAgentVersions: getAgentVersionsHandler,
   updateAgent: updateAgentHandler,
   duplicateAgent: duplicateAgentHandler,

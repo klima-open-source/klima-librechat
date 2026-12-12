@@ -4,6 +4,8 @@ import type { IAgentEventActorReconciliation } from './convo';
 export type AgentTriggerDeliveryStatus =
   | 'staging'
   | 'capability_staging'
+  /** A join-only delivery being published; a status older publishers never select. */
+  | 'joining'
   | 'batched'
   | 'pending'
   | 'capability_pending'
@@ -17,8 +19,22 @@ export const AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_V1 =
   'background_tool_completion_v1';
 export const AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_RECEIPT_V2 =
   'background_tool_completion_receipt_v2';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_BATCH_V3 =
+  'background_tool_completion_batch_v3';
 export const AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V1 = 'agent_queued_turn_v1';
 export const AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V2 = 'agent_queued_turn_v2';
+/** v3 workers prove a promoted steer's ownership before running its turn. */
+export const AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V3 = 'agent_queued_turn_v3';
+/** v4 workers run a model-only chat's turn from its frozen ephemeral run. */
+export const AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V4 = 'agent_queued_turn_v4';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_RUN_BUDGET_V1 = 'session_run_budget_v1';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_MESSAGE_V1 = 'session_message_v1';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_START_V1 = 'session_start_v1';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_RESPONSES_V1 = 'responses_background_v1';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V1 = 'subscription_manual_v1';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_FIXED_SCHEDULE_V1 = 'fixed_schedule_v1';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V2 = 'subscription_manual_v2';
+export const AGENT_TRIGGER_WORKER_CAPABILITY_RESPONSES_RESUME_V1 = 'responses_resume_v1';
 export const AGENT_BACKGROUND_TOOL_RESULT_STORAGE_MAX_CHARS: number = 64 * 1024;
 export type AgentTriggerDeliveryOutcome = 'succeeded' | 'retry' | 'dead';
 
@@ -92,6 +108,8 @@ export interface AgentBackgroundToolResultReceipt {
     kind: 'wakeup';
     claimId: string;
     claimedAt: Date;
+    appliedAt?: Date;
+    batchId?: string;
   };
 }
 
@@ -121,6 +139,7 @@ export interface IAgentTriggerDelivery {
   capabilityStatus?: 'publishing' | 'pending' | 'leased' | 'dead';
   /** Canonical claim ordering timestamp. Old rows omit it and sort first. */
   claimAvailableAt?: Date;
+  completionSettleUntil?: Date;
   capabilityLeaseBy?: string;
   capabilityLeaseUntil?: Date;
   capabilityClaimToken?: string;
@@ -128,6 +147,18 @@ export interface IAgentTriggerDelivery {
   producerLeaseUntil?: Date;
   /** Durable source of truth for a background completion. */
   backgroundToolResult?: AgentBackgroundToolResultReceipt;
+  /** Receipt batching is separate from event-envelope coalescing. */
+  backgroundToolResultBatch?: {
+    batchId: string;
+    dispatchCount: number;
+    dispatchId?: string;
+    releaseId?: string;
+    proofCopiedAt?: Date;
+    candidates: string[];
+    members?: string[];
+    appliedAt?: Date;
+    releasing?: true;
+  };
   /** Conversation-deletion fence preventing a late producer from restoring private output. */
   backgroundToolResultErasedAt?: Date;
   backgroundToolResultDeletionPendingAt?: Date;
@@ -137,12 +168,19 @@ export interface IAgentTriggerDelivery {
   coalesceKey?: string;
   coalesceFrom?: Date;
   coalesceUntil?: Date;
+  /**
+   * Join an open batch on the lane or be dropped: publication puts this delivery into the
+   * lane tail's batch when the batch has not fired and its window is open, and otherwise
+   * removes the staged row instead of queuing it as a turn of its own.
+   */
+  joinOnly?: boolean;
   batchSize?: number;
   batchBytes?: number;
   batchMemberIds?: Types.ObjectId[];
   batchRootId?: Types.ObjectId;
   batchRootRequeueCount?: number;
   batchMembersSettledAt?: Date;
+  deadLetterExpiresAt?: Date;
   /** Keeps this binding lane serialized until its admitted child turn reaches
    *  an authoritative terminal handling outcome. */
   awaitTerminalHandling?: boolean;
@@ -183,8 +221,9 @@ export interface IAgentTriggerDeliveryDocument
     Document {}
 
 export interface AgentTriggerDeliveryRecord
-  extends Omit<IAgentTriggerDelivery, '_id' | 'createdAt'> {
+  extends Omit<IAgentTriggerDelivery, '_id' | 'createdAt' | 'user'> {
   id: string;
+  user: string;
   createdAt: Date;
 }
 
@@ -201,6 +240,36 @@ export type AgentTriggerDeliveryStatusRecord = Pick<
   | 'lastError'
   | 'handling'
 >;
+
+/**
+ * Administrative view of a dead delivery: identity, routing and failure metadata only.
+ * The envelope's input and payload, results and failure text stay in the stored row.
+ */
+export interface AgentTriggerDeadLetter {
+  id: string;
+  /** Idempotency key, as the server logs name the delivery. */
+  deliveryKey: string;
+  user: string;
+  source?: string;
+  event?: string;
+  agentId?: string;
+  attempts: number;
+  requeues: number;
+  /** Failure code as stored; a caller decides whether it is safe to show. */
+  code?: string;
+  /** False once the delivery reached a generation or an event actor, where a second run could repeat work. */
+  requeueable: boolean;
+  /** False while a batch receipt or an external action of this delivery is still open. */
+  dismissable: boolean;
+  createdAt: Date;
+  diedAt?: Date;
+  expiresAt?: Date;
+}
+
+export interface AgentTriggerDeadLetterPage {
+  letters: AgentTriggerDeadLetter[];
+  total: number;
+}
 
 export interface IAgentTriggerLaneSequence {
   _id: string;

@@ -12,6 +12,12 @@ import {
   normalizePath,
   recordAgentStartupMilestone,
   recordAgentStartupResult,
+  recordDiscordActiveLeases,
+  recordDiscordDelivery,
+  recordDiscordIngress,
+  recordDiscordInvalidRequest,
+  recordDiscordQueueLag,
+  recordDiscordRateLimitWait,
   recordGenerationJob,
   recordGenerationStreamAttachment,
   recordGenerationStreamEarlyBufferOverflow,
@@ -42,7 +48,6 @@ describe('normalizePath', () => {
     ['/api/agents/chat/status/convo-123', '/api/agents/chat/status/#id'],
     ['/api/agents/v1/chat/completions', '/api/agents/v1/chat/completions'],
     ['/api/agents/v1/responses', '/api/agents/v1/responses'],
-    ['/api/assistants/507f1f77bcf86cd799439011', '/api/assistants/#id'],
     ['/api/skills/507f1f77bcf86cd799439011/files/reference.md', '/api/skills/#id/files'],
     ['/api/share/some-token-value', '/api/share/#token'],
     ['/share/shareId-with_nanoidChars', '/share/#id'],
@@ -63,11 +68,18 @@ describe('normalizePath', () => {
     // Static paths are not modified
     ['/api/auth/login', '/api/auth/login'],
     ['/api/config', '/api/config'],
+    ['/api/insights', '/api/insights'],
+    ['/api/insights/', '/api/insights'],
+    ['/api/insights?agentIds=agent-private&search=private-query', '/api/insights'],
+    ['/api/insights/access', '/api/insights/access'],
+    ['/api/insights/access/?agentIds=agent-private', '/api/insights/access'],
     ['/health', '/health'],
     ['/metrics', '/metrics'],
     ['/', '/'],
     // Unknown/user-generated routes collapse into bounded label buckets
     ['/api/not-a-real-route/user-generated-value', '/api/#path'],
+    ['/api/insights/user-generated-value', '/api/#path'],
+    ['/api/insights/access/user-generated-value', '/api/#path'],
     ['/images/user-123/avatar-1700000000000.png', '/images/#path'],
     ['/avatars/user-123/avatar-1700000000000.png', '/avatars/#path'],
     ['/t/tenant-a/images/user-123/avatar-1700000000000.png', '/t/#path'],
@@ -137,6 +149,36 @@ describe('createMetrics', () => {
     expect(response.text).toMatch(
       /http_request_body_bytes_sum\{method="POST",path="\/api\/files\/#id"\} 42/,
     );
+  });
+
+  it.each([
+    ['/api/insights', 200],
+    ['/api/insights', 500],
+    ['/api/insights/access', 200],
+    ['/api/insights/access', 403],
+  ])('exports Insights request metrics for %s with status %i', async (path, status) => {
+    process.env.METRICS_SECRET = 'test-secret';
+    const app = express();
+    const { metricsMiddleware, metricsRouter } = createMetrics();
+    app.use(metricsMiddleware);
+    app.get(path, (_req, res) => {
+      res.sendStatus(status);
+    });
+    app.use('/metrics', metricsRouter);
+
+    await request(app).get(`${path}/?agentIds=private-agent&search=private-query`).expect(status);
+    const response = await request(app)
+      .get('/metrics')
+      .set('Authorization', 'Bearer test-secret')
+      .expect(200);
+
+    const labels = `method="GET",path="${path}",status="${status}"`;
+    expect(response.text).toContain(`http_requests_total{${labels}} 1`);
+    expect(response.text).toContain(`http_request_duration_seconds_count{${labels}} 1`);
+    expect(response.text).toContain(`http_request_duration_seconds_sum{${labels}}`);
+    expect(response.text).not.toContain('private-agent');
+    expect(response.text).not.toContain('private-query');
+    expect(response.text).not.toContain('path="/api/#path"');
   });
 
   it('records locator traversal reasons and count distributions without content labels', async () => {
@@ -470,6 +512,54 @@ describe('createMetrics', () => {
     expect(response.text).toMatch(
       /share_link_rejections_total\{operation="update",code="NO_MESSAGES"\} 1/,
     );
+  });
+
+  it('tracks bounded Discord ingress, worker and delivery series', async () => {
+    const app = express();
+    process.env.METRICS_SECRET = 'test-secret';
+    const { metricsRouter } = createMetrics();
+    app.use('/metrics', metricsRouter);
+
+    recordDiscordIngress('durable', 'link', 'accepted', 200, 0.12);
+    recordDiscordIngress('refused', 'unknown', 'refused', 401, 0.004);
+    recordDiscordDelivery('PATCH @original', 'retry', 429);
+    recordDiscordQueueLag(1.2);
+    recordDiscordActiveLeases(1);
+    recordDiscordActiveLeases(1);
+    recordDiscordActiveLeases(-1);
+    recordDiscordRateLimitWait('shared');
+    recordDiscordInvalidRequest(429);
+
+    const { text } = await request(app)
+      .get('/metrics')
+      .set('Authorization', 'Bearer test-secret')
+      .expect(200);
+
+    expect(text).toContain(
+      'discord_ingress_requests_total{path="durable",command="link",outcome="accepted",http_status="200"} 1',
+    );
+    expect(text).toContain(
+      'discord_ingress_requests_total{path="refused",command="unknown",outcome="refused",http_status="401"} 1',
+    );
+    expect(text).toContain('discord_ingress_latency_seconds_bucket{le="0.15",path="durable"} 1');
+    expect(text).toContain('discord_ingress_latency_seconds_bucket{le="0.1",path="durable"} 0');
+    expect(text).toContain(
+      'discord_delivery_outcomes_total{route="PATCH @original",outcome="retry",http_status="429"} 1',
+    );
+    expect(text).toContain('discord_worker_queue_lag_seconds_count 1');
+    expect(text).toContain('discord_worker_active_leases 1');
+    expect(text).toContain('discord_pacer_ratelimit_waits_total{scope="shared"} 1');
+    expect(text).toContain('discord_pacer_invalid_requests_total{status="429"} 1');
+    expect(text).not.toContain('discord_pacer_circuit_open');
+  });
+
+  it('ignores Discord recorders when metrics are disabled', () => {
+    delete process.env.METRICS_SECRET;
+    createMetrics();
+    expect(() => {
+      recordDiscordIngress('ping', 'ping', 'accepted', 200, 0.01);
+      recordDiscordActiveLeases(-1);
+    }).not.toThrow();
   });
 
   it('tracks mongoose query counts and latency by model and operation', async () => {

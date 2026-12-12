@@ -7,6 +7,7 @@ import {
   normalizeAgentEventActorSummary,
   type AgentTurnSemanticContext,
 } from './compatibility';
+import { getChatProjectContextKey } from '../projects/context';
 
 const context = (): AgentTurnSemanticContext => ({
   checkpointerType: 'mongodb',
@@ -76,6 +77,26 @@ describe('agent context compatibility', () => {
     expect(createAgentContextFingerprint(changed).digest).not.toBe(
       createAgentContextFingerprint(original).digest,
     );
+  });
+  it('invalidates warm context when the project identity or revision changes', () => {
+    const original = createAgentContextFingerprint({
+      ...context(),
+      projectContextKey: 'project:p1:r1',
+    });
+    const changed = createAgentContextFingerprint({
+      ...context(),
+      projectContextKey: 'project:p1:r2',
+    });
+    expect(changed.digest).not.toBe(original.digest);
+  });
+
+  it('keeps a no-project fingerprint equal to one written before projects carried a key', () => {
+    const legacy = createAgentContextFingerprint(context());
+    const current = createAgentContextFingerprint({
+      ...context(),
+      projectContextKey: getChatProjectContextKey(null),
+    });
+    expect(agentContextFingerprintsMatch(legacy, current)).toBe(true);
   });
 
   it('excludes credential values from compatibility', () => {
@@ -148,6 +169,26 @@ describe('agent context compatibility', () => {
     });
 
     expect(changed.digest).not.toBe(fingerprint.digest);
+  });
+
+  it('treats changed cacheable instructions as a different initialized context', () => {
+    const before = createInitializedAgentContextFingerprint({
+      agents: [{ id: 'agent-1', conversationInstructions: 'First instructions' }],
+    });
+    const after = createInitializedAgentContextFingerprint({
+      agents: [{ id: 'agent-1', conversationInstructions: 'Updated instructions' }],
+    });
+    const fromAgent = createInitializedAgentContextFingerprint({
+      agents: [
+        {
+          id: 'agent-1',
+          dynamicToolContextMap: { agent_temporal_instructions: 'First instructions' },
+        },
+      ],
+    });
+
+    expect(after.digest).not.toBe(before.digest);
+    expect(fromAgent.digest).toBe(before.digest);
   });
 
   it('invalidates initialized context when the code execution route changes', () => {

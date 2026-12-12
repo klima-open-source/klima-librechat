@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import type { TMessage } from 'librechat-data-provider';
 import type { MessagesViewContextValue, MessagesOperations } from '~/Providers/MessagesViewContext';
 import { MessagesViewContext, MessagesOperationsContext } from '~/Providers/MessagesViewContext';
+import { ConversationFilesProvider } from '~/Providers/MediaContext';
 
 interface ShareMessagesProviderProps {
   messages: TMessage[];
@@ -21,6 +22,8 @@ export function ShareMessagesProvider({ messages, children }: ShareMessagesProvi
     () => ({
       conversation: null,
       conversationId: undefined,
+      // Read-only so app bridges never proxy auth-bearing calls against the viewer's MCP servers.
+      readOnly: true,
       // These are required by the context but not used in share view
       ask: () => {},
       regenerate: () => {},
@@ -50,7 +53,9 @@ export function ShareMessagesProvider({ messages, children }: ShareMessagesProvi
 
   return (
     <MessagesOperationsContext.Provider value={operations}>
-      <MessagesViewContext.Provider value={contextValue}>{children}</MessagesViewContext.Provider>
+      <MessagesViewContext.Provider value={contextValue}>
+        <ConversationFilesProvider messages={messages}>{children}</ConversationFilesProvider>
+      </MessagesViewContext.Provider>
     </MessagesOperationsContext.Provider>
   );
 }

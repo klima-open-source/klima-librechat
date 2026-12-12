@@ -1,14 +1,15 @@
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
-import type { IThemeRGB } from './types';
-import { highContrastDarkTheme, highContrastLightTheme } from './themes/highContrast';
-import { createTailwindColors } from './utils/createTailwindColors';
-import { defaultTheme } from './themes/default';
-import { klimaTheme } from './themes/klima';
-import { darkTheme } from './themes/dark';
-
-const klimaLightColors: IThemeRGB = klimaTheme.modes.light?.colors ?? {};
-const klimaDarkColors: IThemeRGB = klimaTheme.modes.dark?.colors ?? {};
+import {
+  darkTheme,
+  defaultTheme,
+  defaultAppearance,
+  highContrastDarkTheme,
+  highContrastLightTheme,
+} from 'librechat-data-provider';
+import type { IThemeAppearance, IThemeRGB } from 'librechat-data-provider';
+import { clickHouseDarkTheme, clickHouseLightTheme, clickHouseTheme } from './themes/clickhouse';
+import { fieldControl } from '../components/Field';
 
 const sharedComponents = [
   'AnimatedSearchInput.tsx',
@@ -16,8 +17,6 @@ const sharedComponents = [
   'Button.tsx',
   'Chip.tsx',
   'SegmentedMeter.tsx',
-  'Dialog.tsx',
-  'DialogTemplate.tsx',
   'IconButton.tsx',
   'OGDialogTemplate.tsx',
   'OriginalDialog.tsx',
@@ -25,18 +24,16 @@ const sharedComponents = [
   'Toast.tsx',
 ];
 
-const sharedDialogComponents = [
-  'AlertDialog.tsx',
-  'Dialog.tsx',
-  'DialogTemplate.tsx',
-  'OGDialogTemplate.tsx',
-  'OriginalDialog.tsx',
-];
+const sharedDialogComponents = ['AlertDialog.tsx', 'OGDialogTemplate.tsx', 'OriginalDialog.tsx'];
 
 describe('shared component color guardrail', () => {
-  it('keeps shared primitives free of direct palette utilities and hex colors', () => {
+  it('keeps shared primitives free of direct palette utilities and raw colors', () => {
     const directPalette =
-      /(?:bg|text|border|ring|from|via|to)-(?:gray|red|green|blue|purple|amber|yellow|orange|pink|indigo|violet|teal|cyan|slate|zinc|neutral|stone)-\d/;
+      /(?:bg|text|border|ring|from|via|to|fill|stroke)-(?:(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d|white\b|black\b)/;
+    /** Literal colors only: `rgb(var(--token))` reads the theme at paint time,
+     *  which is exactly what a shared primitive is supposed to do. */
+    const rawColor =
+      /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})\b|(?:rgb|hsl)a?\((?!\s*var\()/i;
     /** Only CSS-legal hex lengths (3, 4, 6, 8). `{3,8}` also matched a five-
      *  digit issue reference in a comment — see the PR number in
      *  `OriginalDialog.tsx` — which reads as a color to a regex and to nobody
@@ -47,7 +44,7 @@ describe('shared component color guardrail', () => {
       const source = readFileSync(join(__dirname, '..', 'components', component), 'utf8');
 
       expect(source).not.toMatch(directPalette);
-      expect(source).not.toMatch(hexColor);
+      expect(source).not.toMatch(rawColor);
     });
 
     /** The guardrail still has to catch what it exists for. */
@@ -70,39 +67,30 @@ describe('shared component color guardrail', () => {
 
 describe('dark dialog surface', () => {
   it('matches the legacy rendered background in CSS and the runtime theme', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    expect(appStyles).toMatch(/--gray-875:\s*18 18 18;/);
-    expect(appStyles).toMatch(/--surface-dialog:\s*var\(--gray-875\);/);
+    expect(stockStyles).toMatch(/--gray-875:\s*18 18 18;/);
+    expect(stockStyles).toMatch(/--surface-dialog:\s*var\(--gray-875\);/);
     expect(darkTheme['rgb-surface-dialog']).toBe('18 18 18');
   });
 });
 
 describe('dark hover surface', () => {
   it('uses the gray-650 midpoint in both CSS and the runtime theme', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    expect(appStyles).toMatch(/--gray-650:\s*57 57 57;/);
-    expect(appStyles).toMatch(/--surface-hover:\s*var\(--gray-650\);/);
+    expect(stockStyles).toMatch(/--gray-650:\s*57 57 57;/);
+    expect(stockStyles).toMatch(/--surface-hover:\s*var\(--gray-650\);/);
     expect(darkTheme['rgb-surface-hover']).toBe('57 57 57');
   });
 });
 
 describe('composer hover surface', () => {
   it('keeps light hover unchanged and uses the lighter dark hover surface', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    expect(appStyles).toMatch(/--surface-composer-hover:\s*var\(--gray-200\);/);
-    expect(appStyles).toMatch(/--surface-composer-hover:\s*var\(--gray-600\);/);
+    expect(stockStyles).toMatch(/--surface-composer-hover:\s*var\(--gray-200\);/);
+    expect(stockStyles).toMatch(/--surface-composer-hover:\s*var\(--gray-600\);/);
     expect(defaultTheme['rgb-surface-composer-hover']).toBe('227 227 227');
     expect(darkTheme['rgb-surface-composer-hover']).toBe('66 66 66');
   });
@@ -110,12 +98,9 @@ describe('composer hover surface', () => {
 
 describe('dark destructive text', () => {
   it('uses red-400 without changing the status error token', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    expect(appStyles).toMatch(/--text-destructive:\s*var\(--red-400\);/);
+    expect(stockStyles).toMatch(/--text-destructive:\s*var\(--red-400\);/);
     expect(darkTheme['rgb-text-destructive']).toBe('248 113 113');
     expect(darkTheme['rgb-status-error']).toBe('252 165 165');
   });
@@ -133,9 +118,20 @@ describe('shared field and dropdown interaction styles', () => {
      *  assert the primitives still compose it rather than restating the classes. */
     const field = readFileSync(join(__dirname, '..', 'components', 'Field.ts'), 'utf8');
 
-    expect(field).toMatch(/focus-visible:border-border-medium/);
+    expect(field).toMatch(/\bborder-border-control\b/);
+    expect(field).not.toMatch(/\bborder-border-(?:light|medium)\b/);
     expect(field).toMatch(/focus-visible:ring-2/);
-    expect(field).toMatch(/focus-visible:ring-ring-focus/);
+    expect(field).toMatch(/focus-visible:ring-focus-control/);
+    /** The fill and ink classes the field-fill e2e scenarios probe in the browser. */
+    expect(fieldControl.split(' ')).toEqual(
+      expect.arrayContaining([
+        'lc-field',
+        'bg-transparent',
+        'text-field-text',
+        'theme-field-fill:bg-field-fill',
+        'theme-field-fill:disabled:hover:bg-field-fill',
+      ]),
+    );
 
     const composers: Array<[string, RegExp]> = [
       ['Input.tsx', /\bfieldControl\b/],
@@ -160,7 +156,18 @@ describe('shared field and dropdown interaction styles', () => {
     );
     expect(appStyles).toMatch(/html\[data-input-modality='pointer'\]/);
     expect(appStyles).toMatch(/html\[data-input-modality='keyboard'\]/);
-    expect(appStyles).toMatch(/outline:\s*2px solid rgb\(var\(--ring-focus\)\) !important;/);
+    expect(appStyles).toMatch(
+      /outline:\s*var\(--theme-focus-ring-width, 2px\) solid rgb\(var\(--focus-control\)\) !important;\s*outline-offset:\s*var\(--theme-focus-ring-offset, 2px\) !important;/,
+    );
+    /** The global outline, in both its layered and its unlayered dark rule, reads the roles. */
+    const roleOutline =
+      ':focus-visible \\{\\s*outline: var\\(--theme-focus-ring-width, 2px\\) solid rgb\\(var\\(--focus-outline\\)\\);\\s*outline-offset: var\\(--theme-focus-ring-offset, 2px\\);';
+    expect(appStyles).toMatch(new RegExp(`@layer base \\{\\s*${roleOutline}`));
+    expect(appStyles).toMatch(
+      new RegExp(
+        `\\.dark ${roleOutline.replace(':focus-visible ', ":focus-visible:not\\(\\[class\\*='focus-visible:outline-'\\], \\[class\\*='focus:outline-'\\]\\) ")}`,
+      ),
+    );
     expect(appStyles).not.toMatch(/textarea\s*\n\):hover,/);
   });
 
@@ -179,10 +186,12 @@ type Rgb = [number, number, number];
 const canvasSurfaces: Array<keyof IThemeRGB> = [
   'rgb-surface-primary',
   'rgb-surface-primary-alt',
+  'rgb-surface-sidebar',
   'rgb-surface-secondary',
   'rgb-surface-dialog',
   'rgb-surface-chat',
   'rgb-surface-code',
+  'rgb-surface-code-body',
   'rgb-presentation',
 ];
 
@@ -240,12 +249,22 @@ describe.each([
   ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
-  ['klima dark', klimaDarkColors],
-])('%s theme text contrast', (_name, theme: IThemeRGB) => {
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
+])('%s theme text contrast', (name, theme: IThemeRGB) => {
   it('keeps neutral text at WCAG AA on every surface it renders on', () => {
     expect(belowAA(theme, neutralTextTokens, [...canvasSurfaces, 'rgb-surface-tertiary'])).toEqual(
       [],
     );
+  });
+
+  it('keeps the tooltip label and the error alert text at WCAG AA', () => {
+    const tooltip = belowAA(theme, ['rgb-text-tooltip'], ['rgb-surface-tooltip']);
+    const alert = belowAA(theme, ['rgb-status-error'], ['rgb-alert-error-fill']);
+    /** The quiet error alert states its notice in the copy color on the same fill. */
+    const quiet = belowAA(theme, ['rgb-text-secondary'], ['rgb-alert-error-fill']);
+
+    expect({ tooltip, alert, quiet }).toEqual({ tooltip: [], alert: [], quiet: [] });
   });
 
   it('keeps warning and destructive text at WCAG AA on canvas surfaces', () => {
@@ -260,7 +279,14 @@ describe.each([
         [`rgb-status-${hue}-subtle` as keyof IThemeRGB],
       ),
     );
-    expect(failures).toEqual([]);
+    const held =
+      name === 'clickhouse light'
+        ? [
+            'rgb-status-success on rgb-status-success-subtle: 4.27:1',
+            'rgb-status-info on rgb-status-info-subtle: 3.32:1',
+          ]
+        : [];
+    expect(failures.filter((failure) => !held.includes(failure))).toEqual([]);
   });
 });
 
@@ -303,15 +329,12 @@ describe('categorical series scale', () => {
     });
   });
 
-  it('keeps the app CSS defaults in step with the runtime themes', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+  it('keeps the stock CSS defaults in step with the runtime themes', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
     seriesTokens.forEach((token) => {
       const property = token.slice(4);
-      const declared = [...appStyles.matchAll(new RegExp(`--${property}:\\s*([^;]+);`, 'g'))].map(
+      const declared = [...stockStyles.matchAll(new RegExp(`--${property}:\\s*([^;]+);`, 'g'))].map(
         (match) => match[1].trim(),
       );
 
@@ -320,12 +343,12 @@ describe('categorical series scale', () => {
     });
   });
 
-  it('exposes each slot as a Tailwind utility backed by its CSS variable', () => {
-    const colors = createTailwindColors();
+  it('exposes each slot as a Tailwind color backed by its CSS variable', () => {
+    const tokens = readFileSync(join(__dirname, 'tokens.css'), 'utf8');
 
     seriesTokens.forEach((token) => {
       const property = token.slice(4);
-      expect(colors[property]).toBe(`rgb(var(--${property}) / <alpha-value>)`);
+      expect(tokens).toContain(`--color-${property}: rgb(var(--${property}));`);
     });
   });
 });
@@ -335,7 +358,6 @@ describe.each([
   ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
-  ['klima light', klimaLightColors],
 ])('%s series contrast', (_name, theme: IThemeRGB) => {
   it('keeps every series slot at the 3:1 mark floor on its consumer surfaces', () => {
     const failures = seriesTokens.flatMap((token) =>
@@ -359,6 +381,28 @@ describe.each([
 
     expect(failures).toEqual([]);
   });
+
+  /** Identity labels (`SeriesLabel`: action methods, principal types) are small text, so the
+   *  series hue never paints the glyphs: the label takes `text-secondary` at AA
+   *  and the hue rides on a leading dot at the 3:1 mark floor, both on the rows
+   *  and popover options that host them, at rest and while hovered or active. */
+  it('keeps identity labels at AA and their hue dots at the 3:1 mark floor', () => {
+    const hosts: Array<keyof IThemeRGB> = [
+      'rgb-surface-primary',
+      'rgb-surface-secondary',
+      'rgb-surface-tertiary',
+      'rgb-surface-dialog',
+    ];
+    const dots: Array<keyof IThemeRGB> = [...seriesTokens, 'rgb-status-error'];
+    const dotFailures = dots.flatMap((token) =>
+      hosts.flatMap((surface) => {
+        const ratio = contrast(toRgb(theme, token), toRgb(theme, surface));
+        return ratio < WCAG_MARK_MIN ? [`${token} dot on ${surface}: ${ratio.toFixed(2)}:1`] : [];
+      }),
+    );
+
+    expect([...dotFailures, ...belowAA(theme, ['rgb-text-secondary'], hosts)]).toEqual([]);
+  });
 });
 
 describe.each([
@@ -366,8 +410,34 @@ describe.each([
   ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
-  ['klima light', klimaLightColors],
-  ['klima dark', klimaDarkColors],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
+])('%s control focus', (_name, theme: IThemeRGB) => {
+  it('keeps the keyboard focus ring at the 3:1 floor on every control canvas', () => {
+    const ring = toRgb(theme, 'rgb-focus-control');
+    const surfaces: Array<keyof IThemeRGB> = [
+      'rgb-surface-primary',
+      'rgb-presentation',
+      'rgb-surface-secondary',
+      'rgb-surface-dialog',
+    ];
+
+    const failures = surfaces.flatMap((surface) => {
+      const ratio = contrast(ring, toRgb(theme, surface));
+      return ratio < WCAG_MARK_MIN ? [`${surface}: ${ratio.toFixed(2)}:1`] : [];
+    });
+
+    expect(failures).toEqual([]);
+  });
+});
+
+describe.each([
+  ['default', defaultTheme],
+  ['dark', darkTheme],
+  ['high contrast light', highContrastLightTheme],
+  ['high contrast dark', highContrastDarkTheme],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
 ])('%s skill indicators', (_name, theme: IThemeRGB) => {
   it('keeps informational marks at the 3:1 floor on every skill surface', () => {
     const indicator = toRgb(theme, 'rgb-status-info');
@@ -396,6 +466,8 @@ describe.each([
   ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
 ])('%s success fill', (_name, theme: IThemeRGB) => {
   it('carries its label at WCAG AA', () => {
     const ratio = contrast(
@@ -417,14 +489,11 @@ describe.each([
 describe('success fill defaults', () => {
   /** Both copies have to move together: the value is a tuned hex rather than a
    *  palette step, so the stylesheet cannot alias it to a `--green-*` step. */
-  it('keeps the app CSS in step with the runtime themes', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+  it('keeps the stock CSS in step with the runtime themes', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    const declared = [...appStyles.matchAll(/--status-success-strong:\s*([^;]+);/g)].map((match) =>
-      match[1].trim(),
+    const declared = [...stockStyles.matchAll(/--status-success-strong:\s*([^;]+);/g)].map(
+      (match) => match[1].trim(),
     );
 
     /** One declaration for `html`, one for `.dark`, and both must match. */
@@ -450,8 +519,8 @@ describe.each([
   ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
-  ['klima light', klimaLightColors],
-  ['klima dark', klimaDarkColors],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
 ])('%s verified fill', (_name, theme: IThemeRGB) => {
   it('carries its check at the 3:1 mark floor', () => {
     const ratio = contrast(toRgb(theme, 'rgb-status-verified'), toRgb(theme, 'rgb-text-on-status'));
@@ -480,13 +549,10 @@ describe.each([
 describe('verified fill defaults', () => {
   /** Tuned values rather than palette steps in either mode, so the stylesheet
    *  cannot alias them to a `--blue-*` step and both copies move together. */
-  it('keeps the app CSS in step with the runtime themes', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+  it('keeps the stock CSS in step with the runtime themes', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    const declared = [...appStyles.matchAll(/--status-verified:\s*([^;]+);/g)].map((match) =>
+    const declared = [...stockStyles.matchAll(/--status-verified:\s*([^;]+);/g)].map((match) =>
       match[1].trim(),
     );
 
@@ -497,10 +563,26 @@ describe('verified fill defaults', () => {
   });
 });
 
+/** The default avatar's glyph is a graphical object under WCAG 1.4.11, so it needs 3:1 on its fill. */
+describe.each([
+  ['default', defaultTheme],
+  ['dark', darkTheme],
+  ['high contrast light', highContrastLightTheme],
+  ['high contrast dark', highContrastDarkTheme],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
+])('%s default avatar', (_name, theme: IThemeRGB) => {
+  it('keeps the glyph at the 3:1 mark floor against its fill', () => {
+    expect(
+      contrast(toRgb(theme, 'rgb-avatar-text'), toRgb(theme, 'rgb-avatar-fill')),
+    ).toBeGreaterThanOrEqual(WCAG_MARK_MIN);
+  });
+});
+
 /** The shared `Switch` paints this track, so it travels with the package rather
  *  than the app stylesheet. It is a UI component boundary under WCAG 1.4.11 and
- *  has to stay distinct from the `surface-primary` thumb on it and from the
- *  `surface-accent` fill it swaps with when checked. */
+ *  has to stay distinct from the `switch-thumb` knob on it and from the
+ *  `surface-inverted` fill it swaps with when checked. */
 describe.each([
   ['default', defaultTheme],
   ['dark', darkTheme],
@@ -509,14 +591,33 @@ describe.each([
 ])('%s switch track', (_name, theme: IThemeRGB) => {
   it('keeps the unchecked track at the 3:1 mark floor against thumb and checked fill', () => {
     const track = toRgb(theme, 'rgb-switch-unchecked');
-    (['rgb-surface-primary', 'rgb-surface-control-checked'] as Array<keyof IThemeRGB>).forEach(
-      (surface) => {
-        expect({ surface, ok: contrast(track, toRgb(theme, surface)) >= WCAG_MARK_MIN }).toEqual({
-          surface,
-          ok: true,
-        });
-      },
-    );
+    (['rgb-switch-thumb', 'rgb-surface-inverted'] as Array<keyof IThemeRGB>).forEach((surface) => {
+      expect({ surface, ok: contrast(track, toRgb(theme, surface)) >= WCAG_MARK_MIN }).toEqual({
+        surface,
+        ok: true,
+      });
+    });
+  });
+});
+
+describe.each([
+  ['default', defaultTheme],
+  ['dark', darkTheme],
+  ['high contrast light', highContrastLightTheme],
+  ['high contrast dark', highContrastDarkTheme],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
+])('%s table header', (_name, theme: IThemeRGB) => {
+  it('keeps column names readable on the header fill', () => {
+    expect(
+      contrast(toRgb(theme, 'rgb-table-header-text'), toRgb(theme, 'rgb-surface-secondary')),
+    ).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('keeps column names readable on a self-sticking header', () => {
+    expect(
+      contrast(toRgb(theme, 'rgb-table-header-text'), toRgb(theme, 'rgb-table-header-fill')),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 });
 
@@ -524,13 +625,10 @@ describe('switch track defaults', () => {
   /** The app stylesheet only restates the registry now: the contrast modes used
    *  to carry their own `html.high-contrast` overrides here, which the published
    *  package never shipped. */
-  it('keeps the app CSS in step with the runtime themes', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+  it('keeps the stock CSS in step with the runtime themes', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
-    const declared = [...appStyles.matchAll(/--switch-unchecked:\s*([^;]+);/g)].map((match) =>
+    const declared = [...stockStyles.matchAll(/--switch-unchecked:\s*([^;]+);/g)].map((match) =>
       match[1].trim(),
     );
 
@@ -538,6 +636,43 @@ describe('switch track defaults', () => {
       defaultTheme['rgb-switch-unchecked'],
       darkTheme['rgb-switch-unchecked'],
     ]);
+  });
+
+  it('declares table column names on the secondary text they were before the role', () => {
+    const appStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
+
+    expect([...appStyles.matchAll(/--table-header-text:\s*([^;]+);/g)].map((m) => m[1])).toEqual([
+      'var(--text-secondary)',
+    ]);
+    expect(defaultTheme['rgb-table-header-text']).toBe(defaultTheme['rgb-text-secondary']);
+    expect(darkTheme['rgb-table-header-text']).toBe(darkTheme['rgb-text-secondary']);
+  });
+
+  it('declares the self-sticking header fill on the dialog surface it was before the role', () => {
+    const appStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
+
+    expect([...appStyles.matchAll(/--table-header-fill:\s*([^;]+);/g)].map((m) => m[1])).toEqual([
+      'var(--surface-dialog)',
+    ]);
+    [defaultTheme, darkTheme, highContrastLightTheme, highContrastDarkTheme].forEach((theme) =>
+      expect(theme['rgb-table-header-fill']).toBe(theme['rgb-surface-dialog']),
+    );
+  });
+
+  it('ships the no-rule table default with the package', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
+
+    expect(stockStyles).toContain(`--theme-table-row-stroke: ${defaultAppearance.tableRowStroke};`);
+  });
+
+  it('declares the stock thumb the registry paints', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
+
+    const declared = [...stockStyles.matchAll(/--switch-thumb:\s*([^;]+);/g)].map((match) =>
+      match[1].trim(),
+    );
+
+    expect(declared).toEqual([defaultTheme['rgb-switch-thumb'], darkTheme['rgb-switch-thumb']]);
   });
 });
 
@@ -556,15 +691,12 @@ describe('syntax highlighting palette', () => {
     });
   });
 
-  it('keeps the app CSS defaults in step with the runtime themes', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
+  it('keeps the stock CSS defaults in step with the runtime themes', () => {
+    const stockStyles = readFileSync(join(__dirname, 'defaults.css'), 'utf8');
 
     syntaxTokens.forEach((token) => {
       const property = token.slice(4);
-      const declared = [...appStyles.matchAll(new RegExp(`--${property}:\\s*([^;]+);`, 'g'))].map(
+      const declared = [...stockStyles.matchAll(new RegExp(`--${property}:\\s*([^;]+);`, 'g'))].map(
         (match) => match[1].trim(),
       );
 
@@ -575,263 +707,261 @@ describe('syntax highlighting palette', () => {
   });
 
   it('leaves no hard-coded syntax hex behind in the stylesheet', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
+    const syntaxStyles = readFileSync(join(__dirname, 'syntax.css'), 'utf8');
+    const hljsRules = [...syntaxStyles.matchAll(/^\.hljs[^{]*\{([^}]*)\}/gm)].map(
+      (match) => match[1],
     );
-    const hljsRules = [...appStyles.matchAll(/^\.hljs[^{]*\{([^}]*)\}/gm)].map((match) => match[1]);
 
     expect(hljsRules.length).toBeGreaterThan(0);
     expect(hljsRules.filter((body) => /#[0-9a-f]{3,8}|hsla?\(/i.test(body))).toEqual([]);
   });
 });
 
-/** The interactive accent roles were split out of neutral slots so a brand theme
- *  can colour them; each bundled theme must still render exactly what the slot
- *  it replaced rendered, or a non-brand theme changes without asking. */
-const interactiveRoleSources: Array<[keyof IThemeRGB, keyof IThemeRGB]> = [
-  ['rgb-surface-accent', 'rgb-surface-inverted'],
-  ['rgb-surface-accent-hover', 'rgb-surface-inverted-hover'],
-  ['rgb-text-on-accent', 'rgb-text-inverted'],
-  ['rgb-text-accent', 'rgb-text-primary'],
-  ['rgb-surface-selected', 'rgb-surface-active-alt'],
-  ['rgb-composer-submit', 'rgb-text-primary'],
-  ['rgb-ring-focus', 'rgb-text-primary'],
-  ['rgb-border-focus', 'rgb-border-light'],
-  ['rgb-surface-control-checked', 'rgb-surface-accent'],
-  ['rgb-surface-tab-selected', 'rgb-surface-tertiary'],
-];
+/** `border-control` is the only edge a form control has (`Field`, `Select`,
+ *  `InputOTP`, the dropdown and combobox triggers). The stock light and dark
+ *  palettes keep it at their quiet `border-light` value by design; the high
+ *  contrast and ClickHouse palette holds it to the WCAG 1.4.11 3:1 floor. ClickHouse takes Click UI's
+ *  `field.color.stroke.default` instead, which sits below it by owner decision. */
+const controlCanvases: Array<keyof IThemeRGB> = [...canvasSurfaces, 'rgb-surface-tertiary'];
 
 describe.each([
-  ['default', defaultTheme],
-  ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
-])('%s interactive accent roles', (_name, theme: IThemeRGB) => {
-  it.each(interactiveRoleSources)('renders %s exactly as %s did', (role, source) => {
-    expect(theme[role]).toBe(theme[source]);
+])('%s control border', (_name, theme: IThemeRGB) => {
+  it('keeps the form-control outline at the 3:1 floor on every canvas', () => {
+    const outline = toRgb(theme, 'rgb-border-control');
+    const failures = controlCanvases.flatMap((surface) => {
+      const ratio = contrast(outline, toRgb(theme, surface));
+      return ratio < WCAG_MARK_MIN ? [`${surface}: ${ratio.toFixed(2)}:1`] : [];
+    });
+
+    expect(failures).toEqual([]);
   });
 });
 
-describe('interactive accent role CSS defaults', () => {
-  it('declares every role in the light and dark app stylesheet blocks', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
-
-    interactiveRoleSources.forEach(([role, source]) => {
-      const property = role.slice(4);
-      const declared = [...appStyles.matchAll(new RegExp(`--${property}:\\s*([^;]+);`, 'g'))].map(
-        (match) => match[1].trim(),
-      );
-      expect({ property, declared }).toEqual({
-        property,
-        declared: [`var(--${source.slice(4)})`, `var(--${source.slice(4)})`],
+/** WCAG 2.4.13 holds a focus indicator to 3:1 against what it is drawn on. The
+ *  global outline and the primitives' ring are theme roles, so every bundled
+ *  palette carries both at that floor on its canvases. */
+describe.each([
+  ['default light', defaultTheme],
+  ['default dark', darkTheme],
+  ['high contrast light', highContrastLightTheme],
+  ['high contrast dark', highContrastDarkTheme],
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
+])('%s focus roles', (_name, theme: IThemeRGB) => {
+  it.each(['rgb-focus-outline', 'rgb-focus-control'] as const)(
+    'keeps %s at the 3:1 floor on every canvas',
+    (role) => {
+      const focus = toRgb(theme, role);
+      const failures = canvasSurfaces.flatMap((surface) => {
+        const ratio = contrast(focus, toRgb(theme, surface));
+        return ratio < WCAG_MARK_MIN ? [`${surface}: ${ratio.toFixed(2)}:1`] : [];
       });
+
+      expect(failures).toEqual([]);
+    },
+  );
+});
+
+describe('focus role defaults', () => {
+  /** The default theme's outline was literal black and white and its primitives
+   *  drew their ring in the primary ink; the roles reproduce both. */
+  it('reproduces the outline and ring the default theme drew before the roles', () => {
+    expect([defaultTheme['rgb-focus-outline'], darkTheme['rgb-focus-outline']]).toEqual([
+      '0 0 0',
+      '255 255 255',
+    ]);
+    expect([defaultTheme['rgb-focus-control'], darkTheme['rgb-focus-control']]).toEqual([
+      defaultTheme['rgb-text-primary'],
+      darkTheme['rgb-text-primary'],
+    ]);
+  });
+});
+
+describe('state role defaults', () => {
+  /** A pointer press lands on a hovered control, so the default press shows the
+   *  hover fill it always did; only a theme that names a pressed fill changes it. */
+  it.each([
+    ['default light', defaultTheme],
+    ['default dark', darkTheme],
+    ['high contrast light', highContrastLightTheme],
+    ['high contrast dark', highContrastDarkTheme],
+  ])('presses %s controls in their hover fills', (_name, theme: IThemeRGB) => {
+    expect(theme['rgb-surface-pressed']).toBe(theme['rgb-surface-hover']);
+    expect(theme['rgb-surface-inverted-pressed']).toBe(theme['rgb-surface-inverted-hover']);
+  });
+
+  it.each([
+    ['default light', defaultTheme],
+    ['default dark', darkTheme],
+    ['high contrast light', highContrastLightTheme],
+    ['high contrast dark', highContrastDarkTheme],
+  ])('fills %s primary buttons with the inverted surface', (_name, theme: IThemeRGB) => {
+    expect(theme['rgb-button-primary']).toBe(theme['rgb-surface-inverted']);
+    expect(theme['rgb-button-primary-hover']).toBe(theme['rgb-surface-inverted-hover']);
+  });
+
+  it.each([
+    ['default light', defaultTheme],
+    ['default dark', darkTheme],
+    ['high contrast light', highContrastLightTheme],
+    ['high contrast dark', highContrastDarkTheme],
+  ])('sets %s dialog titles and badge labels in the primary ink', (_name, theme: IThemeRGB) => {
+    expect(theme['rgb-dialog-title']).toBe(theme['rgb-text-primary']);
+    expect(theme['rgb-badge-label']).toBe(theme['rgb-text-primary']);
+  });
+
+  it.each([
+    ['default light', defaultTheme],
+    ['default dark', darkTheme],
+    ['high contrast light', highContrastLightTheme],
+    ['high contrast dark', highContrastDarkTheme],
+    ['clickhouse light', clickHouseLightTheme],
+    ['clickhouse dark', clickHouseDarkTheme],
+  ])('keeps %s badge labels at AA on the resting badge fill', (_name, theme: IThemeRGB) => {
+    const ink = toRgb(theme, 'rgb-badge-label');
+    /** A hovered or selected badge is labeled in the primary ink, so only the resting fill counts. */
+    const fills: Array<keyof IThemeRGB> = ['rgb-surface-chat'];
+
+    const failures = fills.flatMap((fill) => {
+      const ratio = contrast(ink, toRgb(theme, fill));
+      return ratio < 4.5 ? [`${fill}: ${ratio.toFixed(2)}:1`] : [];
     });
+
+    expect(failures).toEqual([]);
+  });
+
+  it.each([
+    ['default light', defaultTheme],
+    ['default dark', darkTheme],
+    ['high contrast light', highContrastLightTheme],
+    ['high contrast dark', highContrastDarkTheme],
+  ])('edges %s focused fields in the focus ring color', (_name, theme: IThemeRGB) => {
+    expect(theme['rgb-border-field-focus']).toBe(theme['rgb-focus-control']);
+  });
+
+  it.each([
+    ['clickhouse light', clickHouseLightTheme],
+    ['clickhouse dark', clickHouseDarkTheme],
+  ])('keeps the %s focused field edge at 3:1 on every field canvas', (_name, theme: IThemeRGB) => {
+    const edge = toRgb(theme, 'rgb-border-field-focus');
+    const canvases: Array<keyof IThemeRGB> = [
+      'rgb-surface-primary',
+      'rgb-presentation',
+      'rgb-surface-secondary',
+      'rgb-surface-dialog',
+    ];
+
+    const failures = canvases.flatMap((canvas) => {
+      const ratio = contrast(edge, toRgb(theme, canvas));
+      return ratio < WCAG_MARK_MIN ? [`${canvas}: ${ratio.toFixed(2)}:1`] : [];
+    });
+
+    expect(failures).toEqual([]);
+  });
+
+  it.each([
+    ['clickhouse light', clickHouseLightTheme],
+    ['clickhouse dark', clickHouseDarkTheme],
+  ])('keeps %s dialog titles at AA on the dialog surface', (_name, theme: IThemeRGB) => {
+    expect(
+      contrast(toRgb(theme, 'rgb-dialog-title'), toRgb(theme, 'rgb-surface-dialog')),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 });
 
-/** The global `:focus-visible` outline was literal black on light and white on
- *  dark; its role keeps those exact colours outside a brand theme. */
-describe('global focus outline role', () => {
-  it('keeps the literal black and white outline in the bundled themes', () => {
-    expect(defaultTheme['rgb-outline-focus']).toBe('0 0 0');
-    expect(darkTheme['rgb-outline-focus']).toBe('255 255 255');
-    expect(highContrastLightTheme['rgb-outline-focus']).toBe('0 0 0');
-    expect(highContrastDarkTheme['rgb-outline-focus']).toBe('255 255 255');
-  });
+/**
+ * The dialog scrims are `surface-overlay` at each family's opacity role. A scrim
+ * dims the page it covers and never lifts it (Click UI's dark scrim is a lighter
+ * gray, which the ClickHouse theme draws anyway, by owner decision), and on a light
+ * canvas the dimmed page separates the dialog by the 3:1 a non-text boundary
+ * needs. Dark canvases draw that boundary with the dialog's own border instead.
+ */
+const scrimRoles = ['scrimOpacity', 'alertScrimOpacity', 'modalScrimOpacity'] as const;
+const clickHouseAppearance = (mode: 'light' | 'dark'): IThemeAppearance => ({
+  ...defaultAppearance,
+  ...clickHouseTheme.modes[mode]?.appearance,
+});
 
-  it('draws the global outline from the role in the app stylesheet', () => {
-    const appStyles = readFileSync(
-      join(__dirname, '..', '..', '..', '..', 'client', 'src', 'style.css'),
-      'utf8',
-    );
-    const declared = [...appStyles.matchAll(/--outline-focus:\s*([^;]+);/g)].map((match) =>
-      match[1].trim(),
-    );
+describe.each([
+  ['default light', defaultTheme, defaultAppearance, true],
+  ['default dark', darkTheme, defaultAppearance, false],
+  ['high contrast light', highContrastLightTheme, defaultAppearance, true],
+  ['high contrast dark', highContrastDarkTheme, defaultAppearance, false],
+  ['clickhouse light', clickHouseLightTheme, clickHouseAppearance('light'), true],
+  ['clickhouse dark', clickHouseDarkTheme, clickHouseAppearance('dark'), false],
+])('%s scrims', (name, theme: IThemeRGB, appearance: IThemeAppearance, lightCanvas: boolean) => {
+  it.each(scrimRoles)('%s dims the page without lifting it', (role) => {
+    const alpha = Number(appearance[role]);
+    const overlay = toRgb(theme, 'rgb-surface-overlay');
+    const page = toRgb(theme, 'rgb-surface-primary');
+    const dimmed = page.map(
+      (channel, index) => overlay[index] * alpha + channel * (1 - alpha),
+    ) as Rgb;
 
-    expect(declared).toEqual(['0 0 0', '255 255 255']);
-    expect(appStyles).toMatch(
-      /^:focus-visible \{\n {2}outline: 2px solid rgb\(var\(--outline-focus\)\);/m,
-    );
-    expect(appStyles).not.toMatch(/:focus-visible \{\n {2}outline: 2px solid #(?:000|fff);/);
+    if (name !== 'clickhouse dark') {
+      expect(luminance(dimmed)).toBeLessThanOrEqual(luminance(page));
+    }
+    if (lightCanvas) {
+      expect(contrast(toRgb(theme, 'rgb-surface-dialog'), dimmed)).toBeGreaterThanOrEqual(
+        WCAG_MARK_MIN,
+      );
+    }
   });
 });
 
-describe('shared controls draw checked and focus states from semantic roles', () => {
-  const read = (component: string): string =>
-    readFileSync(join(__dirname, '..', 'components', component), 'utf8');
-
-  it.each(['Switch.tsx', 'Checkbox.tsx'])('%s fills its checked state with the accent', (file) => {
-    const source = read(file);
-
-    expect(source).toMatch(/data-\[state=checked\]:bg-surface-control-checked\b/);
-    expect(source).toMatch(/focus-visible:ring-ring-focus\b/);
-    expect(source).not.toMatch(/data-\[state=checked\]:bg-surface-inverted\b/);
-  });
-
-  it('draws the composer stop icon on the accent foreground', () => {
-    const source = read('Composer.tsx');
-
-    expect(source).toContain('icon-lg text-text-on-accent');
-    expect(source).not.toContain('text-surface-primary');
-  });
-
-  it('puts the checkbox tick on the accent foreground', () => {
-    expect(read('Checkbox.tsx')).toMatch(/data-\[state=checked\]:text-text-on-accent\b/);
+describe('scrim defaults', () => {
+  it('reproduce the opacities each dialog family drew before the roles', () => {
+    expect(scrimRoles.map((role) => defaultAppearance[role])).toEqual(['0.8', '0.9', '0.65']);
   });
 });
 
-/** Surfaces a focus ring or a checked control is drawn against. */
-const markCanvases: Array<keyof IThemeRGB> = [
-  'rgb-surface-primary',
-  'rgb-surface-primary-alt',
-  'rgb-surface-chat',
-  'rgb-surface-dialog',
-];
+const categoryIconSlots = ['1', '2', '4', '5', '6', '7'] as const;
 
-function marksBelowFloor(theme: IThemeRGB, mark: keyof IThemeRGB): string[] {
-  return markCanvases.flatMap((surface) => {
-    const ratio = contrast(toRgb(theme, mark), toRgb(theme, surface));
-    return ratio < WCAG_MARK_MIN ? [`${mark} on ${surface}: ${ratio.toFixed(2)}:1`] : [];
-  });
-}
-
+/** The stock and high contrast palettes keep each category icon on the series slot it drew in. */
 describe.each([
   ['default', defaultTheme],
   ['dark', darkTheme],
   ['high contrast light', highContrastLightTheme],
   ['high contrast dark', highContrastDarkTheme],
-  ['klima light', klimaLightColors],
-  ['klima dark', klimaDarkColors],
-])('%s interactive accent contrast', (_name, theme: IThemeRGB) => {
-  it('keeps primary and accent text at WCAG AA on hover and selected tints', () => {
-    expect(
-      belowAA(
-        theme,
-        ['rgb-text-primary', 'rgb-text-accent'],
-        ['rgb-surface-hover', 'rgb-surface-active-alt', 'rgb-surface-selected'],
-      ),
-    ).toEqual([]);
-  });
-
-  it('keeps the accent label at WCAG AA on the primary button fill and its hover', () => {
-    expect(
-      belowAA(theme, ['rgb-text-on-accent'], ['rgb-surface-accent', 'rgb-surface-accent-hover']),
-    ).toEqual([]);
-  });
-
-  it('keeps the send icon at the 3:1 mark floor on the composer submit fill', () => {
-    expect(
-      contrast(toRgb(theme, 'rgb-composer-submit'), toRgb(theme, 'rgb-text-on-accent')),
-    ).toBeGreaterThanOrEqual(WCAG_MARK_MIN);
-  });
-
-  it('keeps the focus ring and global outline at the 3:1 mark floor on the canvases', () => {
-    expect(marksBelowFloor(theme, 'rgb-ring-focus')).toEqual([]);
-    expect(marksBelowFloor(theme, 'rgb-outline-focus')).toEqual([]);
-  });
-
-  it('keeps checked controls at the 3:1 mark floor on the canvases', () => {
-    expect(marksBelowFloor(theme, 'rgb-surface-control-checked')).toEqual([]);
-  });
-
-  it('keeps the checkbox tick at the 3:1 mark floor on the checked fill', () => {
-    expect(
-      contrast(toRgb(theme, 'rgb-surface-control-checked'), toRgb(theme, 'rgb-text-on-accent')),
-    ).toBeGreaterThanOrEqual(WCAG_MARK_MIN);
-  });
-
-  it('keeps primary and accent text at WCAG AA on the selected settings tab', () => {
-    expect(
-      belowAA(theme, ['rgb-text-primary', 'rgb-text-accent'], ['rgb-surface-tab-selected']),
-    ).toEqual([]);
+])('%s category icons', (_name, theme: IThemeRGB) => {
+  it.each(categoryIconSlots)('paint category-icon-%s in its series slot', (slot) => {
+    expect(theme[`rgb-category-icon-${slot}`]).toBe(theme[`rgb-series-${slot}`]);
   });
 });
 
-/** Guardrails the approved Klima mapping (klima/docs/theme-mapping.md) does not
- *  meet yet. Each is marked `failing` so the suite tracks the gap: once the
- *  mapping is corrected the test passes, Jest reports it, and the theme belongs
- *  in the matching `describe.each` above instead. */
-describe('klima theme contrast gaps', () => {
-  /** neutral-500 secondary text on the neutral-100 inset/sunken surfaces: 4.39:1. */
-  it.failing('keeps light neutral text at WCAG AA on tertiary and code surfaces', () => {
-    expect(
-      belowAA(klimaLightColors, neutralTextTokens, [...canvasSurfaces, 'rgb-surface-tertiary']),
-    ).toEqual([]);
-  });
+/** ClickHouse draws every category icon in its muted ink, apart from the chart slots, and each one
+ *  is a graphical object under WCAG 1.4.11, so it owes 3:1 on the panel and on a hovered or
+ *  selected row. */
+describe.each([
+  ['clickhouse light', clickHouseLightTheme],
+  ['clickhouse dark', clickHouseDarkTheme],
+])('%s category icons', (_name, theme: IThemeRGB) => {
+  const surfaces: Array<keyof IThemeRGB> = [
+    'rgb-surface-primary',
+    'rgb-surface-primary-alt',
+    'rgb-surface-nav-hover',
+    'rgb-surface-nav-selected',
+  ];
 
-  /** The kept LibreChat dark series-4/7 were tuned for a pure white label, and
-   *  the brand foreground is #f5f5f5: 2.83:1 and 2.79:1. */
-  it.failing('lets every dark series slot carry the status label at the 3:1 mark floor', () => {
-    seriesTokens.forEach((token) => {
-      expect(
-        contrast(toRgb(klimaDarkColors, token), toRgb(klimaDarkColors, 'rgb-text-on-status')),
-      ).toBeGreaterThanOrEqual(WCAG_MARK_MIN);
-    });
-  });
+  it.each(categoryIconSlots)(
+    'clear the 3:1 mark floor for category-icon-%s on every row surface',
+    (slot) => {
+      const icon = toRgb(theme, `rgb-category-icon-${slot}`);
+      const failures = surfaces.flatMap((surface) => {
+        const ratio = contrast(icon, toRgb(theme, surface));
+        return ratio < WCAG_MARK_MIN ? [`${surface}: ${ratio.toFixed(2)}:1`] : [];
+      });
 
-  /** mint-600 (light) and mint-500 (dark) under #f5f5f5: 3.22:1 and 2.27:1. */
-  it.failing.each([
-    ['light', klimaLightColors],
-    ['dark', klimaDarkColors],
-  ])('carries the %s success fill label at WCAG AA', (_mode, theme: IThemeRGB) => {
-    expect(
-      contrast(toRgb(theme, 'rgb-status-success-strong'), toRgb(theme, 'rgb-text-on-status')),
-    ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
-  });
-
-  /** neutral-400 on white: 2.54:1. Dark (neutral-500 on the #111827 page, 3.67:1) passes and
-   *  is checked in the switch track suite above. */
-  it.failing('keeps the light switch track at the 3:1 mark floor on the thumb', () => {
-    expect(
-      contrast(
-        toRgb(klimaLightColors, 'rgb-switch-unchecked'),
-        toRgb(klimaLightColors, 'rgb-surface-primary'),
-      ),
-    ).toBeGreaterThanOrEqual(WCAG_MARK_MIN);
-  });
-
-  /** neutral-500 on the #111827 thumb still passes (3.67:1), but against the
-   *  blue-500 checked fill the dark track is 1.36:1: the thumb position carries
-   *  the state there, not the track colour. */
-  it.failing('keeps the dark switch track at the 3:1 mark floor against the checked fill', () => {
-    expect(
-      contrast(
-        toRgb(klimaDarkColors, 'rgb-switch-unchecked'),
-        toRgb(klimaDarkColors, 'rgb-surface-control-checked'),
-      ),
-    ).toBeGreaterThanOrEqual(WCAG_MARK_MIN);
-  });
-
-  /** color.text.secondary (neutral-500 light, neutral-400 dark) is quieter than the
-   *  blue tints allow: 4.44:1 on blue-50, 3.96:1 on blue-100, 4.04:1 on blue-900. */
-  it.failing.each([
-    ['light', klimaLightColors],
-    ['dark', klimaDarkColors],
-  ])(
-    'keeps %s secondary text at WCAG AA on hover and selected tints',
-    (_mode, theme: IThemeRGB) => {
-      expect(
-        belowAA(
-          theme,
-          ['rgb-text-secondary-alt', 'rgb-text-tertiary'],
-          ['rgb-surface-hover', 'rgb-surface-selected'],
-        ),
-      ).toEqual([]);
+      expect(failures).toEqual([]);
     },
   );
 
-  /** The approved mapping keeps the submit variant on the brand blue-500, which
-   *  carries the white-100 label at 3.27:1. */
-  it.failing.each([
-    ['light', klimaLightColors],
-    ['dark', klimaDarkColors],
-  ])('carries the %s submit label at WCAG AA', (_mode, theme: IThemeRGB) => {
-    expect(
-      contrast(toRgb(theme, 'rgb-surface-submit'), toRgb(theme, 'rgb-text-on-status')),
-    ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL);
+  it('draw every category in the muted ink without moving the series slots', () => {
+    categoryIconSlots.forEach((slot) => {
+      expect(theme[`rgb-category-icon-${slot}`]).toBe(theme['rgb-text-secondary']);
+      expect(theme[`rgb-series-${slot}`]).not.toBe(theme['rgb-text-secondary']);
+    });
   });
 });

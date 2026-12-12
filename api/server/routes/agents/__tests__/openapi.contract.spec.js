@@ -21,17 +21,21 @@ const {
 const {
   ErrorController,
   createAgentManagementAuth,
+  createAgentManagementCreateHandler,
   createAgentManagementFileHandlers,
+  createAgentManagementUpdateHandler,
   createAgentManagementUploadResponse,
   createAgentUploadLock,
   createSkillManagementHandlers,
   handleJsonParseError,
   restoreTenantContextFromReq,
+  toUpdatableAgent,
 } = require('@librechat/api');
 const { createMulterInstance } = require('~/server/routes/files/multer');
 
 jest.mock('~/server/services/Config', () => ({
   checkCapability: jest.fn().mockResolvedValue(true),
+  getAppConfig: jest.fn(),
 }));
 
 const specPath = path.resolve(__dirname, '../../../../../packages/api/openapi/agents.openapi.json');
@@ -39,6 +43,7 @@ const tenantId = 'openapi-contract-tenant';
 const clientId = 'openapi-contract-client';
 const subject = `${clientId}@clients`;
 const audience = 'openapi-contract-audience';
+const removingEnvironmentId = 'openapi-contract-removing-environment';
 let skillId;
 
 function pointerEscape(value) {
@@ -108,6 +113,7 @@ describe('Agents OpenAPI actual HTTP contract', () => {
     await mongoose.connect(mongoServer.getUri());
     createModels(mongoose);
     db = require('~/models');
+    await db.seedDefaultRoles();
 
     user = await mongoose.models.User.create({
       email: 'openapi-contract@example.test',
@@ -140,6 +146,18 @@ describe('Agents OpenAPI actual HTTP contract', () => {
       }),
     );
     skillId = createdSkill.skill._id;
+    await tenantStorage.run({ tenantId }, () =>
+      mongoose.models.CodeEnvironment.create({
+        environmentId: removingEnvironmentId,
+        name: 'Removing contract environment',
+        type: 'attached',
+        baseURL: 'https://code.example.test',
+        controlPlaneId: 'openapi-contract-code-api',
+        createdBy: user._id,
+        deletionStartedAt: new Date(),
+        tenantId,
+      }),
+    );
 
     const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
     const keyId = 'openapi-contract-key';
@@ -174,6 +192,7 @@ describe('Agents OpenAPI actual HTTP contract', () => {
 
     const appConfig = {
       fileStrategy: 'local',
+      skillDeletion: { finalizationEnabled: true },
       paths: { uploads: uploadsPath },
       fileConfig: {},
       endpoints: {
@@ -194,6 +213,7 @@ describe('Agents OpenAPI actual HTTP contract', () => {
         },
       },
     };
+    require('~/server/services/Config').getAppConfig.mockResolvedValue(appConfig);
     const auth = createAgentManagementAuth({
       findUser: (filter) => mongoose.models.User.findOne(filter),
       getAppConfig: async () => appConfig,
@@ -205,6 +225,42 @@ describe('Agents OpenAPI actual HTTP contract', () => {
         [PermissionTypes.AGENTS]: { [Permissions.USE]: true, [Permissions.CREATE]: true },
         [PermissionTypes.SKILLS]: { [Permissions.USE]: true, [Permissions.CREATE]: true },
       },
+    });
+
+    const deletingAuth = createAgentManagementAuth({
+      findUser: (filter) => mongoose.models.User.findOne(filter),
+      getAppConfig: async () => appConfig,
+      isPrincipalActive: async () => false,
+    });
+    /** Both writes reach the real agent methods, which reject a removing code environment. */
+    const createHandler = createAgentManagementCreateHandler({
+      getRoleByName,
+      createAgent: (req, body) =>
+        db.createAgent({
+          ...body,
+          id: crypto.randomUUID(),
+          author: req.user._id,
+          code_environment_id: removingEnvironmentId,
+        }),
+    });
+    /** `revision-conflict` updates an agent that is gone by the guarded write. */
+    const updateHandler = createAgentManagementUpdateHandler({
+      getRoleByName,
+      getAgentWithVersionCount: (search) =>
+        db.getAgentWithVersionCount(search).then(toUpdatableAgent),
+      checkPermission: async () => true,
+      hasCapability: async () => true,
+      updateAgent: (req, _agent, body) =>
+        body.name === 'revision-conflict'
+          ? db.updateAgent({ id: crypto.randomUUID() }, body, {
+              updatingUserId: req.user.id,
+              expectedMCPAccess: { names: [] },
+            })
+          : db.updateAgent(
+              { id: req.params.id },
+              { ...body, code_environment_id: removingEnvironmentId },
+              { updatingUserId: req.user.id },
+            ),
     });
 
     const { processAgentFileUpload } = require('~/server/services/Files/process');
@@ -240,8 +296,9 @@ describe('Agents OpenAPI actual HTTP contract', () => {
     });
 
     const { getSkillManagementFileSaver } = require('~/server/services/Endpoints/agents/skillDeps');
+    const { getSkillsHandlers } = require('~/server/services/Skills/handlers');
     const skillHandlers = createSkillManagementHandlers({
-      handlers: {},
+      handlers: getSkillsHandlers(),
       getSkillById: db.getSkillById,
       getRoleByName,
       checkPermission: async () => true,
@@ -252,6 +309,8 @@ describe('Agents OpenAPI actual HTTP contract', () => {
     app = express();
     app.use(express.json({ limit: '3mb' }));
     app.use(handleJsonParseError);
+    app.use('/api/agents/v1-deleting', deletingAuth);
+    app.post('/api/agents/v1-deleting/agents', createHandler);
     app.use('/api/agents/v1', auth, (req, _res, next) => {
       req.config = appConfig;
       next();
@@ -263,7 +322,12 @@ describe('Agents OpenAPI actual HTTP contract', () => {
       restoreTenantContextFromReq,
       fileHandlers.upload,
     );
+    app.post('/api/agents/v1/agents', createHandler);
+    app.patch('/api/agents/v1/agents/:id', updateHandler);
+    app.post('/api/agents/v1/skills', skillHandlers.create);
+    app.delete('/api/agents/v1/skills/:id', skillHandlers.delete);
     app.put('/api/agents/v1/skills/:id/files/*relativePath', skillHandlers.updateFile);
+    app.delete('/api/agents/v1/skills/:id/files/*relativePath', skillHandlers.deleteFile);
     app.get('/api/agents/v1/agents/:id', (_req, _res, next) =>
       next(new Error('contract fixture escaped error')),
     );
@@ -353,6 +417,52 @@ describe('Agents OpenAPI actual HTTP contract', () => {
     expect(fs.readFileSync(diskPath, 'utf8')).toBe(content);
   });
 
+  it('documents and validates Skill creation, file deletion, and whole-Skill deletion', async () => {
+    const created = await request(app)
+      .post('/api/agents/v1/skills')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        name: 'managed-contract-skill',
+        description: 'Created through the versioned management contract.',
+        body: '# Managed contract Skill',
+      });
+    expect(created.status).toBe(201);
+    expectResponseToMatchSpec(spec, 'createSkill', created);
+    expect(await mongoose.models.Skill.findById(created.body.id).lean()).toMatchObject({
+      tenantId,
+    });
+
+    const file = await request(app)
+      .put(`/api/agents/v1/skills/${created.body.id}/files/references/delete-me.md`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ content: 'temporary' });
+    expect(file.status).toBe(200);
+
+    const deletedFile = await request(app)
+      .delete(`/api/agents/v1/skills/${created.body.id}/files/references/delete-me.md`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(deletedFile.status).toBe(200);
+    expectResponseToMatchSpec(spec, 'deleteSkillFile', deletedFile);
+    expect(
+      await mongoose.models.SkillFile.findOne({
+        skillId: created.body.id,
+        relativePath: 'references/delete-me.md',
+      }).lean(),
+    ).toBeNull();
+
+    const deletedSkill = await request(app)
+      .delete(`/api/agents/v1/skills/${created.body.id.toUpperCase()}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(deletedSkill.status).toBe(200);
+    expectResponseToMatchSpec(spec, 'deleteSkill', deletedSkill);
+    expect(deletedSkill.body).toEqual({
+      id: created.body.id,
+      deleted: true,
+      cleanupComplete: true,
+    });
+    expect(await mongoose.models.Skill.findById(created.body.id).lean()).toBeNull();
+  });
+
   it('validates parser and normalized management errors against their documented JSON forms', async () => {
     const malformed = await request(app)
       .put(`/api/agents/v1/skills/${skillId}/files/contract.md`)
@@ -374,6 +484,51 @@ describe('Agents OpenAPI actual HTTP contract', () => {
     expectResponseToMatchSpec(spec, 'updateSkillFile', malformed);
     expectResponseToMatchSpec(spec, 'updateSkillFile', invalid);
     expectResponseToMatchSpec(spec, 'updateSkillFile', oversizedUtf8);
+  });
+
+  it('documents and validates approved Agent write conflicts as 409', async () => {
+    const created = await request(app)
+      .post('/api/agents/v1/agents')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        name: 'Conflicting contract agent',
+        provider: EModelEndpoint.openAI,
+        model: 'gpt-5',
+      });
+    const environmentRemoved = await request(app)
+      .patch(`/api/agents/v1/agents/${agent.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'environment-removed' });
+    const revisionMoved = await request(app)
+      .patch(`/api/agents/v1/agents/${agent.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'revision-conflict' });
+
+    const conflict = { error: { code: 'conflict', message: 'Resource conflict' } };
+    for (const response of [created, environmentRemoved, revisionMoved]) {
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual(conflict);
+    }
+    expectResponseToMatchSpec(spec, 'createAgent', created);
+    expectResponseToMatchSpec(spec, 'updateAgent', environmentRemoved);
+    expectResponseToMatchSpec(spec, 'updateAgent', revisionMoved);
+    expect(
+      await mongoose.models.Agent.exists({ name: 'Conflicting contract agent', tenantId }),
+    ).toBeNull();
+  });
+
+  it('keeps the account-deletion 409 valid for Agent writes', async () => {
+    const response = await request(app)
+      .post('/api/agents/v1-deleting/agents')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'Deleting contract agent', provider: EModelEndpoint.openAI, model: 'gpt-5' });
+
+    expect(response.status).toBe(409);
+    expect(response.body).toEqual({
+      error: 'Account deletion is in progress',
+      code: 'ACCOUNT_DELETION_IN_PROGRESS',
+    });
+    expectResponseToMatchSpec(spec, 'createAgent', response);
   });
 
   it('records the global JSON size-limit response before authentication', async () => {

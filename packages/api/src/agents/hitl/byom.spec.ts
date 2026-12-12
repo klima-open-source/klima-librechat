@@ -1,14 +1,30 @@
+import { MANUAL_SUBSCRIPTION_EVENT } from 'librechat-data-provider';
+import type { CodeApprovalMode } from 'librechat-data-provider';
 import type { AttachedCodeEnvironmentPolicySettings } from './byom';
+import type { GenerationJobMetadata } from '~/types/stream';
 import {
   assertAttachedCodeEnvironmentApprovalSupported,
   buildAttachedCodeEnvironmentAdmissionHooks,
   collectAttachedCodeEnvironmentAgentIds,
+  collectAttachedCodeApprovalPolicies,
+  collectAttachedCodeRoutePolicies,
   collectAttachedCodeEnvironmentPolicySettings,
   createAttachedCodeEnvironmentPolicyHook,
+  createConversationCodeApprovalModeSource,
+  getCodeApprovalModeSince,
+  createLiveCodeApprovalMode,
   isStatefulCodeEnvironmentToolName,
   markNativeCodeToolApprovalRequests,
   resolveAttachedCodeApprovalMode,
+  resolvePersistedCodeApprovalMode,
+  resolveInteractiveResumeApprovalMode,
+  applyInteractiveResumeCodeApproval,
+  getCodeApprovalPreservedFields,
+  isUnattendedRun,
 } from './byom';
+import { InMemoryEventTransport } from '~/stream/implementations/InMemoryEventTransport';
+import { InMemoryJobStore } from '~/stream/implementations/InMemoryJobStore';
+import { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import { canAgentGraphPause } from './admission';
 
 const signal = new AbortController().signal;
@@ -22,10 +38,113 @@ const fullAccessSettings: AttachedCodeEnvironmentPolicySettings = {
   },
 };
 
+describe('a mode chosen while the run runs', () => {
+  const since = 1_000;
+  const policies = [fullAccessSettings];
+  const live = (
+    read: () => Promise<{ mode?: CodeApprovalMode; changedAt?: number }>,
+    initial: CodeApprovalMode | undefined = 'ask',
+    onReadError?: (error: unknown) => void,
+  ) => createLiveCodeApprovalMode({ initial, source: { since, read }, policies, onReadError });
+
+  test('applies a choice stored after the run started', async () => {
+    await expect(live(async () => ({ mode: 'fullAccess', changedAt: since + 1 }))()).resolves.toBe(
+      'fullAccess',
+    );
+    await expect(
+      live(async () => ({ mode: 'ask', changedAt: since }), 'fullAccess')(),
+    ).resolves.toBe('ask');
+  });
+
+  test("keeps the run's own mode over a choice stored before it, or none", async () => {
+    await expect(
+      live(async () => ({ mode: 'ask', changedAt: since - 1 }), 'fullAccess')(),
+    ).resolves.toBe('fullAccess');
+    await expect(live(async () => ({ mode: 'ask' }), 'fullAccess')()).resolves.toBe('fullAccess');
+  });
+
+  test('asks when the choice cannot be read', async () => {
+    const onReadError = jest.fn();
+    const failure = new Error('unreachable');
+
+    await expect(
+      live(
+        async () => {
+          throw failure;
+        },
+        'fullAccess',
+        onReadError,
+      )(),
+    ).resolves.toBe('ask');
+    expect(onReadError).toHaveBeenCalledWith(failure);
+  });
+
+  test("asks for a choice the run's machines do not permit", async () => {
+    const restricted = createLiveCodeApprovalMode({
+      initial: 'ask',
+      source: { since, read: async () => ({ mode: 'fullAccess', changedAt: since + 1 }) },
+      policies: [{ configSchema: { permissions: {} } }],
+    });
+
+    await expect(restricted()).resolves.toBe('ask');
+  });
+
+  test('reads the choice again for every gated call, and only for gated calls', async () => {
+    const read = jest
+      .fn()
+      .mockResolvedValueOnce({ mode: 'ask' })
+      .mockResolvedValueOnce({ mode: 'fullAccess', changedAt: since + 1 });
+    const settings = new Map([['attached-agent', fullAccessSettings]]);
+    const hook = createAttachedCodeEnvironmentPolicyHook(
+      new Set(settings.keys()),
+      settings,
+      'ask',
+      true,
+      live(read),
+    );
+    const call = (toolName: string) =>
+      hook({ toolName, executingAgentId: 'attached-agent', toolInput: {} } as never, signal);
+
+    await expect(call('bash_tool')).resolves.toMatchObject({ decision: 'ask' });
+    await expect(call('read_file')).resolves.toEqual({});
+    await expect(call('bash_tool')).resolves.toEqual({ decision: 'allow' });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  test('is read only for a run its owner follows', async () => {
+    const read = jest.fn();
+    const run = {
+      jobCreatedAt: since,
+      conversationId: 'convo-1',
+      options: { req: { user: { id: 'user-1' } } },
+    };
+
+    expect(createConversationCodeApprovalModeSource({ run, read, follows: false })).toBeUndefined();
+    expect(
+      createConversationCodeApprovalModeSource({
+        run: { ...run, jobCreatedAt: undefined },
+        read,
+        follows: true,
+      }),
+    ).toBeUndefined();
+    const source = createConversationCodeApprovalModeSource({ run, read, follows: true });
+    expect(source?.since).toBe(since);
+    await source?.read();
+    expect(read).toHaveBeenCalledWith('user-1', 'convo-1');
+  });
+
+  test("starts from the generation's job, else the request's turn", () => {
+    const req = { turnStartedAt: since - 5 };
+    expect(getCodeApprovalModeSince({ jobCreatedAt: since, options: { req } })).toBe(since);
+    expect(getCodeApprovalModeSince({ options: { req } })).toBe(since - 5);
+    expect(getCodeApprovalModeSince({})).toBeUndefined();
+  });
+});
+
 describe('full access', () => {
   test('allows native writes and commands while preserving mandatory skill review', async () => {
     const settings = new Map([['attached-agent', fullAccessSettings]]);
-    const mode = resolveAttachedCodeApprovalMode('fullAccess', settings);
+    const mode = resolveAttachedCodeApprovalMode('fullAccess', settings.values());
     const hook = createAttachedCodeEnvironmentPolicyHook(new Set(settings.keys()), settings, mode);
     for (const toolName of ['create_file', 'edit_file', 'bash_tool', 'execute_code']) {
       await expect(
@@ -70,7 +189,7 @@ describe('full access', () => {
       expect(() =>
         resolveAttachedCodeApprovalMode(
           'fullAccess',
-          new Map(reverse ? entries.reverse() : entries),
+          new Map(reverse ? entries.reverse() : entries).values(),
         ),
       ).toThrow('not permitted');
     },
@@ -82,7 +201,7 @@ describe('full access', () => {
     const hook = createAttachedCodeEnvironmentPolicyHook(
       attachedIds,
       settings,
-      resolveAttachedCodeApprovalMode('fullAccess', settings),
+      resolveAttachedCodeApprovalMode('fullAccess', settings.values()),
     );
     settings.set('attached-agent', {
       ...fullAccessSettings,
@@ -96,7 +215,7 @@ describe('full access', () => {
     await expect(
       hook({ toolName: 'bash_tool', executingAgentId: 'lazy-agent' } as never, signal),
     ).resolves.toMatchObject({ decision: 'ask' });
-    expect(() => resolveAttachedCodeApprovalMode('fullAccess', settings, false)).toThrow(
+    expect(() => resolveAttachedCodeApprovalMode('fullAccess', settings.values(), false)).toThrow(
       'not permitted',
     );
   });
@@ -255,7 +374,7 @@ describe('createAttachedCodeEnvironmentPolicyHook', () => {
         },
       ],
     ]);
-    const mode = resolveAttachedCodeApprovalMode('acceptEdits', settings);
+    const mode = resolveAttachedCodeApprovalMode('acceptEdits', settings.values());
     const hook = createAttachedCodeEnvironmentPolicyHook(
       new Set(['attached-agent']),
       settings,
@@ -272,19 +391,13 @@ describe('createAttachedCodeEnvironmentPolicyHook', () => {
 
   test('rejects accept edits when the attached machine excludes file-write allow', () => {
     expect(() =>
-      resolveAttachedCodeApprovalMode(
-        'acceptEdits',
-        new Map([
-          [
-            'attached-agent',
-            {
-              configSchema: {
-                permissions: { fileWrite: { allowed: ['ask'], default: 'ask' } },
-              },
-            },
-          ],
-        ]),
-      ),
+      resolveAttachedCodeApprovalMode('acceptEdits', [
+        {
+          configSchema: {
+            permissions: { fileWrite: { allowed: ['ask'], default: 'ask' } },
+          },
+        },
+      ]),
     ).toThrow('not permitted');
   });
 
@@ -307,7 +420,7 @@ describe('createAttachedCodeEnvironmentPolicyHook', () => {
         },
       ],
     ]);
-    const mode = resolveAttachedCodeApprovalMode('acceptEdits', settings);
+    const mode = resolveAttachedCodeApprovalMode('acceptEdits', settings.values());
     const hook = createAttachedCodeEnvironmentPolicyHook(
       new Set(['permissive-agent', 'restrictive-agent']),
       settings,
@@ -334,7 +447,7 @@ describe('createAttachedCodeEnvironmentPolicyHook', () => {
         },
       ],
     ]);
-    const mode = resolveAttachedCodeApprovalMode('acceptEdits', settings);
+    const mode = resolveAttachedCodeApprovalMode('acceptEdits', settings.values());
     const hook = createAttachedCodeEnvironmentPolicyHook(attachedIds, settings, mode);
 
     attachedIds.add('lazy-agent');
@@ -350,11 +463,11 @@ describe('createAttachedCodeEnvironmentPolicyHook', () => {
   });
 
   test('rejects an explicit mode when approvals are disabled by the administrator', () => {
-    expect(resolveAttachedCodeApprovalMode('ask', new Map(), false)).toBeUndefined();
-    expect(() => resolveAttachedCodeApprovalMode('acceptEdits', new Map(), false)).toThrow(
+    expect(resolveAttachedCodeApprovalMode('ask', [], false)).toBeUndefined();
+    expect(() => resolveAttachedCodeApprovalMode('acceptEdits', [], false)).toThrow(
       'not permitted',
     );
-    expect(resolveAttachedCodeApprovalMode(undefined, new Map(), false)).toBeUndefined();
+    expect(resolveAttachedCodeApprovalMode(undefined, [], false)).toBeUndefined();
   });
 
   test.each(['create_file', 'edit_file'])(
@@ -482,6 +595,40 @@ describe('buildAttachedCodeEnvironmentAdmissionHooks', () => {
     ).toBe(true);
   });
 
+  test.each([
+    ['deny', 'ask', 'deny'],
+    ['allow', 'deny', 'deny'],
+    ['allow', 'ask', 'ask'],
+    ['ask', 'allow', 'ask'],
+    ['allow', 'allow', 'allow'],
+  ] as const)(
+    'worktree lifecycle combines file %s and command %s as %s',
+    async (file, command, decision) => {
+      const agent = 'attached-agent';
+      const settings = new Map<string, AttachedCodeEnvironmentPolicySettings>([
+        [
+          agent,
+          {
+            configSchema: {
+              permissions: {
+                fileWrite: { allowed: ['allow', 'ask', 'deny'], default: file },
+                commandExecution: { allowed: ['allow', 'ask', 'deny'], default: command },
+              },
+            },
+            worktreeLifecycleAvailable: true,
+          },
+        ],
+      ]);
+      const hook = createAttachedCodeEnvironmentPolicyHook(new Set([agent]), settings);
+      await expect(
+        hook(
+          { toolName: 'remove_worktree', executingAgentId: agent } as never,
+          new AbortController().signal,
+        ),
+      ).resolves.toMatchObject({ decision });
+    },
+  );
+
   test('scopes BYOM pause capability to the attached agent that can ask', () => {
     const attachedIds = new Set(['attached-agent']);
     const hooks = buildAttachedCodeEnvironmentAdmissionHooks(
@@ -601,6 +748,119 @@ describe('collectAttachedCodeEnvironmentAgentIds', () => {
   });
 });
 
+describe('collectAttachedCodeApprovalPolicies', () => {
+  const acceptEditsMachine = {
+    environmentType: 'attached',
+    codeEnvironmentConfigSchema: fullAccessSettings.configSchema,
+    codeEnvironmentSettings: { permissions: { fileWrite: 'allow' as const } },
+  };
+
+  test('validates a mode against a fallback-routable child by its per-call machines', () => {
+    const agents = [
+      {
+        id: 'root',
+        codeExecutionContext: { environmentType: 'managed' },
+        lazySubagentConfigs: [
+          {
+            id: 'reviewer',
+            codeExecutionChoices: [{ environmentType: 'managed' }, acceptEditsMachine],
+          },
+        ],
+      },
+    ];
+
+    /** Default routes alone see no attached target, so the mode would only gate at `ask`. */
+    expect(
+      resolveAttachedCodeApprovalMode(
+        'acceptEdits',
+        collectAttachedCodeEnvironmentPolicySettings(agents).values(),
+      ),
+    ).toBe('ask');
+    expect(
+      resolveAttachedCodeApprovalMode('acceptEdits', collectAttachedCodeApprovalPolicies(agents)),
+    ).toBe('acceptEdits');
+  });
+
+  test('lets an asking per-call machine make a permissive-by-default child pause-capable', () => {
+    const agents = [
+      {
+        id: 'reviewer',
+        codeExecutionContext: {
+          ...acceptEditsMachine,
+          codeEnvironmentSettings: {
+            permissions: { fileWrite: 'allow' as const, commandExecution: 'allow' as const },
+          },
+        },
+        codeExecutionChoices: [
+          {
+            environmentType: 'attached',
+            codeEnvironmentConfigSchema: fullAccessSettings.configSchema,
+          },
+        ],
+      },
+    ];
+    const ids = collectAttachedCodeEnvironmentAgentIds(agents);
+    const settings = collectAttachedCodeEnvironmentPolicySettings(agents);
+    const pausing = (hooks: ReturnType<typeof buildAttachedCodeEnvironmentAdmissionHooks>) =>
+      hooks.flatMap((hook) => hook.toolNames ?? []);
+
+    expect(pausing(buildAttachedCodeEnvironmentAdmissionHooks(ids, settings))).not.toContain(
+      'bash_tool',
+    );
+    expect(
+      pausing(
+        buildAttachedCodeEnvironmentAdmissionHooks(
+          ids,
+          settings,
+          undefined,
+          collectAttachedCodeRoutePolicies(agents),
+        ),
+      ),
+    ).toContain('bash_tool');
+  });
+
+  test('does not treat a missing default as asking when every per-call machine decides', () => {
+    const decides = {
+      environmentType: 'attached',
+      codeEnvironmentConfigSchema: fullAccessSettings.configSchema,
+      codeEnvironmentSettings: {
+        permissions: { fileWrite: 'allow' as const, commandExecution: 'deny' as const },
+      },
+    };
+    const agents = [{ id: 'reviewer', codeExecutionChoices: [decides, decides] }];
+
+    expect(
+      buildAttachedCodeEnvironmentAdmissionHooks(
+        collectAttachedCodeEnvironmentAgentIds(agents),
+        collectAttachedCodeEnvironmentPolicySettings(agents),
+        undefined,
+        collectAttachedCodeRoutePolicies(agents),
+      ),
+    ).toEqual([]);
+  });
+
+  test('requires every machine a child may be routed to before granting full access', () => {
+    const agents = [
+      {
+        id: 'reviewer',
+        codeExecutionContext: { ...acceptEditsMachine, codeEnvironmentSettings: undefined },
+        codeExecutionChoices: [
+          {
+            environmentType: 'attached',
+            codeEnvironmentConfigSchema: fullAccessSettings.configSchema,
+          },
+          { environmentType: 'attached' },
+        ],
+      },
+    ];
+
+    expect(collectAttachedCodeApprovalPolicies(agents)).toHaveLength(3);
+    expect(() =>
+      resolveAttachedCodeApprovalMode('fullAccess', collectAttachedCodeApprovalPolicies(agents)),
+    ).toThrow('not permitted');
+  });
+});
+
 describe('assertAttachedCodeEnvironmentApprovalSupported', () => {
   test('rejects attached environments on callers without an approval/resume surface', () => {
     expect(() =>
@@ -627,5 +887,465 @@ describe('assertAttachedCodeEnvironmentApprovalSupported', () => {
         approvalExplicitlyDisabled: false,
       }),
     ).not.toThrow();
+  });
+
+  test('rejects an attached environment in a run that carries no machine policy', () => {
+    const unguarded = {
+      hasAttachedCodeEnvironment: true,
+      approvalExplicitlyDisabled: false,
+      guarded: false,
+    };
+
+    for (const caller of [
+      { hitlCapable: true },
+      { hitlCapable: false },
+      { hitlCapable: false, refuses: true },
+    ]) {
+      expect(() =>
+        assertAttachedCodeEnvironmentApprovalSupported({ ...unguarded, ...caller }),
+      ).toThrow('built without its approval policy');
+    }
+    expect(() =>
+      assertAttachedCodeEnvironmentApprovalSupported({
+        ...unguarded,
+        hitlCapable: true,
+        approvalExplicitlyDisabled: true,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertAttachedCodeEnvironmentApprovalSupported({
+        ...unguarded,
+        hitlCapable: true,
+        hasAttachedCodeEnvironment: false,
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe('a caller that refuses approval instead of waiting for it', () => {
+  test('is let through with an attached environment, and only when it says so', () => {
+    const caller = {
+      hasAttachedCodeEnvironment: true,
+      hitlCapable: false,
+      approvalExplicitlyDisabled: false,
+    };
+
+    expect(() =>
+      assertAttachedCodeEnvironmentApprovalSupported({ ...caller, refuses: true }),
+    ).not.toThrow();
+    expect(() =>
+      assertAttachedCodeEnvironmentApprovalSupported({ ...caller, refuses: false }),
+    ).toThrow('Attached code environments require a tool-approval capable client');
+  });
+
+  test.each([
+    ['ask', undefined, 'bash_tool', 'output.txt', 'deny'],
+    ['allow', undefined, 'bash_tool', 'output.txt', 'allow'],
+    ['deny', undefined, 'bash_tool', 'output.txt', 'deny'],
+    ['ask', 'fullAccess', 'bash_tool', 'output.txt', 'allow'],
+    ['ask', 'fullAccess', 'edit_file', 'skills/reviewer/SKILL.md', 'deny'],
+    ['ask', 'acceptEdits', 'edit_file', 'output.txt', 'allow'],
+    ['ask', 'acceptEdits', 'bash_tool', 'output.txt', 'deny'],
+  ] as const)(
+    'a machine set to %s under mode %s gives %s on %s: %s',
+    async (configured, requested, toolName, path, expected) => {
+      const settings = new Map([
+        [
+          'attached-agent',
+          {
+            ...fullAccessSettings,
+            settings: { permissions: { fileWrite: configured, commandExecution: configured } },
+            skillAuthoringAvailable: true,
+          },
+        ],
+      ]);
+      const mode = resolveAttachedCodeApprovalMode(requested, settings.values());
+      const input = { toolName, executingAgentId: 'attached-agent', toolInput: { path } } as never;
+      const attended = await createAttachedCodeEnvironmentPolicyHook(
+        new Set(settings.keys()),
+        settings,
+        mode,
+      )(input, signal);
+      const refusing = await createAttachedCodeEnvironmentPolicyHook(
+        new Set(settings.keys()),
+        settings,
+        mode,
+        false,
+      )(input, signal);
+
+      expect(refusing.decision).toBe(expected);
+      // Only an ask changes, and only to a deny.
+      if (attended.decision === 'ask') {
+        expect(refusing).toEqual({
+          decision: 'deny',
+          reason: `${toolName} needs approval, and this run cannot wait for one`,
+        });
+      } else {
+        expect(refusing).toEqual(attended);
+      }
+    },
+  );
+
+  test('still denies a call no attached machine can be named for', async () => {
+    const hook = createAttachedCodeEnvironmentPolicyHook(
+      new Set(['attached-agent']),
+      new Map(),
+      undefined,
+      false,
+    );
+
+    await expect(hook({ toolName: 'bash_tool' } as never, signal)).resolves.toMatchObject({
+      decision: 'deny',
+      reason: 'bash_tool could not be attributed to an attached code environment',
+    });
+  });
+});
+
+for (const placement of ['lazySubagentConfigs', 'subagentGraphMemberMetadata'] as const) {
+  test.each(['dontAsk', 'bypass'] as const)(
+    `${placement} BYOM hooks cannot predict review of statically denied tools under %s`,
+    (mode) => {
+      const graph = {
+        id: 'root',
+        tools: ['read_file'],
+        [placement]: [
+          {
+            id: 'attached-member',
+            codeExecutionContext: { environmentType: 'attached' },
+            skillAuthoringAvailable: true,
+          },
+        ],
+      };
+      const ids = collectAttachedCodeEnvironmentAgentIds([graph]);
+      const settings = collectAttachedCodeEnvironmentPolicySettings([graph]);
+      const hooks = buildAttachedCodeEnvironmentAdmissionHooks(ids, settings);
+      expect(hooks.every((h) => h.toolNames?.length)).toBe(true);
+      const denied = {
+        enabled: true,
+        mode,
+        allow: ['read_file'],
+        ...(mode === 'bypass'
+          ? {
+              deny: [
+                'write_file',
+                'edit_file',
+                'create_file',
+                'bash_tool',
+                'execute_code',
+                'run_tools_with_bash',
+                'run_tools_with_code',
+                'compile_check',
+              ],
+            }
+          : {}),
+      };
+      expect(
+        canAgentGraphPause({ policy: denied, agents: [graph], resolvedProgrammaticHooks: hooks }),
+      ).toBe(false);
+      expect(
+        canAgentGraphPause({
+          policy: { enabled: true, mode: 'dontAsk', allow: ['read_file', 'bash_tool'] },
+          agents: [graph],
+          resolvedProgrammaticHooks: hooks,
+        }),
+      ).toBe(true);
+      expect(
+        canAgentGraphPause({
+          policy: {
+            enabled: true,
+            mode: 'dontAsk',
+            allow: ['read_file', 'bash_tool'],
+            deny: ['bash_tool'],
+          },
+          agents: [graph],
+          resolvedProgrammaticHooks: hooks,
+        }),
+      ).toBe(false);
+      expect(
+        canAgentGraphPause({
+          policy: { enabled: true, mode: 'dontAsk', allow: ['read_file', 'create_file'] },
+          agents: [graph],
+          resolvedProgrammaticHooks: hooks,
+        }),
+      ).toBe(true);
+      expect(
+        canAgentGraphPause({
+          policy: { enabled: true, mode: 'bypass', deny: ['*'] },
+          agents: [graph],
+          resolvedProgrammaticHooks: hooks,
+        }),
+      ).toBe(false);
+    },
+  );
+}
+
+describe('approval mode without attached targets', () => {
+  const restrictedSettings: AttachedCodeEnvironmentPolicySettings = {
+    configSchema: { permissions: { fileWrite: { allowed: ['ask'], default: 'ask' } } },
+  };
+  const attachedContext = (settings: AttachedCodeEnvironmentPolicySettings) => ({
+    environmentType: 'attached',
+    codeEnvironmentConfigSchema: settings.configSchema,
+    codeEnvironmentSettings: settings.settings,
+  });
+
+  test.each(['ask', 'acceptEdits', 'fullAccess'] as const)(
+    'accepts a remembered %s mode for a turn that has nothing attached, resolving it to ask',
+    (requested) => {
+      const policies = collectAttachedCodeApprovalPolicies([
+        { id: 'terra', codeExecutionContext: { environmentType: 'managed' } },
+      ]);
+      expect(policies).toEqual([]);
+      expect(resolveAttachedCodeApprovalMode(requested, policies)).toBe('ask');
+    },
+  );
+
+  test('still rejects values that are not approval modes and treats an absent mode as none', () => {
+    for (const requested of ['unrestricted', 'FULLACCESS', 1, {}]) {
+      expect(() => resolveAttachedCodeApprovalMode(requested, [])).toThrow('not permitted');
+    }
+    expect(resolveAttachedCodeApprovalMode(undefined, [])).toBeUndefined();
+    expect(resolveAttachedCodeApprovalMode(null, [])).toBeUndefined();
+  });
+
+  test('keeps strict validation once any attached target exists', () => {
+    const unconfigured: AttachedCodeEnvironmentPolicySettings[] = [{}];
+    expect(resolveAttachedCodeApprovalMode('ask', unconfigured)).toBe('ask');
+    expect(() => resolveAttachedCodeApprovalMode('acceptEdits', unconfigured)).toThrow(
+      'not permitted',
+    );
+    expect(() => resolveAttachedCodeApprovalMode('fullAccess', unconfigured)).toThrow(
+      'not permitted',
+    );
+  });
+
+  test('validates against a subagent machine when the parent runs without a workspace', () => {
+    type PolicyAgent = Parameters<typeof collectAttachedCodeApprovalPolicies>[0][number];
+    const parent = (child: PolicyAgent) =>
+      collectAttachedCodeApprovalPolicies([{ id: 'parent', lazySubagentConfigs: [child] }]);
+    const restricted = parent({
+      id: 'child',
+      codeExecutionContext: attachedContext(restrictedSettings),
+    });
+    expect(restricted).toHaveLength(1);
+    expect(() => resolveAttachedCodeApprovalMode('fullAccess', restricted)).toThrow(
+      'not permitted',
+    );
+    const permissive = parent({
+      id: 'child',
+      codeExecutionContext: attachedContext(fullAccessSettings),
+    });
+    expect(resolveAttachedCodeApprovalMode('fullAccess', permissive)).toBe('fullAccess');
+    const routable = parent({
+      id: 'child',
+      codeExecutionContext: { environmentType: 'managed' },
+      codeExecutionChoices: [attachedContext(restrictedSettings)],
+    });
+    expect(() => resolveAttachedCodeApprovalMode('fullAccess', routable)).toThrow('not permitted');
+    const graphMember = collectAttachedCodeApprovalPolicies([
+      {
+        id: 'parent',
+        subagentGraphConfigs: [
+          {
+            memberConfigs: [
+              { id: 'member', codeExecutionContext: attachedContext(restrictedSettings) },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(() => resolveAttachedCodeApprovalMode('fullAccess', graphMember)).toThrow(
+      'not permitted',
+    );
+  });
+
+  test('leaves the approvals-disabled contract unchanged', () => {
+    expect(() => resolveAttachedCodeApprovalMode('fullAccess', [], false)).toThrow('not permitted');
+    expect(
+      resolvePersistedCodeApprovalMode({ requested: 'ask', policies: [], approvalsEnabled: false }),
+    ).toBeUndefined();
+    expect(getCodeApprovalPreservedFields([], false)).toEqual([]);
+  });
+
+  test('accepts an interactive choice only when the attached policies still permit it', () => {
+    expect(
+      resolveInteractiveResumeApprovalMode({
+        requested: 'fullAccess',
+        policies: [fullAccessSettings],
+      }),
+    ).toBe('fullAccess');
+    expect(
+      resolveInteractiveResumeApprovalMode({
+        requested: 'fullAccess',
+        policies: [restrictedSettings],
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveInteractiveResumeApprovalMode({ requested: 'fullAccess', policies: [] }),
+    ).toBeUndefined();
+    expect(
+      resolveInteractiveResumeApprovalMode({
+        requested: 'invalid',
+        policies: [fullAccessSettings],
+      }),
+    ).toBeUndefined();
+  });
+
+  describe('interactive resume of a saved run', () => {
+    let jobs: GenerationJobManagerClass;
+    beforeEach(() => {
+      jobs = new GenerationJobManagerClass();
+      jobs.configure({
+        jobStore: new InMemoryJobStore(),
+        eventTransport: new InMemoryEventTransport(),
+        isRedis: false,
+      });
+      jobs.initialize();
+    });
+    afterEach(async () => jobs.destroy());
+
+    const delivery = {
+      key: 'delivery-1',
+      event: { id: 'event-1', type: 'review.submitted', occurredAt: 1000 },
+    };
+
+    /** Saves a paused job's metadata and reads it back as the resume route does. */
+    const savedRun = async (metadata: Partial<GenerationJobMetadata>) => {
+      await jobs.createJob('conversation', 'owner', 'conversation', {
+        initialMetadata: { endpoint: 'agents', agent_id: 'agent', ...metadata },
+      });
+      const job = await jobs.getJob('conversation');
+      if (!job) throw new Error('job was not saved');
+      return job.metadata;
+    };
+
+    const resume = async (
+      run: GenerationJobMetadata,
+      persist = true,
+    ): Promise<{ mode?: CodeApprovalMode; writes: unknown[][] }> => {
+      const body: { codeApprovalMode?: CodeApprovalMode } = { codeApprovalMode: 'ask' };
+      const setConvoCodeApprovalMode = jest.fn().mockResolvedValue(undefined);
+      await applyInteractiveResumeCodeApproval(
+        {
+          requested: 'fullAccess',
+          body,
+          agents: [
+            {
+              id: 'agent',
+              codeExecutionContext: {
+                environmentType: 'attached',
+                codeEnvironmentConfigSchema: fullAccessSettings.configSchema,
+              },
+            },
+          ],
+          approvalsEnabled: true,
+          run,
+          persist,
+          userId: 'owner',
+          conversationId: 'conversation',
+        },
+        { setConvoCodeApprovalMode, onPersistenceError: jest.fn() },
+      );
+      return { mode: body.codeApprovalMode, writes: setConvoCodeApprovalMode.mock.calls };
+    };
+
+    test('an ordinary interactive run takes the owner choice and saves it', async () => {
+      const run = await savedRun({});
+      expect(isUnattendedRun(run)).toBe(false);
+      await expect(resume(run)).resolves.toEqual({
+        mode: 'fullAccess',
+        writes: [['owner', 'conversation', 'fullAccess']],
+      });
+    });
+
+    test('a temporary interactive run takes the owner choice without saving it', async () => {
+      await expect(resume(await savedRun({}), false)).resolves.toEqual({
+        mode: 'fullAccess',
+        writes: [],
+      });
+    });
+
+    test.each<[string, Partial<GenerationJobMetadata>]>([
+      [
+        'a subscription run without a schedule',
+        { trigger: { subject: { kind: 'subscription', id: 'subscription-1' }, delivery } },
+      ],
+      [
+        'a manual subscription run',
+        {
+          trigger: {
+            subject: { kind: 'subscription', id: 'subscription-1' },
+            delivery: {
+              ...delivery,
+              event: { ...delivery.event, type: MANUAL_SUBSCRIPTION_EVENT },
+            },
+          },
+        },
+      ],
+      ['an API key run', { trigger: { subject: { kind: 'key', id: 'key-1' }, delivery } }],
+      [
+        'a turn reporting background work of a subscription run',
+        {
+          trigger: {
+            subject: { kind: 'subscription', id: 'subscription-1' },
+            delivery,
+            origin: { agentId: 'agent', delivery },
+          },
+        },
+      ],
+      ['a server-made delivery with no subject', { trigger: { delivery } }],
+      [
+        'a scheduled run',
+        {
+          scheduleId: 'schedule-1',
+          scheduledFor: '2026-08-17T12:00:00.000Z',
+          trigger: { subject: { kind: 'schedule', id: 'schedule-1' }, delivery },
+        },
+      ],
+      ['a legacy scheduled run saved before its trigger', { scheduleId: 'schedule-1' }],
+      [
+        'a legacy completion of a scheduled run',
+        {
+          scheduleMCPCompletion: {
+            scheduleId: 'schedule-1',
+            ownerId: 'owner',
+            tenantId: null,
+            agentId: 'agent',
+            invocationMode: 'delegated',
+          },
+        },
+      ],
+      [
+        'an event actor suspension',
+        { agentEventSuspension: { version: 1, suspensionId: 'suspension-1', attempt: 0 } },
+      ],
+      ['an event actor delivery', { agentEventDeliveryKey: 'delivery-1' }],
+      ['an event actor detached completion', { agentEventInvocationKey: 'invocation-1' }],
+    ])('%s keeps the mode it started with', async (_name, metadata) => {
+      const run = await savedRun(metadata);
+      expect(isUnattendedRun(run)).toBe(true);
+      await expect(resume(run)).resolves.toEqual({ mode: 'ask', writes: [] });
+    });
+  });
+
+  describe('persisted mode', () => {
+    const permissive = [fullAccessSettings];
+    const persist = (requested: unknown, policies: AttachedCodeEnvironmentPolicySettings[] = []) =>
+      resolvePersistedCodeApprovalMode({ requested, policies });
+
+    test('records nothing and keeps the stored mode through a turn with nothing attached', () => {
+      for (const requested of ['ask', 'acceptEdits', 'fullAccess', undefined]) {
+        expect(persist(requested)).toBeUndefined();
+      }
+      expect(getCodeApprovalPreservedFields([])).toEqual(['codeApprovalMode']);
+      expect(() => persist('unrestricted')).toThrow('not permitted');
+    });
+
+    test('records exactly the validated mode once a target is attached', () => {
+      expect(persist('acceptEdits', permissive)).toBe('acceptEdits');
+      expect(persist(undefined, permissive)).toBeUndefined();
+      expect(getCodeApprovalPreservedFields(permissive)).toEqual([]);
+      expect(() => persist('fullAccess', [restrictedSettings])).toThrow('not permitted');
+    });
   });
 });

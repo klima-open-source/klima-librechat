@@ -24,12 +24,17 @@
  */
 
 import { logger } from '@librechat/data-schemas';
-import { Tools, Constants } from 'librechat-data-provider';
 import {
   Constants as AgentConstants,
   INTENT_LABEL_MARKER,
   INTENT_DESCRIPTION,
 } from '@librechat/agents';
+import {
+  Tools,
+  Constants,
+  CREATE_AGENT_TOOL_NAME,
+  UPDATE_AGENT_TOOL_NAME,
+} from 'librechat-data-provider';
 import type { LCTool, LCToolRegistry, JsonSchemaType } from '@librechat/agents';
 import type { AgentToolOptions } from 'librechat-data-provider';
 import type { CapabilityToolNames } from './selection';
@@ -61,6 +66,8 @@ export const NATIVE_INTENT_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   EDIT_FILE_TOOL_NAME,
   SET_MEMORY_TOOL_NAME,
   DELETE_MEMORY_TOOL_NAME,
+  CREATE_AGENT_TOOL_NAME,
+  UPDATE_AGENT_TOOL_NAME,
 ]);
 
 /**
@@ -116,16 +123,6 @@ function coerceArgsObject(args: unknown): Record<string, unknown> | undefined {
 export function hasIntentArg(args: unknown): boolean {
   const obj = coerceArgsObject(args);
   return obj != null && INTENT_ARG in obj;
-}
-
-/** Reads the model-authored intent from tool-call args (handles stringified args). */
-export function readIntentArg(args: unknown): string | undefined {
-  const value = coerceArgsObject(args)?.[INTENT_ARG];
-  if (typeof value !== 'string') {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed === '' ? undefined : trimmed;
 }
 
 /**

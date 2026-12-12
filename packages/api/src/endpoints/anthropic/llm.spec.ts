@@ -1,4 +1,5 @@
 import { Providers, getChatModelClass } from '@librechat/agents';
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import {
   AuthKeys,
   AnthropicEffort,
@@ -17,6 +18,13 @@ jest.mock('https-proxy-agent', () => ({
 describe('getLLMConfig', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('keeps a structured-looking string as a literal API key', () => {
+    const key = JSON.stringify({ [AuthKeys.GOOGLE_SERVICE_KEY]: { project_id: 'project' } });
+    const result = getLLMConfig(key, { modelOptions: {} });
+    expect(result.llmConfig.apiKey).toBe(key);
+    expect(result.llmConfig.createClient).toBeUndefined();
   });
 
   it('should create a basic configuration with default values', () => {
@@ -287,19 +295,6 @@ describe('getLLMConfig', () => {
     });
 
     expect(result.llmConfig).toHaveProperty('maxTokens', 2048);
-  });
-
-  it('should handle promptCache setting', () => {
-    const result = getLLMConfig('test-api-key', {
-      modelOptions: {
-        model: 'claude-3-5-sonnet',
-        promptCache: true,
-      },
-    });
-
-    // We're not checking specific header values since that depends on the actual helper function
-    // Just verifying that the promptCache setting is processed
-    expect(result.llmConfig).toBeDefined();
   });
 
   it('should include topK and topP for Claude-3.7 models when thinking is not enabled', () => {
@@ -858,6 +853,28 @@ describe('getLLMConfig', () => {
           // The specific behavior (thinking, topP/topK inclusion) depends on model pattern
         });
       });
+
+      it('refuses a Vertex deployment name that would leave its request path segment', () => {
+        const vertexCredentials = {
+          [AuthKeys.GOOGLE_SERVICE_KEY]: {
+            project_id: 'test-project',
+            client_email: 'test@test-project.iam.gserviceaccount.com',
+            private_key: 'test-private-key',
+          },
+        };
+        const vertexConfig = {
+          region: 'global',
+          models: { 'team-model': { deploymentName: '../../endpoints/5678:rawPredict#' } },
+        };
+        const configFor = (model: string) => () =>
+          getLLMConfig(vertexCredentials, { modelOptions: { model }, vertexConfig });
+
+        expect(configFor('team-model')).toThrow('not a valid model ID');
+        expect(configFor('../../endpoints/5678:rawPredict#')).toThrow('not a valid model ID');
+        expect(configFor('claude-sonnet-4-6@20250929')().llmConfig.model).toBe(
+          'claude-sonnet-4-6@20250929',
+        );
+      });
     });
   });
 
@@ -1198,6 +1215,50 @@ describe('getLLMConfig', () => {
           },
         });
 
+        expect(result.llmConfig).not.toHaveProperty('temperature');
+        expect(result.llmConfig).not.toHaveProperty('topP');
+        expect(result.llmConfig).not.toHaveProperty('topK');
+      });
+
+      it('keeps Mythos 5.2 thinking adaptive when a saved preset disables it', () => {
+        const result = getLLMConfig('test-key', {
+          modelOptions: {
+            model: 'claude-mythos-5-2',
+            thinking: false,
+            temperature: 0.7,
+            topP: 0.9,
+            topK: 40,
+          },
+        });
+
+        expect(result.llmConfig.thinking).toMatchObject({
+          type: 'adaptive',
+          display: 'summarized',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        });
+        expect(result.llmConfig.maxTokens).toBe(128000);
+        expect(result.llmConfig).not.toHaveProperty('temperature');
+        expect(result.llmConfig).not.toHaveProperty('topP');
+        expect(result.llmConfig).not.toHaveProperty('topK');
+      });
+
+      it('keeps Fable 5.2 thinking adaptive when a saved preset disables it', () => {
+        const result = getLLMConfig('test-key', {
+          modelOptions: {
+            model: 'claude-fable-5-2',
+            thinking: false,
+            temperature: 0.7,
+            topP: 0.9,
+            topK: 40,
+          },
+        });
+
+        expect(result.llmConfig.thinking).toMatchObject({
+          type: 'adaptive',
+          display: 'summarized',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        });
+        expect(result.llmConfig.maxTokens).toBe(128000);
         expect(result.llmConfig).not.toHaveProperty('temperature');
         expect(result.llmConfig).not.toHaveProperty('topP');
         expect(result.llmConfig).not.toHaveProperty('topK');
@@ -2512,5 +2573,52 @@ describe('getLLMConfig', () => {
 
       expect(result.llmConfig).not.toHaveProperty('clientOptions');
     });
+  });
+});
+
+describe('assistant prefill', () => {
+  const sendAndCaptureMessages = async (model: string) => {
+    const { llmConfig } = getLLMConfig('test-key', { modelOptions: { model, thinking: false } });
+    const bodies: Array<{ messages: Array<{ role: string }> }> = [];
+    const fetch = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(
+        JSON.stringify({
+          id: 'msg_test',
+          type: 'message',
+          role: 'assistant',
+          model,
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const Anthropic = getChatModelClass(Providers.ANTHROPIC);
+    const llm = new Anthropic({
+      ...llmConfig,
+      streaming: false,
+      maxTokens: 1024,
+      clientOptions: { ...llmConfig.clientOptions, fetch },
+    });
+    await llm.invoke([new HumanMessage('Hello'), new AIMessage('Sure,')]);
+    return bodies[0].messages.map((message) => message.role);
+  };
+
+  it.each([
+    'claude-haiku-5-5',
+    'claude-sonnet-5-5',
+    'claude-opus-5-5',
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-2',
+  ])('drops the trailing assistant turn for %s', async (model) => {
+    expect(await sendAndCaptureMessages(model)).toEqual(['user']);
+  });
+
+  it('keeps the trailing assistant turn for claude-haiku-4-5', async () => {
+    expect(await sendAndCaptureMessages('claude-haiku-4-5')).toEqual(['user', 'assistant']);
   });
 });

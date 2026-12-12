@@ -10,11 +10,12 @@ export default function SendIcon({
 }): JSX.Element {
   return (
     <svg
+      data-icon-motion="custom-send"
       width={size}
       height={size}
       viewBox={'0 0 24 24'}
       fill="none"
-      className={cn('text-text-on-accent', className)}
+      className={cn('text-text-inverted', className)}
       aria-hidden="true"
     >
       <path

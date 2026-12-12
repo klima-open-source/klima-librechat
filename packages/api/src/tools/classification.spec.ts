@@ -12,6 +12,8 @@ import {
   getServerNameFromTool,
   agentHasDeferredTools,
 } from './classification';
+import { bindToolApproval, getToolApprovalAuthKind } from './approval';
+import { extractMCPToolDefinition } from './classification';
 
 describe('classification.ts', () => {
   describe('getServerNameFromTool', () => {
@@ -518,6 +520,59 @@ describe('classification.ts', () => {
       expect(Array.isArray(params?.properties?.mcp_server?.oneOf)).toBe(true);
     });
 
+    type PTCParams = {
+      properties?: Record<string, { uniqueItems?: boolean; type?: string }>;
+    };
+
+    const classifyWithPTC = (provider: Providers, definitionsOnly: boolean) =>
+      buildToolClassification({
+        loadedTools: [createMCPTool('tool1')],
+        userId: 'user1',
+        agentId: 'agent1',
+        agentToolOptions: { tool1: { allowed_callers: ['code_execution'] } },
+        programmaticToolsEnabled: true,
+        codeExecutionEnabled: true,
+        definitionsOnly,
+        provider,
+      });
+
+    const getPTCDefinitionParams = (
+      result: Awaited<ReturnType<typeof buildToolClassification>>,
+    ): PTCParams | undefined =>
+      result.toolDefinitions.find((d) => d.name === 'run_tools_with_bash')?.parameters as
+        | PTCParams
+        | undefined;
+
+    /* `tool_manifest` declares `uniqueItems`, which Gemini/Vertex rejects with a 400. */
+    it('should sanitize the PTC definition schema for Google providers', async () => {
+      const result = await classifyWithPTC(Providers.GOOGLE, true);
+
+      const manifest = getPTCDefinitionParams(result)?.properties?.tool_manifest;
+      expect(manifest?.type).toBe('array');
+      expect(manifest?.uniqueItems).toBeUndefined();
+    });
+
+    it('should sanitize the PTC instance schema for Vertex AI without mutating the shared schema', async () => {
+      const vertex = await classifyWithPTC(Providers.VERTEXAI, false);
+
+      const ptcTool = vertex.additionalTools.find((t) => t.name === 'run_tools_with_bash');
+      const schema = (ptcTool as unknown as { schema: PTCParams }).schema;
+      expect(schema.properties?.tool_manifest?.uniqueItems).toBeUndefined();
+      expect(
+        getPTCDefinitionParams(vertex)?.properties?.tool_manifest?.uniqueItems,
+      ).toBeUndefined();
+
+      /* A later non-Google agent still gets the SDK's original schema. */
+      const openAI = await classifyWithPTC(Providers.OPENAI, false);
+      expect(getPTCDefinitionParams(openAI)?.properties?.tool_manifest?.uniqueItems).toBe(true);
+    });
+
+    it('should keep the original PTC schema for non-Google providers', async () => {
+      const result = await classifyWithPTC(Providers.OPENAI, true);
+
+      expect(getPTCDefinitionParams(result)?.properties?.tool_manifest?.uniqueItems).toBe(true);
+    });
+
     it('should add PTC definition when definitionsOnly=true and capabilities allow programmatic tools', async () => {
       const loadedTools: GenericTool[] = [createMCPTool('tool1')];
 
@@ -637,6 +692,9 @@ describe('classification.ts', () => {
               environmentType: 'attached',
               environmentId: 'attached',
               bridgeWorkerId: workerId,
+              codeEnvironmentConfigSchema: {
+                limits: { defaultCommandTimeoutMs: 60_000, maxCommandTimeoutMs: 80_000 },
+              },
               ...(selected
                 ? {
                     codeWorkspace: {
@@ -670,6 +728,26 @@ describe('classification.ts', () => {
               result.toolDefinitions.find((tool) => tool.name === 'run_tools_with_bash')
                 ?.description,
             ).toContain('selected persistent workspace');
+            const definition = result.toolDefinitions.find(
+              (tool) => tool.name === 'run_tools_with_bash',
+            );
+            expect(definition?.parameters).toMatchObject({
+              properties: {
+                code: { description: expect.stringContaining('ATTACHED WORKSPACE EXECUTION') },
+                timeout: {
+                  default: 60_000,
+                  description: expect.stringContaining('Configured cap: 80000 milliseconds'),
+                },
+              },
+            });
+            expect(definition?.parameters?.properties?.code?.description).toContain(
+              '${LIBRECHAT_CODE_DATA_DIR:-/mnt/data}',
+            );
+            if (!definitionsOnly) {
+              expect(
+                result.additionalTools.find((tool) => tool.name === 'run_tools_with_bash')?.schema,
+              ).toEqual(definition?.parameters);
+            }
           } else expect(fetchSpy).not.toHaveBeenCalled();
         } finally {
           fetchSpy.mockRestore();
@@ -754,3 +832,36 @@ describe('classification.ts', () => {
     });
   });
 });
+
+test.each(['oauth', 'other'] as const)(
+  'classification and both registries preserve private %s auth provenance',
+  async (kind) => {
+    const tool = bindToolApproval(
+      {
+        name: 'query_mcp_db',
+        mcp: true,
+        mcpRawServerName: 'db',
+        mcpJsonSchema: { type: 'object' as const },
+      },
+      'source',
+      undefined,
+      undefined,
+      undefined,
+      kind,
+    );
+    const definition = extractMCPToolDefinition(tool);
+    expect(getToolApprovalAuthKind(definition)).toBe(kind);
+    const configured = buildToolRegistryFromAgentOptions([definition], {
+      query_mcp_db: { approval_mode: 'always' },
+    });
+    expect(getToolApprovalAuthKind(configured.get('query_mcp_db')!)).toBe(kind);
+    const plain = await buildToolClassification({
+      userId: 'user-a',
+      agentId: 'agent-a',
+      loadedTools: [tool as unknown as GenericTool],
+      definitionsOnly: true,
+      deferredToolsEnabled: false,
+    });
+    expect(getToolApprovalAuthKind(plain.toolRegistry!.get('query_mcp_db')!)).toBe(kind);
+  },
+);

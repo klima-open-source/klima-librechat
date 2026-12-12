@@ -1,14 +1,7 @@
 import { useCallback } from 'react';
+import { InfoHoverCard, Switch } from '@librechat/client';
 import { useFormContext, useWatch } from 'react-hook-form';
 import { normalizeActionToolName } from 'librechat-data-provider';
-import {
-  Switch,
-  HoverCard,
-  HoverCardPortal,
-  HoverCardContent,
-  HoverCardTrigger,
-  CircleHelpIcon,
-} from '@librechat/client';
 import type { TranslationKeys } from '~/hooks/useLocalize';
 import type { AgentForm } from '~/common';
 import { useAgentCapabilities, useGetAgentsConfig, useLocalize } from '~/hooks';
@@ -61,30 +54,19 @@ export default function Background({ toolIds, switchId, labelKey, infoKey }: Pro
   }
 
   return (
-    <HoverCard openDelay={50}>
-      <div className="flex items-center justify-between">
-        <div className="flex items-center space-x-2">
-          <div className="text-sm">{localize(labelKey)}</div>
-          <HoverCardTrigger>
-            <CircleHelpIcon className="h-4 w-4 text-text-tertiary" />
-          </HoverCardTrigger>
-        </div>
-        <HoverCardPortal>
-          <HoverCardContent side={ESide.Top} className="w-80">
-            <div className="space-y-2">
-              <p className="text-sm text-text-secondary">{localize(infoKey)}</p>
-            </div>
-          </HoverCardContent>
-        </HoverCardPortal>
-        <Switch
-          id={switchId}
-          checked={enabled}
-          onCheckedChange={handleChange}
-          className="ml-4"
-          data-testid={switchId}
-          aria-label={localize(labelKey)}
-        />
+    <div className="flex items-center justify-between">
+      <div className="flex items-center space-x-2">
+        <div className="text-sm">{localize(labelKey)}</div>
+        <InfoHoverCard side={ESide.Top} text={localize(infoKey)} />
       </div>
-    </HoverCard>
+      <Switch
+        id={switchId}
+        checked={enabled}
+        onCheckedChange={handleChange}
+        className="ms-4"
+        data-testid={switchId}
+        aria-label={localize(labelKey)}
+      />
+    </div>
   );
 }

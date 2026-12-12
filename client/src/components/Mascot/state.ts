@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { atom, useSetAtom } from 'jotai';
 import { ContentTypes } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
@@ -16,7 +17,10 @@ let nextRequestId = 0;
 
 export function useReact() {
   const setReaction = useSetAtom(reactionAtom);
-  return (steps: ExpressionStep[]) => setReaction({ id: ++nextRequestId, steps });
+  return useCallback(
+    (steps: ExpressionStep[]) => setReaction({ id: ++nextRequestId, steps }),
+    [setReaction],
+  );
 }
 
 /** True while the pointer rests on a conversation starter: the dog tilts its head. */

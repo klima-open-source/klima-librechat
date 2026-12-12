@@ -1,24 +1,32 @@
 import { useState, memo, useRef } from 'react';
+import { useSetAtom } from 'jotai';
 import { useSetRecoilState } from 'recoil';
 import * as Menu from '@ariakit/react/menu';
-import { useTranslation } from 'react-i18next';
-import { GearIcon, DropdownMenuSeparator, Avatar } from '@librechat/client';
+import { useNavigate } from 'react-router-dom';
+import { GearIcon, Avatar, Skeleton, TooltipAnchor, useMenuEscape } from '@librechat/client';
 import {
   Archive,
   ChevronRight,
   CircleHelp,
+  Files,
   Keyboard,
   LifeBuoy,
   LogOut,
   Scale,
   ShieldCheck,
+  Plug,
 } from 'lucide-react';
 import { ArchivedChatsModal } from '~/components/Nav/SettingsTabs/General/ArchivedChatsModal';
-import { useGetStartupConfig, useGetUserBalance } from '~/data-provider';
-import { formatCreditsAsCurrency, openInNewTab } from '~/utils';
+import { filesDialogTriggerAtom, showFilesDialogAtom } from '~/store/filesDialog';
+import useDirection, { inlineSide } from '~/hooks/Nav/useDirection';
+import SidebarIcon from '~/components/UnifiedSidebar/icons/Icon';
+import { useEventSetupAccess } from '~/data-provider/Events';
+import { ACTIVITY_PATH } from '~/components/Workspace/paths';
+import { useGetStartupConfig } from '~/data-provider';
 import { useAuthContext } from '~/hooks/AuthContext';
+import { openInNewTab, policyUrls } from '~/utils';
+import { settingsOpenAtom } from './Settings';
 import { useLocalize } from '~/hooks';
-import Settings from './Settings';
 import store from '~/store';
 
 function HelpSubmenu({
@@ -37,23 +45,28 @@ function HelpSubmenu({
   const hasTos = !!termsOfServiceURL;
   const hasPrivacy = !!privacyPolicyURL;
   const showLegalDivider = (hasHelpFaq || true) && (hasTos || hasPrivacy);
+  const submenuSide = inlineSide(useDirection(), 'end');
+  const submenu = Menu.useMenuStore({ placement: `${submenuSide}-start` });
+  const handleEscape = useMenuEscape(submenu);
 
   return (
-    <Menu.MenuProvider placement="right-start">
+    <Menu.MenuProvider store={submenu}>
       <Menu.MenuItem
         hideOnClick={false}
         render={
           <Menu.MenuButton className="select-item flex w-full cursor-pointer items-center gap-2 text-sm" />
         }
       >
-        <CircleHelp className="icon-md" aria-hidden="true" />
-        <span className="flex-1 text-left">{localize('com_nav_help')}</span>
-        <ChevronRight className="h-4 w-4 text-text-secondary" aria-hidden="true" />
+        <SidebarIcon icon={CircleHelp} className="icon-md" />
+        <span className="flex-1 text-start">{localize('com_nav_help')}</span>
+        <ChevronRight className="text-text-secondary h-4 w-4 rtl:-scale-x-100" aria-hidden="true" />
       </Menu.MenuItem>
       <Menu.Menu
+        data-icon-motion-scope="account-menu"
         portal
         gutter={12}
-        className="account-settings-popover popover-ui popover-from-left z-[126] w-[244px] rounded-lg"
+        hideOnEscape={handleEscape}
+        className="popover-ui popover-from-left z-[126] w-[min(15.25rem,90vw)]"
       >
         {hasHelpFaq && (
           <Menu.MenuItem
@@ -65,10 +78,12 @@ function HelpSubmenu({
           </Menu.MenuItem>
         )}
         <Menu.MenuItem onClick={onShowShortcuts} className="select-item text-sm">
-          <Keyboard className="icon-md" aria-hidden="true" />
+          <SidebarIcon icon={Keyboard} className="icon-md" />
           {localize('com_shortcut_keyboard_shortcuts')}
         </Menu.MenuItem>
-        {showLegalDivider && (hasTos || hasPrivacy) && <DropdownMenuSeparator />}
+        {showLegalDivider && (hasTos || hasPrivacy) && (
+          <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
+        )}
         {hasTos && (
           <Menu.MenuItem
             onClick={() => openInNewTab(termsOfServiceURL)}
@@ -83,7 +98,7 @@ function HelpSubmenu({
             onClick={() => openInNewTab(privacyPolicyURL)}
             className="select-item text-sm"
           >
-            <ShieldCheck className="icon-md" aria-hidden="true" />
+            <SidebarIcon icon={ShieldCheck} className="icon-md" />
             {localize('com_ui_privacy_policy')}
           </Menu.MenuItem>
         )}
@@ -94,76 +109,141 @@ function HelpSubmenu({
 
 function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
   const localize = useLocalize();
-  const { i18n } = useTranslation();
-  const { user, isAuthenticated, logout } = useAuthContext();
+  const { user, logout } = useAuthContext();
   const { data: startupConfig } = useGetStartupConfig();
-  const balanceQuery = useGetUserBalance({
-    enabled: !!isAuthenticated && startupConfig?.balance?.enabled,
-  });
-  const [showSettings, setShowSettings] = useState(false);
+  const { privacyPolicyUrl, termsOfServiceUrl } = policyUrls(startupConfig);
+  const setShowSettings = useSetAtom(settingsOpenAtom);
+  const setShowFiles = useSetAtom(showFilesDialogAtom);
+  const setFilesDialogTrigger = useSetAtom(filesDialogTriggerAtom);
   const setShowShortcutsDialog = useSetRecoilState(store.showShortcutsDialog);
   const [showArchived, setShowArchived] = useState(false);
+  /** Asked once the menu has opened, and only where the deployment has events on. */
+  const [opened, setOpened] = useState(false);
+  const navigate = useNavigate();
+  const eventsEnabled =
+    startupConfig?.agentEventsEnabled === true &&
+    startupConfig.automationsUnavailable !== 'clustered';
+  const events = useEventSetupAccess(opened && eventsEnabled);
+  const setsUpEvents =
+    eventsEnabled &&
+    (events.data?.read === true || events.data?.manage === true || events.data?.use === true);
   const accountSettingsButtonRef = useRef<HTMLButtonElement>(null);
+  /** The collapsed rail opens the menu beside it, toward the content. */
+  const railSide = inlineSide(useDirection(), 'end');
+  const loadingEvents = events.isInitialLoading;
+  const trimmedEmail = user?.email?.trim();
+  const accountName = user?.name?.trim() || user?.username?.trim() || localize('com_nav_user');
+  const accountEmail = trimmedEmail || localize('com_nav_user');
+  const menu = Menu.useMenuStore({
+    placement: collapsed ? `${railSide}-end` : 'top-start',
+    setOpen: (open) => open && setOpened(true),
+  });
+  const handleEscape = useMenuEscape(menu);
 
   return (
-    <Menu.MenuProvider placement={collapsed ? 'right-end' : undefined}>
-      <Menu.MenuButton
-        ref={accountSettingsButtonRef}
-        aria-label={localize('com_nav_account_settings')}
-        data-testid="nav-user"
-        className={
-          collapsed
-            ? 'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-surface-active-alt aria-[expanded=true]:bg-surface-active-alt'
-            : 'mt-text-sm flex h-auto w-full items-center gap-2 rounded-xl p-2 text-sm transition-all duration-200 ease-in-out hover:bg-surface-active-alt aria-[expanded=true]:bg-surface-active-alt'
-        }
-      >
-        <div
-          className={collapsed ? 'size-7 flex-shrink-0' : '-ml-0.9 -mt-0.8 h-8 w-8 flex-shrink-0'}
-        >
-          <div className="relative flex">
-            <Avatar user={user} size={collapsed ? 28 : 32} />
-          </div>
-        </div>
-        {!collapsed && (
-          <div
-            className="mt-2 grow overflow-hidden text-ellipsis whitespace-nowrap text-left text-text-primary"
-            style={{ marginTop: '0', marginLeft: '0' }}
+    <Menu.MenuProvider store={menu}>
+      <TooltipAnchor
+        description={localize('com_nav_account_settings')}
+        side="right"
+        /* Expanded, the button draws the account name itself. */
+        enabled={collapsed}
+        render={
+          <Menu.MenuButton
+            ref={accountSettingsButtonRef}
+            aria-label={localize('com_nav_account_settings')}
+            data-testid="nav-user"
+            className="hover:bg-surface-nav-hover aria-[expanded=true]:bg-surface-nav-selected duration-theme-fast relative flex h-9 w-9 items-center rounded-lg ps-1 transition-colors ease-out motion-reduce:transition-none"
           >
-            {user?.name ?? user?.username ?? localize('com_nav_user')}
-          </div>
-        )}
-      </Menu.MenuButton>
+            <div className="size-7 shrink-0">
+              <div className="relative flex">
+                <Avatar user={user} size={28} />
+              </div>
+            </div>
+            {/* Always mounted: the rail fades and slides the name with its other labels. */}
+            <span
+              data-sidebar-navigation-label=""
+              data-sidebar-label-fill=""
+              aria-hidden={collapsed}
+              dir="auto"
+              className="text-text-primary text-sm ltr:text-left rtl:text-right"
+            >
+              <span className="block truncate">{accountName}</span>
+            </span>
+          </Menu.MenuButton>
+        }
+      />
       <Menu.Menu
+        data-icon-motion-scope="account-menu"
         portal
-        className="account-settings-popover popover-ui z-[125] w-[305px] rounded-lg md:w-[244px]"
+        hideOnEscape={handleEscape}
+        className="popover-ui z-[125] w-[min(19.0625rem,90vw)] md:w-[min(15.25rem,90vw)]"
         style={{
-          transformOrigin: collapsed ? 'left bottom' : 'bottom',
-          translate: collapsed ? '4px 0' : '0 -4px',
+          transformOrigin: collapsed
+            ? `${railSide === 'right' ? 'left' : 'right'} bottom`
+            : 'bottom',
+          translate: collapsed ? `${railSide === 'right' ? 4 : -4}px 0` : '0 -4px',
         }}
       >
-        <div className="text-token-text-secondary ml-3 mr-2 py-2 text-sm" role="note">
-          {user?.email ?? localize('com_nav_user')}
-        </div>
-        <DropdownMenuSeparator />
-        {startupConfig?.balance?.enabled === true && balanceQuery.data != null && (
-          <>
-            <div className="text-token-text-secondary ml-3 mr-2 py-2 text-sm" role="note">
-              {localize('com_nav_balance')}:{' '}
-              {formatCreditsAsCurrency(balanceQuery.data.tokenCredits, i18n.resolvedLanguage)}
+        <TooltipAnchor
+          description={accountEmail}
+          side="top"
+          focusable={false}
+          render={
+            <div
+              dir={trimmedEmail ? 'ltr' : undefined}
+              className="text-text-secondary ms-3 me-2 min-w-0 cursor-default truncate py-2 text-sm rtl:text-right"
+              role="note"
+            >
+              {accountEmail}
             </div>
-            <DropdownMenuSeparator />
-          </>
-        )}
+          }
+        />
+        <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
         <HelpSubmenu
           helpAndFaqURL={startupConfig?.helpAndFaqURL}
-          termsOfServiceURL={startupConfig?.interface?.termsOfService?.externalUrl}
-          privacyPolicyURL={startupConfig?.interface?.privacyPolicy?.externalUrl}
+          termsOfServiceURL={termsOfServiceUrl}
+          privacyPolicyURL={privacyPolicyUrl}
           onShowShortcuts={() => setShowShortcutsDialog(true)}
         />
         <Menu.MenuItem onClick={() => setShowArchived(true)} className="select-item text-sm">
-          <Archive className="icon-md" aria-hidden="true" />
+          <SidebarIcon icon={Archive} className="icon-md" />
           {localize('com_nav_archived_chats')}
         </Menu.MenuItem>
+
+        <Menu.MenuItem
+          onClick={() => {
+            /** The menu is gone by the time the dialog captures focus, so the
+             *  account button has to be named here or focus returns to the
+             *  document body when the dialog closes. */
+            setFilesDialogTrigger(accountSettingsButtonRef);
+            setShowFiles(true);
+          }}
+          className="select-item text-sm"
+          data-testid="nav-files"
+        >
+          <Files className="icon-md" aria-hidden="true" />
+          {localize('com_nav_my_files')}
+        </Menu.MenuItem>
+        {setsUpEvents && (
+          <Menu.MenuItem
+            onClick={() => navigate(ACTIVITY_PATH)}
+            className="select-item text-sm"
+            data-testid="nav-event-connections"
+          >
+            <Plug className="icon-md" aria-hidden="true" />
+            {localize('com_nav_event_connections')}
+          </Menu.MenuItem>
+        )}
+        {!setsUpEvents && loadingEvents && (
+          <div
+            aria-hidden="true"
+            data-testid="nav-event-connections-loading"
+            className="select-item pointer-events-none cursor-default text-sm"
+          >
+            <Skeleton className="icon-md shrink-0 rounded" />
+            <Skeleton className="h-5 w-24 rounded" />
+          </div>
+        )}
         <Menu.MenuItem
           onClick={() => setShowSettings(true)}
           className="select-item text-sm"
@@ -172,7 +252,7 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
           <GearIcon className="icon-md" aria-hidden="true" />
           {localize('com_nav_settings')}
         </Menu.MenuItem>
-        <DropdownMenuSeparator />
+        <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
         <Menu.MenuItem onClick={() => logout()} className="select-item text-sm">
           <LogOut className="icon-md" aria-hidden="true" />
           {localize('com_nav_log_out')}
@@ -185,7 +265,6 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
           triggerRef={accountSettingsButtonRef}
         />
       )}
-      {showSettings && <Settings open={showSettings} onOpenChange={setShowSettings} />}
     </Menu.MenuProvider>
   );
 }

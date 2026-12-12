@@ -8,8 +8,7 @@ import { BaseRegistryCache } from './BaseRegistryCache';
 /**
  * Redis-backed MCP server configs cache that stores all entries under a single aggregate key.
  *
- * Unlike {@link ServerConfigsCacheRedis} which uses SCAN + batch-GET for `getAll()`, this
- * implementation stores the entire config map as a single JSON value in Redis. This makes
+ * This implementation stores the entire config map as a single JSON value in Redis. This makes
  * `getAll()` a single O(1) GET regardless of keyspace size, eliminating the 60s+ stalls
  * caused by SCAN under concurrent load in large deployments (see GitHub #11624, #12408).
  *
@@ -32,7 +31,7 @@ ${PRESERVE_EMPTY_ARRAYS_LUA}
 local operation = ARGV[1]
 local serverName = ARGV[2]
 local encoded = redis.call('GET', KEYS[1])
-local sentinel = emptyArraySentinel(encoded, ARGV[3])
+local sentinel = emptyArraySentinel(encoded, ARGV[3], serverName)
 local envelope
 if encoded then
   envelope = cjson.decode(protectEmptyArrays(encoded, sentinel))

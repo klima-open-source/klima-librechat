@@ -9,7 +9,14 @@ const emptyInputs: BuildCatalogInputs = {
   mcpServersMap: new Map(),
   skills: [],
   actions: [],
-  permissions: { mcp: true, skills: true, webSearch: true, runCode: true, fileSearch: true },
+  permissions: {
+    mcp: true,
+    skills: true,
+    webSearch: true,
+    runCode: true,
+    fileSearch: true,
+    agentBuilder: true,
+  },
 };
 
 const toolInputs: BuildCatalogInputs = {
@@ -23,8 +30,8 @@ const askInputs: BuildCatalogInputs = {
 };
 
 describe('buildCatalog', () => {
-  test('returns empty when nothing is enabled', () => {
-    expect(buildCatalog(emptyInputs)).toEqual([]);
+  test('offers handoffs without the subagents capability', () => {
+    expect(buildCatalog(emptyInputs).map((item) => item.id)).toEqual(['handoffs']);
   });
 
   test('emits built-in items only for capabilities the admin enabled', () => {
@@ -35,9 +42,19 @@ describe('buildCatalog', () => {
       },
     });
     expect(items.filter((i) => i.kind === 'builtin').map((i) => i.id)).toEqual([
+      'handoffs',
       AgentCapabilities.execute_code,
       AgentCapabilities.web_search,
     ]);
+  });
+
+  test('offers two separate native tools when subagents are enabled', () => {
+    const items = buildCatalog({
+      ...emptyInputs,
+      agentsConfig: { capabilities: [AgentCapabilities.subagents] },
+    });
+    expect(items.map((item) => item.id)).toEqual(['subagents', 'handoffs']);
+    expect(items.map((item) => item.kind)).toEqual(['builtin', 'builtin']);
   });
 
   test('emits the memory builtin only when showMemory is set', () => {
@@ -86,6 +103,30 @@ describe('buildCatalog', () => {
     ).toBeUndefined();
   });
 
+  test.each([
+    { capability: true, create: true, shown: true },
+    { capability: true, create: false, shown: false },
+    { capability: false, create: true, shown: false },
+    { capability: false, create: false, shown: false },
+  ])(
+    'agent_builder card: capability $capability, agents CREATE $create -> shown $shown',
+    ({ capability, create, shown }) => {
+      const item = buildCatalog({
+        ...emptyInputs,
+        agentsConfig: { capabilities: capability ? [AgentCapabilities.agent_builder] : [] },
+        permissions: { ...emptyInputs.permissions, agentBuilder: create },
+      }).find((i) => i.kind === 'builtin' && i.id === AgentCapabilities.agent_builder);
+      expect(item != null).toBe(shown);
+      if (shown) {
+        expect(item).toMatchObject({
+          name: 'com_ui_agent_builder',
+          description: 'com_agents_agent_builder_info',
+          iconKey: 'agent_builder',
+        });
+      }
+    },
+  );
+
   test('hides MCP items when the user lacks MCP permission', () => {
     const map = new Map();
     map.set('srv', { serverName: 'srv', isConfigured: true, tools: [] });
@@ -111,6 +152,26 @@ describe('buildCatalog', () => {
       expect(mcp.toolCount).toBe(3);
       expect(mcp.id).toBe('everything');
     }
+  });
+
+  test('names MCP items by their resolved title while keeping the key as id', () => {
+    const map = new Map();
+    map.set('gh-tools-v2', {
+      serverName: 'gh-tools-v2',
+      isConfigured: true,
+      tools: [],
+      metadata: { name: 'GitHub', pluginKey: 'gh-tools-v2' },
+    });
+    const mcp = buildCatalog({ ...emptyInputs, mcpServersMap: map }).find((i) => i.kind === 'mcp');
+    expect(mcp?.name).toBe('GitHub');
+    expect(mcp?.id).toBe('gh-tools-v2');
+  });
+
+  test('falls back to the server key when an MCP server has no metadata', () => {
+    const map = new Map();
+    map.set('everything', { serverName: 'everything', isConfigured: true, tools: [] });
+    const mcp = buildCatalog({ ...emptyInputs, mcpServersMap: map }).find((i) => i.kind === 'mcp');
+    expect(mcp?.name).toBe('everything');
   });
 
   test('excludes consume-only MCP servers from the catalog', () => {
@@ -203,7 +264,9 @@ describe('buildCatalog', () => {
       agentsConfig: { capabilities: [AgentCapabilities.web_search] },
       builtinAuthMap: new Map([[AgentCapabilities.web_search, true]]),
     });
-    const builtin = items.find((i) => i.kind === 'builtin');
+    const builtin = items.find(
+      (i) => i.kind === 'builtin' && i.id === AgentCapabilities.web_search,
+    );
     expect(builtin?.status).toBe('needs_setup');
   });
 
@@ -297,6 +360,25 @@ describe('buildCatalog', () => {
         makeAction({ action_id: 'a1', metadata: { domain: 'd' }, settings: { paths: {} } }),
       ],
     });
-    expect(items.map((i) => i.kind)).toEqual(['builtin', 'mcp', 'tool', 'skill', 'action']);
+    expect(items.map((i) => i.kind)).toEqual([
+      'builtin',
+      'builtin',
+      'mcp',
+      'tool',
+      'skill',
+      'action',
+    ]);
   });
+});
+
+test('offers graph teams only under their own capability', () => {
+  const items = buildCatalog({
+    ...emptyInputs,
+    agentsConfig: { capabilities: [AgentCapabilities.subagent_graphs] },
+  });
+  expect(items.some((item) => item.id === AgentCapabilities.subagent_graphs)).toBe(true);
+  expect(items.some((item) => item.id === AgentCapabilities.subagents)).toBe(false);
+  expect(
+    buildCatalog(emptyInputs).some((item) => item.id === AgentCapabilities.subagent_graphs),
+  ).toBe(false);
 });

@@ -26,6 +26,19 @@ export enum EToolResources {
   ocr = 'ocr',
 }
 
+/** Resources supported by agent file uploads and resource deletion. */
+const agentToolResources = new Set<string>([
+  EToolResources.execute_code,
+  EToolResources.file_search,
+  EToolResources.image_edit,
+  EToolResources.context,
+  EToolResources.ocr,
+]);
+
+export function isAgentToolResourceKey(value: unknown): value is EToolResources {
+  return typeof value === 'string' && agentToolResources.has(value);
+}
+
 export type Tool = {
   [type: string]: Tools;
 };
@@ -42,46 +55,72 @@ export type FunctionTool = {
 };
 
 /**
- * A set of resources that are used by the assistant's tools. The resources are
- * specific to the type of tool. For example, the `code_interpreter` tool requires
- * a list of file IDs, while the `file_search` tool requires a list of vector store
- * IDs.
- */
-export interface ToolResources {
-  code_interpreter?: CodeInterpreterResource;
-  file_search?: FileSearchResource;
-}
-export interface CodeInterpreterResource {
-  /**
-   * A list of [file](https://platform.openai.com/docs/api-reference/files) IDs made
-   * available to the `code_interpreter`` tool. There can be a maximum of 20 files
-   * associated with the tool.
-   */
-  file_ids?: Array<string>;
-}
-
-export interface FileSearchResource {
-  /**
-   * The ID of the
-   * [vector store](https://platform.openai.com/docs/api-reference/vector-stores/object)
-   * attached to this assistant. There can be a maximum of 1 vector store attached to
-   * the assistant.
-   */
-  vector_store_ids?: Array<string>;
-}
-
-/**
  * Specifies who can invoke a tool.
  * - 'direct': LLM can call directly
  * - 'code_execution': Only callable via programmatic tool calling (PTC)
  */
 export type AllowedCaller = 'direct' | 'code_execution';
 
+export const AGENT_TOOL_APPROVAL_MODES = ['ask', 'allow', 'chat', 'always'] as const;
+export type AgentToolApprovalMode = (typeof AGENT_TOOL_APPROVAL_MODES)[number];
+
+export type ToolApprovalAuthKind = 'oauth' | 'other';
+
+export interface ToolApprovalGrantBinding {
+  instanceName: string;
+  /** SDK child execution identity; never part of remembered consent scope. */
+  executionScope?: string;
+  serverName?: string;
+  /** Effective MCP authentication path; server-owned. Unset retains legacy OAuth checks. */
+  authKind?: ToolApprovalAuthKind;
+  /** Server-only OAuth authorization generation, not renewable token bytes. */
+  oauthEpoch?: string | null;
+  agentId: string;
+  toolName: string;
+  binding: string;
+  scope: 'once' | 'chat' | 'always';
+  revocation?: string;
+  /** Existing consent at review capture; server-only compare-and-set witness. */
+  consentBinding?: string | null;
+  canRemember?: boolean;
+  unavailable?: 'connection' | 'disabled' | 'storage' | 'background';
+}
+
+export interface ToolApprovalGrantScope {
+  userId: string;
+  tenantId?: string;
+  conversationId: string;
+}
+
+export interface ToolApprovalGrantStorage {
+  getToolApprovalGrants: (
+    scope: ToolApprovalGrantScope,
+    bindings: readonly ToolApprovalGrantBinding[],
+  ) => Promise<
+    Array<{
+      binding: string;
+      approved: boolean;
+      revocation?: string;
+      oauthEpoch?: string | null;
+      consentBinding?: string | null;
+    }>
+  >;
+  rememberToolApprovalGrants: (
+    scope: ToolApprovalGrantScope,
+    grants: readonly ToolApprovalGrantBinding[],
+  ) => Promise<void>;
+  resetToolApprovalGrants: (userId: string, agentId: string, toolName?: string) => Promise<void>;
+}
+
 /**
  * Per-tool configuration options stored at the agent level.
  * Keyed by tool_id (e.g., "search_mcp_github").
  */
 export type ToolOptions = {
+  /** Unset inherits the administrator policy. */
+  approval_mode?: AgentToolApprovalMode;
+  /** Changing a mode invalidates previously remembered approvals. */
+  approval_revision?: string;
   /**
    * If true, the tool uses deferred loading (discoverable via tool search).
    * @default false

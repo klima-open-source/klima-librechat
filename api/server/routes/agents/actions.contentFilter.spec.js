@@ -34,6 +34,9 @@ jest.mock('~/models', () => ({
 jest.mock('~/server/middleware', () => ({
   canAccessAgentResource: jest.fn(() => (_req, _res, next) => next()),
 }));
+jest.mock('~/server/services/Config', () => ({
+  getAppConfig: jest.fn(),
+}));
 
 const router = require('./actions');
 const db = require('~/models');
@@ -439,6 +442,12 @@ describe('agent action content filters', () => {
   });
 
   it('rechecks stored metadata merged by a partial action update', async () => {
+    db.getAgent.mockResolvedValue({
+      id: 'agent-id',
+      actions: ['encoded_action_action-1'],
+      tools: [],
+      author: 'owner-id',
+    });
     const app = createApp({
       actionMetadata: {
         pii: {

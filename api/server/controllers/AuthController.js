@@ -1,16 +1,31 @@
+const { getAppConfig } = require('~/server/services/Config');
 const cookies = require('cookie');
-const jwt = require('jsonwebtoken');
-const crypto = require('node:crypto');
 const { logger, runAsSystem, tenantStorage } = require('@librechat/data-schemas');
 const {
   math,
   isEnabled,
+  createResetPasswordController,
   createAuthIdentityContext,
-  createOpenIDRefreshOwnershipError,
+  confirmOpenIdEmailBinding,
+  createOpenIDResponseDelivery,
+  createSharePointHandlers,
+  getProxyDispatcherForUrl,
   isOpenIDRefreshOwnershipError,
   isOpenIDSessionMissingError,
   isOpenIDSessionIdentityMatch,
   OPENID_EXPIRY_BUFFER_SECONDS,
+  clearCloudFrontCookies,
+  createLocalRefreshHandler,
+  generateTwoFactorSetupToken,
+  getValidOpenIDReuseCredential,
+  isTokenRetired,
+  isTwoFactorEnrollmentRequired,
+  getSafeErrorMetadata,
+  sanitizeUserForAuthResponse,
+  getAzureResponseEndpoint,
+  clearSessionHintCookie,
+  getOpenIDBearerAudiences,
+  selectReusableOpenIDBearer,
 } = require('@librechat/api');
 const {
   requestPasswordReset,
@@ -22,26 +37,27 @@ const {
 } = require('~/server/services/AuthService');
 const {
   deleteAllUserSessions,
+  deletePasskeysByUser,
+  awaitAuthUserDocEviction,
+  deleteSession,
   getUserById,
   findSession,
   updateUser,
   deleteTokens,
+  generateToken,
+  generateRefreshToken,
 } = require('~/models');
-const { getGraphApiToken } = require('~/server/services/GraphTokenService');
+const { exchangeOboToken } = require('~/server/services/OboTokenService');
 const { getRefreshTokenBridge } = require('~/server/services/RefreshTokenBridge');
 const {
   recoverOpenIDRefreshBridge,
   refreshOpenIDUser,
   sendOpenIDAuthResponse,
 } = require('~/server/services/OpenIDRefreshRecovery');
-const {
-  assertOpenIDRefreshFlightDeliveryAvailable,
-  assertOpenIDRefreshSessionGenerationAvailable,
-  claimOpenIDRefreshFlightDelivery,
-  releaseOpenIDRefreshFlightDelivery,
-} = require('~/server/services/OpenIDRefreshFlight');
+const OpenIDRefreshFlight = require('~/server/services/OpenIDRefreshFlight');
 
 const AUTH_REFRESH_USER_PROJECTION = '-password -__v -totpSecret -backupCodes -federatedTokens';
+const azureEndpoint = getAzureResponseEndpoint(process.env);
 /**
  * Max age (ms) LibreChat reuses a cached OpenID session token before forcing an IdP refresh.
  * Env-overridable (accepts an arithmetic expression, e.g. `60 * 60 * 24 * 1000`, like
@@ -68,27 +84,17 @@ const registrationController = async (req, res) => {
       try {
         await deleteTokens({ token: req.invite.token });
       } catch (error) {
-        logger.error('[registrationController] Failed to consume invite after registration', error);
+        logger.error(
+          '[registrationController] Failed to consume invite after registration',
+          getSafeErrorMetadata(error),
+        );
       }
     }
     res.status(status).send({ message });
   } catch (err) {
-    logger.error('[registrationController]', err);
-    return res.status(500).json({ message: err.message });
+    logger.error('[registrationController]', getSafeErrorMetadata(err));
+    return res.status(500).json({ message: 'Something went wrong' });
   }
-};
-
-const sanitizeUserForAuthResponse = (user) => {
-  const source = (typeof user?.toObject === 'function' ? user.toObject() : user) || {};
-  const {
-    password: _pw,
-    __v: _v,
-    totpSecret: _ts,
-    backupCodes: _bc,
-    federatedTokens: _ft,
-    ...safeUser
-  } = source;
-  return safeUser;
 };
 
 const runInUserTenant = (user, fn) =>
@@ -98,30 +104,6 @@ const runInUserTenant = (user, fn) =>
         async () => await fn(),
       )
     : runAsSystem(fn);
-
-const getValidOpenIDReuseUserId = (parsedCookies, refreshToken) => {
-  const openidUserId = parsedCookies.openid_user_id;
-  if (!openidUserId || !process.env.JWT_REFRESH_SECRET) {
-    return null;
-  }
-
-  try {
-    const payload = jwt.verify(openidUserId, process.env.JWT_REFRESH_SECRET);
-    if (typeof payload !== 'object' || payload == null || typeof payload.id !== 'string') {
-      return null;
-    }
-    if (refreshToken == null) {
-      return payload.id;
-    }
-    if (typeof payload.refreshTokenHash !== 'string') {
-      return null;
-    }
-    const refreshTokenHash = crypto.createHash('sha256').update(refreshToken).digest('base64url');
-    return payload.refreshTokenHash === refreshTokenHash ? payload.id : null;
-  } catch {
-    return null;
-  }
-};
 
 const selectOpenIDRefreshToken = (openidTokens, parsedCookies) => {
   const sessionRefreshToken = openidTokens?.refreshToken;
@@ -199,112 +181,16 @@ const getReusableOpenIDSessionToken = (openidTokens) => {
     return null;
   }
 
-  const candidates = [
-    { token: openidTokens?.idToken, type: 'id_token' },
-    { token: openidTokens?.accessToken, type: 'access_token' },
-  ];
-  const now = Math.floor(Date.now() / 1000);
-
-  for (const candidate of candidates) {
-    if (!candidate.token) {
-      continue;
-    }
-    /** Decode only: tokens are from the trusted server-side session; expiry gates reuse. */
-    const decoded = jwt.decode(candidate.token);
-    if (
-      decoded &&
-      typeof decoded === 'object' &&
-      decoded.exp > now + OPENID_EXPIRY_BUFFER_SECONDS
-    ) {
-      return candidate;
-    }
-  }
-
-  return null;
-};
-
-const assertReusableOpenIDSessionGeneration = async (openidTokens) =>
-  assertOpenIDRefreshSessionGenerationAvailable({
-    key: openidTokens?.publicationFlightKey,
-    ownerId: openidTokens?.publicationFlightOwnerId,
+  return selectReusableOpenIDBearer(openidTokens, {
+    audiences: getOpenIDBearerAudiences(process.env.OPENID_CLIENT_ID, process.env.OPENID_AUDIENCE),
+    expiryBufferSeconds: OPENID_EXPIRY_BUFFER_SECONDS,
   });
-
-/**
- * Serializes response delivery for one durable OpenID publication generation. A logout that
- * reaches the same flight either tombstones it before this claim or waits for the response to
- * finish before returning. The send callback keeps the final authorization check adjacent to the
- * synchronous Express write while allowing callers to do slow preparation under the lease.
- */
-const withOpenIDResponseDelivery = async ({ res, openidTokens, context }, operation) => {
-  let delivery;
-  let responseSent = false;
-  let releaseStarted = false;
-  let listenersArmed = false;
-  const releaseDelivery = async () => {
-    if (!delivery || releaseStarted) {
-      return;
-    }
-    releaseStarted = true;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        await releaseOpenIDRefreshFlightDelivery(delivery);
-        return;
-      } catch (error) {
-        if (attempt === 3) {
-          logger.warn(`[${context}] Failed to release OpenID response delivery`, {
-            error: error instanceof Error ? error.message : error,
-          });
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
-  };
-
-  try {
-    await assertReusableOpenIDSessionGeneration(openidTokens);
-    if (openidTokens?.publicationFlightKey && openidTokens?.publicationFlightOwnerId) {
-      const claimed = await claimOpenIDRefreshFlightDelivery({
-        key: openidTokens.publicationFlightKey,
-        ownerId: openidTokens.publicationFlightOwnerId,
-        createdAt: openidTokens.publicationFlightCreatedAt,
-      });
-      if (!claimed.deliveryId) {
-        throw new Error('OpenID response delivery claim returned no owner');
-      }
-      delivery = {
-        key: openidTokens.publicationFlightKey,
-        ownerId: openidTokens.publicationFlightOwnerId,
-        deliveryId: claimed.deliveryId,
-      };
-    }
-
-    const sendAuthorized = async (send) => {
-      if (delivery) {
-        await assertOpenIDRefreshFlightDeliveryAvailable(delivery);
-        if (!listenersArmed && typeof res.once === 'function') {
-          listenersArmed = true;
-          res.once('finish', () => void releaseDelivery());
-          res.once('close', () => void releaseDelivery());
-        }
-      } else {
-        await assertReusableOpenIDSessionGeneration(openidTokens);
-      }
-      const response = send();
-      responseSent = true;
-      if (delivery && typeof res.once !== 'function') {
-        await releaseDelivery();
-      }
-      return response;
-    };
-
-    return await operation(sendAuthorized);
-  } finally {
-    if (delivery && !responseSent) {
-      await releaseDelivery();
-    }
-  }
 };
+
+const withOpenIDResponseDelivery = createOpenIDResponseDelivery({
+  flight: OpenIDRefreshFlight,
+  logger,
+});
 
 const resetPasswordRequestController = async (req, res) => {
   try {
@@ -315,29 +201,37 @@ const resetPasswordRequestController = async (req, res) => {
       return res.status(200).json(resetService);
     }
   } catch (e) {
-    logger.error('[resetPasswordRequestController]', e);
-    return res.status(400).json({ message: e.message });
+    logger.error('[resetPasswordRequestController]', getSafeErrorMetadata(e));
+    return res.status(400).json({ message: 'Something went wrong' });
   }
 };
 
-const resetPasswordController = async (req, res) => {
-  try {
-    const resetPasswordService = await resetPassword(
-      req.body.userId,
-      req.body.token,
-      req.body.password,
-    );
-    if (resetPasswordService instanceof Error) {
-      return res.status(400).json(resetPasswordService);
-    } else {
-      await deleteAllUserSessions({ userId: req.body.userId });
-      return res.status(200).json(resetPasswordService);
-    }
-  } catch (e) {
-    logger.error('[resetPasswordController]', e);
-    return res.status(400).json({ message: e.message });
-  }
-};
+const resetPasswordController = createResetPasswordController({
+  resetPassword,
+  deleteAllUserSessions,
+  deletePasskeysByUser,
+  awaitAuthUserDocEviction,
+  updateUser,
+});
+
+const refreshLocalSession = createLocalRefreshHandler({
+  endpoint: azureEndpoint,
+  getAppConfig,
+  userProjection: AUTH_REFRESH_USER_PROJECTION,
+  getUserById,
+  findSession,
+  generateToken,
+  generateRefreshToken,
+  setAuthTokens,
+  setCloudFrontAuthCookies,
+  deleteAllUserSessions,
+  deleteSession,
+  generateTwoFactorSetupToken,
+  isTwoFactorEnrollmentRequired,
+  clearCloudFrontCookies,
+  warn: (message) => logger.warn(message),
+  error: (message, cause) => logger.error(message, cause),
+});
 
 const refreshController = async (req, res) => {
   const parsedCookies = req.headers.cookie ? cookies.parse(req.headers.cookie) : {};
@@ -349,6 +243,7 @@ const refreshController = async (req, res) => {
       selectOpenIDRefreshToken(req.session?.openidTokens, parsedCookies);
 
     if (!refreshToken) {
+      clearSessionHintCookie(res);
       return res.status(200).send('Refresh token not provided');
     }
 
@@ -361,7 +256,10 @@ const refreshController = async (req, res) => {
       const reusableSessionToken = cookieDiffersFromSession
         ? null
         : getReusableOpenIDSessionToken(req.session?.openidTokens);
-      const reuseUserId = reusableSessionToken ? getValidOpenIDReuseUserId(parsedCookies) : null;
+      const reuseCredential = reusableSessionToken
+        ? getValidOpenIDReuseCredential(parsedCookies, process.env.JWT_REFRESH_SECRET)
+        : null;
+      const reuseUserId = reuseCredential?.userId;
       if (reuseUserId) {
         const reuseSessionTokens = req.session?.openidTokens;
         try {
@@ -375,7 +273,11 @@ const refreshController = async (req, res) => {
               const user = await runAsSystem(async () =>
                 getUserById(reuseUserId, AUTH_REFRESH_USER_PROJECTION),
               );
-              if (!user || !isReusableOpenIDSessionIdentity(reuseSessionTokens, user)) {
+              if (
+                !user ||
+                isTokenRetired(reuseCredential, user) ||
+                !isReusableOpenIDSessionIdentity(reuseSessionTokens, user)
+              ) {
                 return undefined;
               }
               return sendAuthorized(() => {
@@ -388,7 +290,7 @@ const refreshController = async (req, res) => {
                 });
                 return res.status(200).send({
                   token: reusableSessionToken.token,
-                  user: sanitizeUserForAuthResponse(user),
+                  user: sanitizeUserForAuthResponse(user, azureEndpoint),
                 });
               });
             },
@@ -406,8 +308,10 @@ const refreshController = async (req, res) => {
       }
 
       const refreshUserId =
-        req.session?.openidTokens?.appUserId ?? getValidOpenIDReuseUserId(parsedCookies);
+        req.session?.openidTokens?.appUserId ??
+        getValidOpenIDReuseCredential(parsedCookies, process.env.JWT_REFRESH_SECRET)?.userId;
       if (!refreshUserId) {
+        clearSessionHintCookie(res);
         return res.status(403).send('Invalid OpenID refresh token');
       }
 
@@ -415,6 +319,7 @@ const refreshController = async (req, res) => {
         getUserById(refreshUserId, AUTH_REFRESH_USER_PROJECTION),
       );
       if (!refreshUser) {
+        clearSessionHintCookie(res);
         return res.status(403).send('Invalid OpenID refresh token');
       }
 
@@ -455,6 +360,7 @@ const refreshController = async (req, res) => {
           logger.warn(
             `[refreshController] Redirecting to /login: error=${error ?? 'null'}, user=${user ? 'exists' : 'null'}`,
           );
+          clearSessionHintCookie(res);
           return res.status(401).redirect('/login');
         }
 
@@ -466,6 +372,14 @@ const refreshController = async (req, res) => {
               resolvedUserId: user._id.toString(),
             },
           );
+          clearSessionHintCookie(res);
+          return res.status(401).redirect('/login');
+        }
+
+        if (
+          !(await confirmOpenIdEmailBinding(refreshResult, claims.sub, openidIssuer, updateUser))
+        ) {
+          clearSessionHintCookie(res);
           return res.status(401).redirect('/login');
         }
 
@@ -478,9 +392,7 @@ const refreshController = async (req, res) => {
             openidId: claims.sub,
             ...(openidIssuer ? { openidIssuer } : {}),
           });
-          logger.info(
-            `[refreshController] Updated user ${user.email} openidId (${reason}): ${user.openidId ?? 'null'} -> ${claims.sub}`,
-          );
+          logger.info(`[refreshController] Updated user ${user._id} openidId (${reason})`);
         }
 
         if (
@@ -513,7 +425,9 @@ const refreshController = async (req, res) => {
           },
           (sendAuthorized) =>
             sendAuthorized(() =>
-              res.status(200).send({ token, user: sanitizeUserForAuthResponse(user) }),
+              res
+                .status(200)
+                .send({ token, user: sanitizeUserForAuthResponse(user, azureEndpoint) }),
             ),
         );
       });
@@ -541,13 +455,18 @@ const refreshController = async (req, res) => {
       const bridgeSourceToken = parsedCookies.refreshToken;
       if (isInvalidGrantError(error) && bridgeSourceToken) {
         // Bridge lookup uses the signed user-id cookie because /refresh is unauthenticated.
-        const userId = getValidOpenIDReuseUserId(parsedCookies, bridgeSourceToken);
+        const userId = getValidOpenIDReuseCredential(
+          parsedCookies,
+          process.env.JWT_REFRESH_SECRET,
+          bridgeSourceToken,
+        )?.userId;
         if (userId) {
           try {
             const bridgeUser = await runAsSystem(async () =>
               getUserById(userId, AUTH_REFRESH_USER_PROJECTION),
             );
             if (!bridgeUser) {
+              clearSessionHintCookie(res);
               return res.status(403).send('Invalid OpenID refresh token');
             }
 
@@ -586,7 +505,7 @@ const refreshController = async (req, res) => {
                       sendAuthorized(() =>
                         res.status(200).send({
                           token: appAuthToken,
-                          user: sanitizeUserForAuthResponse(bridgeUser),
+                          user: sanitizeUserForAuthResponse(bridgeUser, azureEndpoint),
                         }),
                       ),
                   );
@@ -607,122 +526,36 @@ const refreshController = async (req, res) => {
         }
       }
 
+      clearSessionHintCookie(res);
       return res.status(403).send('Invalid OpenID refresh token');
     }
   }
 
-  /** For non-OpenID users, read refresh token from cookies */
-  const refreshToken = parsedCookies.refreshToken;
-  if (!refreshToken) {
-    return res.status(200).send('Refresh token not provided');
-  }
-
-  try {
-    const payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
-    const user = await getUserById(payload.id, AUTH_REFRESH_USER_PROJECTION);
-    if (!user) {
-      return res.status(401).redirect('/login');
-    }
-
-    const userId = payload.id;
-
-    if (process.env.NODE_ENV === 'CI') {
-      const token = await setAuthTokens(userId, res, null, req);
-      return res.status(200).send({ token, user: sanitizeUserForAuthResponse(user) });
-    }
-
-    /** Session with the hashed refresh token */
-    const session = await findSession(
-      {
-        userId: userId,
-        refreshToken: refreshToken,
-      },
-      { lean: false },
-    );
-
-    if (session && session.expiration > new Date()) {
-      const token = await setAuthTokens(userId, res, session, req);
-
-      res.status(200).send({ token, user: sanitizeUserForAuthResponse(user) });
-    } else if (req?.query?.retry) {
-      // Retrying from a refresh token request that failed (401)
-      res.status(403).send('No session found');
-    } else if (payload.exp < Date.now() / 1000) {
-      res.status(403).redirect('/login');
-    } else {
-      res.status(401).send('Refresh token expired or not found for this user');
-    }
-  } catch (err) {
-    logger.error(`[refreshController] Invalid refresh token:`, err);
-    res.status(403).send('Invalid refresh token');
-  }
+  /** For non-OpenID users, delegate refresh to the typed local handler. */
+  return refreshLocalSession(req, res, parsedCookies.refreshToken);
 };
 
-const graphTokenController = async (req, res) => {
-  try {
-    // Validate user is authenticated via Entra ID
-    if (!req.user.openidId || req.user.provider !== 'openid') {
-      return res.status(403).json({
-        message: 'Microsoft Graph access requires Entra ID authentication',
-      });
-    }
-
-    // Check if OpenID token reuse is active (required for on-behalf-of flow)
-    if (!isEnabled(process.env.OPENID_REUSE_TOKENS)) {
-      return res.status(403).json({
-        message: 'SharePoint integration requires OpenID token reuse to be enabled',
-      });
-    }
-
-    const scopes = req.query.scopes;
-    if (!scopes) {
-      return res.status(400).json({
-        message: 'Graph API scopes are required as query parameter',
-      });
-    }
-
-    const accessToken = req.user.federatedTokens?.access_token;
-    if (!accessToken) {
-      return res.status(401).json({
-        message: 'No federated access token available for token exchange',
-      });
-    }
-
-    const sessionTokens = req.session?.openidTokens;
-    const usesSessionToken = Boolean(
-      sessionTokens?.accessToken && sessionTokens.accessToken === accessToken,
-    );
-    const requestBearer = req.headers?.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
-    if (req.session && !usesSessionToken && requestBearer !== accessToken) {
-      throw createOpenIDRefreshOwnershipError('OpenID session tokens are no longer available');
-    }
-    const exchangeAndSend = async (sendAuthorized) => {
-      const tokenResponse = await getGraphApiToken(req.user, accessToken, scopes);
-      return sendAuthorized(() => res.json(tokenResponse));
-    };
-    if (usesSessionToken) {
-      return await withOpenIDResponseDelivery(
-        {
-          res,
-          openidTokens: sessionTokens,
-          context: 'graphTokenController',
-        },
-        exchangeAndSend,
-      );
-    }
-    return await exchangeAndSend((send) => send());
-  } catch (error) {
-    if (isOpenIDRefreshOwnershipError(error)) {
-      const userId = req.user?.id ?? req.user?._id?.toString?.();
-      clearOpenIDAuthTokens(req, res, userId, req.session?.openidTokens?.tenantId);
-      return res.status(401).json({ message: 'OpenID session is no longer authorized' });
-    }
-    logger.error('[graphTokenController] Failed to obtain Graph API token:', error);
-    return res.status(500).json({
-      message: 'Failed to obtain Microsoft Graph token',
-    });
-  }
-};
+const { picker: graphTokenController, download: sharePointDownloadController } =
+  createSharePointHandlers({
+    options: () => ({
+      enabled: isEnabled(process.env.ENABLE_SHAREPOINT_FILEPICKER),
+      reuse: isEnabled(process.env.OPENID_REUSE_TOKENS),
+      base: process.env.SHAREPOINT_BASE_URL,
+      pickerScope: process.env.SHAREPOINT_PICKER_SHAREPOINT_SCOPE,
+      graphScope: process.env.SHAREPOINT_PICKER_GRAPH_SCOPE,
+    }),
+    exchange: exchangeOboToken,
+    deliver: withOpenIDResponseDelivery,
+    assertGeneration: (tokens) =>
+      OpenIDRefreshFlight.assertOpenIDRefreshSessionGenerationAvailable({
+        key: tokens?.publicationFlightKey,
+        ownerId: tokens?.publicationFlightOwnerId,
+      }),
+    clear: clearOpenIDAuthTokens,
+    getConfig: getAppConfig,
+    proxy: getProxyDispatcherForUrl,
+    log: (metadata) => logger.error('[sharePoint] Integration request failed', metadata),
+  });
 
 module.exports = {
   refreshController,
@@ -730,4 +563,5 @@ module.exports = {
   resetPasswordController,
   resetPasswordRequestController,
   graphTokenController,
+  sharePointDownloadController,
 };

@@ -24,13 +24,19 @@ const {
   createAgentEventBindingHandlers,
   createAgentTriggerIngressHandlers,
   createMessageFilterPii,
+  admitChatCompletionOutputProtection,
 } = require('@librechat/api');
 const {
   OpenAIChatCompletionController,
   ListModelsController,
   GetModelController,
 } = require('~/server/controllers/agents/openai');
-const { agentEventUserLimiter, configMiddleware } = require('~/server/middleware');
+const {
+  checkBan,
+  configMiddleware,
+  agentEventUserLimiter,
+  requireTermsAcceptance,
+} = require('~/server/middleware');
 const {
   enqueueAgentTrigger,
   getAgentTriggerDeliveryStatus,
@@ -60,6 +66,8 @@ const eventBindingHandlers = createAgentEventBindingHandlers({
 
 router.use(preAuthTenantMiddleware);
 router.use(requireRemoteAgentAuth);
+router.use(checkBan);
+router.use(requireTermsAcceptance);
 router.use(configMiddleware);
 router.use(checkRemoteAgentsFeature);
 
@@ -120,7 +128,12 @@ router.get('/events/:id', eventHandlers.getEvent);
  * Response (non-streaming):
  * - Standard OpenAI chat.completion format
  */
-router.post('/chat/completions', checkAgentPermission, OpenAIChatCompletionController);
+router.post(
+  '/chat/completions',
+  admitChatCompletionOutputProtection,
+  checkAgentPermission,
+  OpenAIChatCompletionController,
+);
 
 /**
  * @route GET /v1/models

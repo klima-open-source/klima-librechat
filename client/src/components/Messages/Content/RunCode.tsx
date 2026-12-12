@@ -1,16 +1,15 @@
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import debounce from 'lodash/debounce';
-import { useRecoilCallback } from 'recoil';
 import { Tools } from 'librechat-data-provider';
 import { SquareTerminal, Check, X } from 'lucide';
 import { MorphIcon, Spinner, TooltipAnchor, useToastContext } from '@librechat/client';
+import type { RunCodeProps } from '@librechat/chat/components';
 import type { IconNode } from '@librechat/client';
-import type { CodeBarProps } from '~/common';
+import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import { useToolCallMutation } from '~/data-provider';
 import { cn, normalizeLanguage } from '~/utils';
 import { useMessageContext } from '~/Providers';
 import { useLocalize } from '~/hooks';
-import store from '~/store';
 
 type RunState = 'idle' | 'loading' | 'success' | 'error';
 
@@ -21,7 +20,7 @@ const stateIcons: Record<RunState, IconNode> = {
   error: X,
 };
 
-const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
+const RunCode: React.FC<RunCodeProps> = React.memo(
   ({ lang, codeRef, blockIndex, iconOnly = false }) => {
     const localize = useLocalize();
     const { showToast } = useToastContext();
@@ -33,13 +32,11 @@ const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
 
     const { messageId, conversationId, partIndex } = useMessageContext();
     const normalizedLang = useMemo(() => normalizeLanguage(lang), [lang]);
-    // Read at click time so retention context is current without re-rendering every code block.
-    const getIsTemporary = useRecoilCallback(
-      ({ snapshot }) =>
-        () =>
-          snapshot.getPromise(store.isTemporary),
-      [],
-    );
+    const { isTemporary } = useChatSettings();
+    /** Read at execution time, so toggling temporary chat neither rebuilds the debounced run
+     *  (cancelling one already clicked) nor sends the flag the click was made under. */
+    const isTemporaryRef = useRef(isTemporary);
+    isTemporaryRef.current = isTemporary;
 
     const handleExecute = useCallback(async () => {
       const codeString: string = codeRef.current?.textContent ?? '';
@@ -59,18 +56,9 @@ const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
         conversationId: conversationId ?? '',
         lang: normalizedLang,
         code: codeString,
-        isTemporary: await getIsTemporary(),
+        isTemporary: isTemporaryRef.current,
       });
-    }, [
-      codeRef,
-      execute,
-      partIndex,
-      messageId,
-      blockIndex,
-      conversationId,
-      normalizedLang,
-      getIsTemporary,
-    ]);
+    }, [codeRef, execute, partIndex, messageId, blockIndex, conversationId, normalizedLang]);
 
     const debouncedExecute = useMemo(
       () => debounce(handleExecute, 1000, { leading: true }),
@@ -118,39 +106,42 @@ const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
         aria-label={label}
         aria-busy={isLoading || undefined}
         className={cn(
-          'inline-flex select-none items-center justify-center text-text-secondary transition-all duration-200 ease-out',
+          'text-text-secondary duration-theme-fast transition-reveal inline-flex items-center justify-center ease-out select-none motion-reduce:transition-none',
           'hover:bg-surface-hover hover:text-text-primary',
-          'focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-heavy',
+          'focus-visible:outline-focus-subtle focus-visible:outline focus-visible:outline-2',
           'disabled:pointer-events-none disabled:opacity-50',
           isError && 'text-text-destructive hover:text-text-destructive',
           iconOnly
             ? 'rounded-lg p-1.5'
-            : 'ml-auto gap-2 rounded-lg p-1.5 md:rounded-md md:px-2 md:py-1',
+            : 'ms-auto gap-2 rounded-lg p-1.5 md:rounded-md md:px-2 md:py-1',
         )}
       >
-        <span className="relative flex size-[18px] items-center justify-center" aria-hidden="true">
-          <MorphIcon
-            icon={stateIcon}
-            size={18}
-            className={cn(
-              'absolute transition-opacity duration-300',
-              isLoading ? 'opacity-0' : 'opacity-100',
-            )}
-          />
+        <span
+          className="relative flex size-[1.125rem] items-center justify-center"
+          aria-hidden="true"
+        >
           <span
             className={cn(
-              'absolute transition-opacity duration-300',
+              'duration-theme-normal absolute flex items-center justify-center transition-opacity motion-reduce:transition-none',
+              isLoading ? 'opacity-0' : 'opacity-100',
+            )}
+          >
+            <MorphIcon icon={stateIcon} size="1.125rem" />
+          </span>
+          <span
+            className={cn(
+              'duration-theme-normal absolute transition-opacity motion-reduce:transition-none',
               isLoading ? 'opacity-100' : 'opacity-0',
             )}
           >
-            {isLoading && <Spinner size={18} />}
+            {isLoading && <Spinner className="m-auto size-[1.125rem]" />}
           </span>
         </span>
         {!iconOnly && (
           <span className="relative hidden overflow-hidden md:block">
             <span
               className={cn(
-                'block whitespace-nowrap transition-all duration-300 ease-out',
+                'duration-theme-normal transition-slide block whitespace-nowrap ease-out motion-reduce:transition-none',
                 isIdle ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0',
               )}
             >
@@ -158,7 +149,7 @@ const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
             </span>
             <span
               className={cn(
-                'absolute inset-0 whitespace-nowrap transition-all duration-300 ease-out',
+                'duration-theme-normal transition-slide absolute inset-0 whitespace-nowrap ease-out motion-reduce:transition-none',
                 isLoading ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0',
               )}
             >
@@ -166,7 +157,7 @@ const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
             </span>
             <span
               className={cn(
-                'absolute inset-0 whitespace-nowrap transition-all duration-300 ease-out',
+                'duration-theme-normal transition-slide absolute inset-0 whitespace-nowrap ease-out motion-reduce:transition-none',
                 isSuccess ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0',
               )}
             >
@@ -174,7 +165,7 @@ const RunCode: React.FC<CodeBarProps & { iconOnly?: boolean }> = React.memo(
             </span>
             <span
               className={cn(
-                'absolute inset-0 whitespace-nowrap transition-all duration-300 ease-out',
+                'duration-theme-normal transition-slide absolute inset-0 whitespace-nowrap ease-out motion-reduce:transition-none',
                 isError ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0',
               )}
             >

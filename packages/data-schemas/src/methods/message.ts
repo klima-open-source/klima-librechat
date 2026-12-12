@@ -1,20 +1,59 @@
 import {
+  Constants,
   backgroundResultMetadata,
   HITL_MESSAGE_FILTER_FIELDS,
+  coveredByCompaction,
+  isRetiredEndpoint,
+  isForcedTemporaryRetention,
   RetentionMode,
 } from 'librechat-data-provider';
-import type { DeleteResult, FilterQuery, Model, Types, UpdateQuery } from 'mongoose';
+import type { ClientSession, DeleteResult, QueryFilter, Model, Types, UpdateQuery } from 'mongoose';
 import type { UserSubmittedMessageFieldPath } from 'librechat-data-provider';
 import type { SearchParams } from 'meilisearch';
+import type {
+  PlaygroundHistory,
+  PublicationRead,
+  PublicationView,
+  RowWitness,
+} from './playgroundHistory';
 import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import type { ISubagentContentChunk } from '~/models/subagentContent';
+import type { CheckpointReservation } from './checkpointPublication';
 import type { AppConfig, IConversation, IMessage } from '~/types';
+import type { FixedScheduleWrites } from './fixedSchedule';
+import type { GenerationTarget } from './generationFence';
+import type { FileReferences } from './fileReferences';
+import {
+  getGenerationWrites,
+  clearGenerationFences,
+  createGenerationFenceStorage,
+} from './generationFence';
 import { createChatExpirationDate, createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { activeExpirationFilter, createFallbackRetentionDate } from '~/utils/retention';
+import { FixedScheduleConflict, noFixedScheduleHold } from './fixedSchedule';
+import { fitBoundAppSnapshots, hasBoundAppSnapshots } from './appSnapshots';
+import { clearDeletionJournal, deletionJournal } from './deletionJournal';
+import { applySharedParents, retainSharedParents } from './shareParents';
+import { prepareSubagentContentDeletion } from './subagentContent';
+import { withoutMeiliIndexing } from '~/models/plugins/mongoMeili';
+import { SERVER_AUTHORED_MESSAGE_FILTER } from '~/utils/authored';
+import { createCheckpointWriter } from './checkpointPublication';
+import { sharedFileIds, getMessagesUpToTarget } from './share';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { holdFiles, holdRows, holdScope } from './fileHolds';
+import { createConversationRetention } from './retention';
+import { hideTrashedMessageFiles } from './messageFiles';
+import { CLIENT_MESSAGE_SELECT } from './messageSelect';
+import { tenantStorage } from '~/config/tenantContext';
+import { fixedScheduleClaim } from './fixedSchedule';
+import { referencedFileIds } from './fileReferences';
+import { createAclEntryMethods } from './aclEntry';
+import { historyLeaseKey } from '~/utils/lease';
 import logger from '~/config/winston';
 
 /** Simple UUID v4 regex to replace zod validation */
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HISTORY_BATCH_SIZE = 10_000;
 const MAX_STORED_USER_SUBMITTED_PATHS = 256;
 const MAX_NORMALIZED_USER_SUBMITTED_PATHS = MAX_STORED_USER_SUBMITTED_PATHS + 1;
 const MAX_STORED_USER_SUBMITTED_FIELD_PATHS = MAX_NORMALIZED_USER_SUBMITTED_PATHS;
@@ -269,6 +308,30 @@ function getSteerUserSubmittedPaths(content: unknown): string[] {
   return paths;
 }
 
+/** Mongoose omits undefined $set values. Strip identity/version inputs before any sizing callback. */
+function sanitizeMessageUpdate(update: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(update).filter(
+      ([key, value]) =>
+        value !== undefined &&
+        ![
+          '_id',
+          'tenantId',
+          '__v',
+          'checkpointReservation',
+          'generationWriteEpoch',
+          'playgroundEdge',
+          'playgroundSequence',
+          'playgroundTurn',
+          'playgroundOrigin',
+        ].includes(key),
+    ),
+  );
+}
+
+/** Conservatively admit any server-bound resource to the slow path, including legacy MIME forms. */
+const NO_BOUND_APPS = { 'attachments.ui_resources.serverBinding': { $exists: false } };
+
 /**
  * A terminal save that must drop a stored `contextMeta` unsets it in the same
  * update that persists the response, so no failure between two writes can
@@ -279,44 +342,82 @@ function buildMessageSaveUpdate(
   options: {
     stampModelOutputOnInsert: boolean;
     unsetContextMeta: boolean;
+    unsetPrivateText?: boolean;
     retentionOnInsert?: { expiredAt: Date; isTemporary: false };
+    createdAtOnInsert?: Date;
   },
 ): UpdateQuery<IMessage> {
-  if (
-    !options.stampModelOutputOnInsert &&
-    !options.unsetContextMeta &&
-    options.retentionOnInsert == null
-  ) {
-    return update;
-  }
   return {
     $set: update,
-    ...((options.stampModelOutputOnInsert || options.retentionOnInsert != null) && {
+    $inc: { __v: 1 },
+    ...((options.stampModelOutputOnInsert ||
+      options.retentionOnInsert != null ||
+      options.createdAtOnInsert != null) && {
       $setOnInsert: {
         ...(options.stampModelOutputOnInsert && { isUserSubmitted: false }),
         ...options.retentionOnInsert,
+        ...(options.createdAtOnInsert != null && { createdAt: options.createdAtOnInsert }),
       },
     }),
-    ...(options.unsetContextMeta && { $unset: { contextMeta: 1 } }),
+    ...((options.unsetContextMeta || options.unsetPrivateText) && {
+      $unset: {
+        ...(options.unsetContextMeta && { contextMeta: 1 }),
+        ...(options.unsetPrivateText && {
+          privateText: 1,
+          privacyRevision: 1,
+          ...(update.privateTextTokens === undefined && { privateTextTokens: 1 }),
+        }),
+      },
+    }),
   };
+}
+
+/**
+ * A legacy temporary message stores only its deadline; hydration then fills
+ * `isTemporary` with the schema default `false`, which must not read as permanent.
+ */
+function isTemporaryMessage(message: IMessage): boolean {
+  if (message.isTemporary === true) {
+    return true;
+  }
+  const implicit = message.isTemporary == null || message.$isDefault?.('isTemporary') === true;
+  return implicit && message.expiredAt != null;
+}
+
+/** An insert-time `createdAt` replaces Mongoose's stamp; `updatedAt` stays automatic. */
+function getSaveTimestamps(
+  timestamps: boolean | undefined,
+  createdAtOnInsert: Date | undefined,
+): boolean | { createdAt: false } | undefined {
+  return createdAtOnInsert != null && timestamps !== false ? { createdAt: false } : timestamps;
 }
 
 async function findOneAndMergeMessageProvenance(
   Message: Model<IMessage>,
-  identity: FilterQuery<IMessage>,
+  identity: QueryFilter<IMessage>,
   update: Record<string, unknown>,
   userSubmittedPaths: readonly string[],
   userSubmittedMessageFieldPaths: readonly UserSubmittedMessageFieldPath[],
   options: {
+    session?: ClientSession;
     upsert: boolean;
     stampModelOutputOnInsert?: boolean;
     unsetContextMeta?: boolean;
+    unsetPrivateText?: boolean;
     retentionOnInsert?: { expiredAt: Date; isTemporary: false };
+    createdAtOnInsert?: Date;
+    prepareAppUpdate?: (
+      current: Record<string, unknown> | null,
+      update: Record<string, unknown>,
+    ) => Promise<Record<string, unknown>>;
+    timestamps?: boolean;
+    materializing?: boolean;
+    privateMessagePaths?: string;
+    onWrite?: (inserted: boolean, id: unknown) => void;
+    claimWrite?: () => Promise<void>;
   },
 ) {
-  const safeUpdate = { ...update };
-  delete safeUpdate._id;
-  delete safeUpdate.tenantId;
+  const safeUpdate = sanitizeMessageUpdate(update);
   const preservesStoredIsUserSubmitted = !Object.prototype.hasOwnProperty.call(
     safeUpdate,
     'isUserSubmitted',
@@ -325,13 +426,26 @@ async function findOneAndMergeMessageProvenance(
   /** A small optimistic loop keeps the merge atomic while using only classic update operators. */
   for (let attempt = 0; attempt < MAX_PROVENANCE_CAS_ATTEMPTS; attempt += 1) {
     const current = await Message.findOne(identity)
-      .select({
-        isUserSubmitted: 1,
-        userSubmittedPaths: 1,
-        userSubmittedMessageFieldPaths: 1,
-        _id: 0,
-      })
-      .lean<MessageProvenance | null>();
+      .session(options.session ?? null)
+      .select(
+        options.prepareAppUpdate
+          ? (options.privateMessagePaths ?? '')
+          : {
+              isUserSubmitted: 1,
+              userSubmittedPaths: 1,
+              userSubmittedMessageFieldPaths: 1,
+              _id: 0,
+            },
+      )
+      .lean<
+        | (MessageProvenance & {
+            _id?: Types.ObjectId;
+            attachments?: unknown[];
+            content?: unknown[];
+            __v?: number;
+          })
+        | null
+      >();
     if (current == null && !options.upsert) {
       return null;
     }
@@ -347,24 +461,59 @@ async function findOneAndMergeMessageProvenance(
     const filter = {
       ...identity,
       ...(current == null ? getMissingProvenanceFilter() : getProvenanceSnapshotFilter(current)),
+      ...(options.prepareAppUpdate &&
+        (current != null
+          ? {
+              _id: current._id,
+              __v: current.__v ?? null,
+            }
+          : { _id: new Message.base.Types.ObjectId() })),
     };
+    const admittedUpdate = options.prepareAppUpdate
+      ? await options.prepareAppUpdate(current, { ...safeUpdate, ...provenance })
+      : { ...safeUpdate, ...provenance };
 
     try {
+      if (options.claimWrite) await options.claimWrite();
       const message = await Message.findOneAndUpdate(
         filter,
         {
-          $set: { ...safeUpdate, ...provenance },
+          $set: admittedUpdate,
+          $inc: { __v: 1 },
           ...(current == null &&
-            options.retentionOnInsert != null && { $setOnInsert: options.retentionOnInsert }),
-          ...(options.unsetContextMeta && { $unset: { contextMeta: 1 } }),
+            (options.retentionOnInsert != null || options.createdAtOnInsert != null) && {
+              $setOnInsert: {
+                ...options.retentionOnInsert,
+                ...(options.createdAtOnInsert != null && { createdAt: options.createdAtOnInsert }),
+              },
+            }),
+          ...((options.unsetContextMeta || options.unsetPrivateText) && {
+            $unset: {
+              ...(options.unsetContextMeta && { contextMeta: 1 }),
+              ...(options.unsetPrivateText && {
+                privateText: 1,
+                privacyRevision: 1,
+                ...(update.privateTextTokens === undefined && { privateTextTokens: 1 }),
+              }),
+            },
+          }),
         },
-        { upsert: options.upsert && current == null, new: true },
+        {
+          upsert: options.upsert && current == null,
+          new: true,
+          timestamps: options.materializing
+            ? { createdAt: false }
+            : getSaveTimestamps(options.timestamps, options.createdAtOnInsert),
+          overwriteImmutable: options.materializing,
+          session: options.session,
+        },
       );
       if (message != null) {
+        options.onWrite?.(current == null, message._id);
         return message;
       }
     } catch (err) {
-      if (!isDuplicateKeyError(err) || !options.upsert) {
+      if (options.session || !isDuplicateKeyError(err) || !options.upsert) {
         throw err;
       }
     }
@@ -449,38 +598,33 @@ const traceTenantScope = (tenantId?: string) =>
 
 const SERVER_AUTHORED_SAMPLED_RESPONSE = {
   langfuseSampled: true,
-  isCreatedByUser: false,
-  isUserSubmitted: { $ne: true },
+  ...SERVER_AUTHORED_MESSAGE_FILTER,
 } as const;
 
-export const CLIENT_MESSAGE_SELECT: string = [
-  '-_id',
-  '-__v',
-  '-user',
-  '-clientId',
-  '-invocationId',
-  '-conversationSignature',
-  '-summary',
-  '-summaryTokenCount',
-  '-contextMeta',
-  '-langfuseSampled',
-  '-langfuseDestinationIds',
-  '-langfuseRunId',
-  '-metadata.thoughtSignatures',
-  '-content.tool_call.backgroundTask.resultClaim',
-  '-content.tool_call.backgroundTask.completionWakeup',
-  '-attachments.web_search.knowledgeGraph',
-  '-attachments.web_search.peopleAlsoAsk',
-  '-attachments.web_search.relatedSearches',
-  '-attachments.web_search.shopping',
-  '-attachments.web_search.places',
-  '-attachments.web_search.news',
-  '-attachments.web_search.organic.sitelinks',
-  '-attachments.web_search.organic.highlights',
-  '-attachments.web_search.topStories.highlights',
-].join(' ');
+export { CLIENT_MESSAGE_SELECT } from './messageSelect';
 
-interface MessageQueryOptions {
+const privateMarkers = ['playgroundEdge', 'playgroundTurn', 'playgroundSequence'] as const;
+
+function markerProjection(select: string | undefined, witness?: RowWitness) {
+  if (!witness) return select;
+  const tokens = (select ?? '').split(/\s+/).filter(Boolean);
+  return [
+    ...tokens.filter(
+      (token) =>
+        !privateMarkers.some((key) => token === key || token === '+' + key || token === '-' + key),
+    ),
+    ...privateMarkers.map((key) => '+' + key),
+  ].join(' ');
+}
+
+function observe(row: Partial<IMessage>, witness: RowWitness) {
+  witness.observed = true;
+  witness.pending ||= !!(row.playgroundEdge || row.playgroundTurn);
+  witness.sequence = Math.max(witness.sequence, row.playgroundSequence ?? 0);
+  for (const key of privateMarkers) delete row[key];
+}
+
+interface MessageQueryOptions extends PublicationRead {
   limit?: number;
   sort?: Record<string, 1 | -1> | false;
 }
@@ -504,13 +648,25 @@ export interface BackgroundToolResultRecord {
 
 export type BackgroundToolResultClaim =
   | { status: 'not_found' | 'not_ready' }
+  | { status: 'settling'; until: Date }
   | { status: 'outcome_unknown'; toolName: string }
   | {
       status: 'claimed';
-      claim?: { kind: 'manual' | 'wakeup'; claimId: string; generationId?: string };
+      claim?: {
+        kind: 'manual' | 'wakeup';
+        claimId: string;
+        generationId?: string;
+        batchId?: string;
+        receiptReconciled?: true;
+      };
       messageId?: string;
     }
   | { status: 'acquired'; results: BackgroundToolResultRecord[]; messageId?: string };
+
+export type BranchLinkRow = Pick<
+  IMessage,
+  'messageId' | 'parentMessageId' | 'isCreatedByUser' | 'reasoningOverride'
+>;
 
 export type SubagentThreadViewMessageRecord = Pick<
   IMessage,
@@ -525,6 +681,7 @@ export type SubagentThreadViewMessageRecord = Pick<
   | 'subagentTriggerProjection'
 > & {
   textProjectionTruncated?: boolean;
+  contentRecoveryAvailable?: boolean;
   subagentTranscriptProjectionTruncated?: boolean;
   /** Storage-bounded visible content; validated into the public activity type by the API. */
   subagentActivity?: unknown[];
@@ -601,6 +758,12 @@ export type ParentSubagentTaskRecord = {
   sourceTruncated?: boolean;
   tasks: Array<
     Pick<IMessage, 'messageId' | 'createdAt'> & {
+      /**
+       * When the task was dispatched: the time of its brief's row. `createdAt` is the time of
+       * the task's newest row, which is its reply once it has one, so the two together say how
+       * long the task ran. Absent when the brief was not among the rows read.
+       */
+      startedAt?: Date;
       status: NonNullable<IMessage['subagentTask']>['status'];
       /** True when status was inferred from an ordinary event-turn row. */
       statusDerived?: boolean;
@@ -645,10 +808,66 @@ function toSettledAt(value: unknown): Date | undefined {
   return undefined;
 }
 
+export interface PrivateTextWrite {
+  readonly envelope: string;
+  readonly revision: string;
+}
+
+export interface PrivateTextRead {
+  readonly _id?: unknown;
+  readonly messageId: string;
+  readonly text: string;
+  readonly privacyRevision: string;
+  readonly privateText: string;
+}
+
+interface MessageSaveMetadata {
+  artifactEdit?: { index: number; revision: number; version: number | null };
+  context?: string;
+  privateText?: PrivateTextWrite;
+  insertOnly?: boolean;
+  /** Inserts only if absent, refreshes an exact owned revision, or promotes an
+   * unfinished compaction. A lost write returns null. */
+  snapshot?: 'insert' | 'promote' | { id: string; version: number };
+  snapshotOwner?: { streamId: string; createdAt: number };
+  requireParent?: boolean;
+  /** Creation time to store when this save inserts the row; an existing row keeps its own. */
+  createdAtOnInsert?: Date;
+}
+
 export interface MessageMethods {
+  settleCompactionSnapshot(
+    job: {
+      streamId: string;
+      createdAt: number;
+      userId: string;
+      tenantId?: string;
+      conversationId: string;
+      messageId?: string;
+    },
+    finalize: (content: unknown[]) => unknown[],
+  ): Promise<boolean>;
+  getPersistedPrivateTextId(
+    input: Parameters<MessageMethods['hasPersistedPrivateText']>[0],
+  ): Promise<string | null>;
+  hasPersistedPrivateText(input: {
+    userId: string;
+    tenantId?: string;
+    conversationId: string;
+    messageId: string;
+    privacyRevision: string;
+    text: string;
+  }): Promise<boolean>;
+  getPrivateMessageTexts(input: {
+    userId: string;
+    tenantId?: string;
+    conversationId: string;
+    messageIds: readonly string[];
+  }): Promise<PrivateTextRead[]>;
   saveMessage(
     ctx: {
       userId: string;
+      messageHistoryRevision?: string;
       isTemporary?: boolean;
       expiredAt?: Date;
       interfaceConfig?: AppConfig['interfaceConfig'];
@@ -657,8 +876,8 @@ export interface MessageMethods {
       newMessageId?: string;
       contextMeta?: IMessage['contextMeta'] | null;
     },
-    metadata?: { context?: string },
-  ): Promise<IMessage | null | undefined>;
+    metadata?: MessageSaveMetadata,
+  ): Promise<(IMessage & { __v?: number }) | null | undefined>;
   /**
    * Reads the references a trace viewer needs for one of the user's
    * conversations: when it began and which responses were sampled into traces.
@@ -698,6 +917,7 @@ export interface MessageMethods {
     taskId: string;
     invocationId: string;
     tenantId?: string;
+    activeOnly?: boolean;
   }): Promise<NonNullable<NonNullable<IMessage['subagentTask']>['controlReceipts']>[number] | null>;
   getSubagentTaskControlReplay(input: {
     userId: string;
@@ -722,16 +942,8 @@ export interface MessageMethods {
   bulkSaveMessages(
     messages: Array<Partial<IMessage>>,
     overrideTimestamp?: boolean,
+    provenance?: { privateTextTokens: ReadonlyMap<string, readonly string[]> },
   ): Promise<unknown>;
-  recordMessage(params: {
-    user: string;
-    endpoint?: string;
-    messageId: string;
-    conversationId?: string;
-    parentMessageId?: string;
-    [key: string]: unknown;
-  }): Promise<IMessage | null>;
-  updateMessageText(userId: string, params: { messageId: string; text: string }): Promise<void>;
   updateToolCallResult(params: {
     userId: string;
     messageId: string;
@@ -755,6 +967,7 @@ export interface MessageMethods {
         claimId: string;
         claimedAt: Date;
         generationId?: string;
+        receiptReconciled?: true;
       };
     };
   }): Promise<{ matched: boolean; unfinished: boolean }>;
@@ -767,6 +980,8 @@ export interface MessageMethods {
     agentId?: string;
     kind: 'manual' | 'wakeup';
     claimId: string;
+    /** Physical receipt-batch identity, independent of its logical request. */
+    batchId?: string;
     /** Response generation that owns this manual result delivery. */
     generationId?: string;
     /** Manual owner-process takeover after automatic delivery was retired. */
@@ -774,20 +989,33 @@ export interface MessageMethods {
     limit?: number;
     /** Includes JSON escaping, delimiters, and empty result fields. */
     maxMetadataChars?: number;
+    settle?: { now: number; until: number; parentCompletedAt?: number };
   }): Promise<BackgroundToolResultClaim>;
+  confirmBackgroundToolResultClaim(params: {
+    userId: string;
+    conversationId: string;
+    messageId: string;
+    taskId: string;
+    claimId: string;
+  }): Promise<boolean>;
   releaseBackgroundToolResultClaims(params: {
     userId: string;
     conversationId: string;
     messageId: string;
     /** Omit to release every sibling owned by this exact batch claim. */
     taskIds?: string[];
+    /** Receipt-backed results can precede the message projection. */
+    allowMissingMessage?: true;
+    /** Manual rollback must not erase a committed receipt handoff. */
+    onlyIfUnreconciled?: true;
+    batchId?: string;
     kind: 'manual' | 'wakeup';
     claimId: string;
   }): Promise<boolean>;
   updateMessage(
     userId: string,
     message: Partial<IMessage> & { newMessageId?: string },
-    metadata?: { context?: string },
+    metadata?: { context?: string; editPublishedTurn?: boolean },
   ): Promise<Partial<IMessage>>;
   claimSubagentTaskResult(params: {
     userId: string;
@@ -803,12 +1031,8 @@ export interface MessageMethods {
     kind: 'manual' | 'wakeup';
     claimId: string;
   }): Promise<boolean>;
-  deleteMessagesSince(
-    userId: string,
-    params: { messageId: string; conversationId: string },
-  ): Promise<DeleteResult>;
   getMessages(
-    filter: FilterQuery<IMessage>,
+    filter: QueryFilter<IMessage>,
     select?: string,
     options?: MessageQueryOptions,
   ): Promise<IMessage[]>;
@@ -828,13 +1052,30 @@ export interface MessageMethods {
     limitPerThread: number;
   }): Promise<ParentSubagentTaskRecord[]>;
   getMessage(params: { user: string; messageId: string }): Promise<IMessage | null>;
+  /**
+   * The latest message the agent wrote in an owner's conversation, within a span when one is
+   * given: what a triggered run answered. Its text and content only; `null` when there is none.
+   */
+  getRunAnswer(params: {
+    user: string;
+    conversationId: string;
+    from?: Date;
+    to?: Date;
+  }): Promise<Pick<IMessage, 'text' | 'content'> | null>;
+  getBranchLinks(
+    params: { user: string; conversationId: string },
+    options?: PublicationRead,
+  ): Promise<BranchLinkRow[]>;
   getMessagesByCursor(
-    filter: FilterQuery<IMessage>,
+    filter: QueryFilter<IMessage>,
     options?: {
+      ownership?: Promise<PublicationView | null>;
       sortField?: string;
       sortOrder?: 1 | -1;
       limit?: number;
       cursor?: string | null;
+      select?: string;
+      maxBytes?: number;
     },
   ): Promise<{ messages: IMessage[]; nextCursor: string | null }>;
   searchMessages(
@@ -842,7 +1083,73 @@ export interface MessageMethods {
     searchOptions: SearchParams,
     hydrate?: boolean,
   ): Promise<Awaited<ReturnType<SchemaWithMeiliMethods['meiliSearch']>>>;
-  deleteMessages(filter: FilterQuery<IMessage>): Promise<DeleteResult>;
+  deleteMessages(filter: QueryFilter<IMessage>): Promise<DeleteResult>;
+  deleteMessage(
+    input: {
+      user: string;
+      conversationId: string;
+      messageId: string;
+    },
+    fence?: () => Promise<void>,
+  ): Promise<
+    | 'agent_history_locked'
+    | 'assistants_history_locked'
+    | 'compaction_history_locked'
+    | 'conversation_busy'
+    | undefined
+  >;
+}
+
+const DATE_SORT_FIELDS = new Set(['createdAt', 'updatedAt']);
+/** Cursor marker for a null or missing sort value, which MongoDB orders before every string, '' included. */
+const NULL_SORT_VALUE = '\u0000';
+const OBJECT_ID_PATTERN = /^[0-9a-f]{24}$/i;
+
+/** Encodes the last row of a page as `<sortValue>|<_id>`; dates use ISO strings so milliseconds survive. */
+function formatMessageCursor(value: unknown, id: unknown): string {
+  if (value == null) {
+    return id == null ? NULL_SORT_VALUE : `${NULL_SORT_VALUE}|${String(id)}`;
+  }
+  const sortValue = value instanceof Date ? value.toISOString() : String(value);
+  return id == null ? sortValue : `${sortValue}|${String(id)}`;
+}
+
+/** Accepts both the compound cursor and the legacy bare sort value from older clients. */
+function parseMessageCursor(cursor: string): { value: string; id?: string } {
+  const split = cursor.lastIndexOf('|');
+  if (split >= 0 && OBJECT_ID_PATTERN.test(cursor.slice(split + 1))) {
+    return { value: cursor.slice(0, split), id: cursor.slice(split + 1) };
+  }
+  return { value: cursor };
+}
+
+/** The rows after a cursor, following MongoDB's order: null/missing, then '' (strings only), then values. */
+function buildCursorFilter(
+  sortField: string,
+  op: '$gt' | '$lt',
+  value: string | Date,
+  position: { value: string; id?: Types.ObjectId },
+): QueryFilter<IMessage> {
+  if (position.id == null) {
+    return { [sortField]: { [op]: value } };
+  }
+  const tieId = { _id: { [op]: position.id } };
+  const ascending = op === '$gt';
+  if (position.value === NULL_SORT_VALUE) {
+    return {
+      $or: [
+        { [sortField]: null, ...tieId },
+        ...(ascending ? [{ [sortField]: { $ne: null } }] : []),
+      ],
+    };
+  }
+  return {
+    $or: [
+      { [sortField]: { [op]: value } },
+      { [sortField]: value, ...tieId },
+      ...(ascending ? [] : [{ [sortField]: null }]),
+    ],
+  };
 }
 
 /** The agent-ownership rule shared by background-tool settling and claiming:
@@ -902,7 +1209,179 @@ type SteplessToolCallFallback = {
   hasResultClaim: boolean;
 };
 
-export function createMessageMethods(mongoose: typeof import('mongoose')): MessageMethods {
+export interface MessageDependencies extends FixedScheduleWrites {
+  readPlaygroundHistory?: PlaygroundHistory['read'];
+  readPlaygroundMessage?: PlaygroundHistory['readMessage'];
+  /** Private data-schemas port: only canonical turn saves participate in this transaction. */
+  saveSession?: ClientSession;
+  /** Read from deployment config, never from a message/request or a principal override. */
+  getMCPAppMessageBudget?: () => Promise<number | undefined>;
+}
+
+export function createMessageMethods(
+  mongoose: typeof import('mongoose'),
+  deps: MessageDependencies = {},
+): MessageMethods {
+  /** The API constructs method adapters before it necessarily registers every model. */
+  function privateMessagePaths(): string {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    return Object.entries(Message.schema.paths)
+      .filter(([, path]) => path.options.select === false)
+      .map(([name]) => `+${name}`)
+      .join(' ');
+  }
+
+  const { stampForcedRetention } = createConversationRetention(mongoose, deps.saveSession, deps);
+
+  async function prepareAppUpdate(
+    update: Record<string, unknown>,
+    current: Record<string, unknown> | null,
+    unsetContextMeta = false,
+    retentionOnInsert?: { expiredAt: Date; isTemporary: false },
+  ): Promise<Record<string, unknown>> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const safeUpdate = sanitizeMessageUpdate(update);
+    // Omission retains the attachments of THIS fenced row; null/[] explicitly clears them.
+    const attachments = Object.prototype.hasOwnProperty.call(safeUpdate, 'attachments')
+      ? safeUpdate.attachments
+      : current?.attachments;
+    if (!hasBoundAppSnapshots(attachments)) return safeUpdate;
+    const maxBytes = await deps.getMCPAppMessageBudget?.();
+    const admitted = fitBoundAppSnapshots(
+      attachments as unknown[],
+      (candidateAttachments) => {
+        const fields = {
+          ...current,
+          ...(current == null ? retentionOnInsert : {}),
+          ...safeUpdate,
+          attachments: candidateAttachments,
+          ...(unsetContextMeta ? { contextMeta: undefined } : {}),
+          createdAt: current?.createdAt ?? safeUpdate.createdAt ?? new Date(),
+          updatedAt: new Date(),
+          __v: (Number(current?.__v) || 0) + 1,
+        };
+        const next = new Message(fields).toObject({ depopulate: true, minimize: false });
+        // Keep unknown fields already stored by a newer producer, even if this schema drops them.
+        const candidate = { ...current, ...next };
+        if (unsetContextMeta) delete candidate.contextMeta;
+        return mongoose.mongo.BSON.calculateObjectSize(candidate);
+      },
+      maxBytes,
+    );
+    if (admitted !== attachments) {
+      logger.warn('[saveMessage] Optional MCP App documents exceeded the message BSON budget');
+    }
+    return admitted === attachments ? safeUpdate : { ...safeUpdate, attachments: admitted };
+  }
+
+  /** One admission owner for save, edit, record and import. No size heuristics or stale closures. */
+  async function writeMessage(
+    identity: QueryFilter<IMessage>,
+    input: Record<string, unknown>,
+    options: {
+      upsert: boolean;
+      stampModelOutputOnInsert?: boolean;
+      unsetContextMeta?: boolean;
+      retentionOnInsert?: { expiredAt: Date; isTemporary: false };
+      createdAtOnInsert?: Date;
+      unsetPrivateText?: boolean;
+      timestamps?: boolean;
+      materializing?: boolean;
+      onWrite?: (inserted: boolean, id: unknown) => void;
+      claimWrite?: () => Promise<void>;
+    },
+  ): Promise<IMessage | null> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const update = sanitizeMessageUpdate(input);
+    const paths = normalizeUserSubmittedPaths(update.userSubmittedPaths);
+    const fields = normalizeUserSubmittedMessageFieldPaths(update.userSubmittedMessageFieldPaths);
+    delete update.userSubmittedPaths;
+    delete update.userSubmittedMessageFieldPaths;
+    // A duplicate-key fallback cannot continue an aborted transaction. Inspect the
+    // same snapshot first so existing App rows enter the canonical budgeted writer directly.
+    const existingApps = deps.saveSession
+      ? await Message.findOne(identity).session(deps.saveSession).select('attachments').lean()
+      : null;
+    if (
+      !hasBoundAppSnapshots(update.attachments) &&
+      !hasBoundAppSnapshots(existingApps?.attachments) &&
+      paths.length === 0 &&
+      fields.length === 0
+    ) {
+      try {
+        // Preserve the single-write common path. If an App row is excluded, its existing
+        // unique (messageId, user, tenantId) index rejects the upsert; budget that row below.
+        if (options.claimWrite) await options.claimWrite();
+        const fast = await Message.findOneAndUpdate(
+          { ...identity, ...NO_BOUND_APPS },
+          buildMessageSaveUpdate(update, {
+            stampModelOutputOnInsert: options.stampModelOutputOnInsert ?? false,
+            unsetContextMeta: options.unsetContextMeta ?? false,
+            retentionOnInsert: options.retentionOnInsert,
+            createdAtOnInsert: options.createdAtOnInsert,
+            unsetPrivateText: options.unsetPrivateText,
+          }),
+          {
+            upsert: options.upsert,
+            new: true,
+            timestamps: options.materializing
+              ? { createdAt: false }
+              : getSaveTimestamps(options.timestamps, options.createdAtOnInsert),
+            overwriteImmutable: options.materializing,
+            includeResultMetadata: true,
+            session: deps.saveSession,
+          },
+        );
+        if (fast.value) {
+          options.onWrite?.(fast.lastErrorObject?.updatedExisting === false, fast.value._id);
+          return fast.value;
+        }
+      } catch (error) {
+        if (deps.saveSession || !isDuplicateKeyError(error)) throw error;
+      }
+    }
+    return findOneAndMergeMessageProvenance(Message, identity, update, paths, fields, {
+      ...options,
+      session: deps.saveSession,
+      privateMessagePaths: privateMessagePaths(),
+      prepareAppUpdate: (current, sanitized) =>
+        prepareAppUpdate(sanitized, current, options.unsetContextMeta, options.retentionOnInsert),
+    });
+  }
+
+  /** A late writer may have already chosen a parent while the provider was generating. */
+  async function reconcileSaved(message: IMessage | null | undefined, epoch?: number) {
+    if (!message) return message;
+    const { user, conversationId, messageId } = message;
+    const journal = deletionJournal(mongoose, { user, conversationId });
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const scope = {
+      _id: message._id,
+      user,
+      conversationId,
+      messageId,
+      ...(epoch != null && { generationWriteEpoch: epoch }),
+    };
+    let current: IMessage | null = message;
+    while (current) {
+      const parentMessageId = current.parentMessageId;
+      const edge = await journal.resolve(messageId, parentMessageId, deps.saveSession);
+      if (edge.deleted) {
+        await Message.deleteMany(scope, { session: deps.saveSession });
+        return null;
+      }
+      if (edge.parent === parentMessageId) return current.toObject();
+      const result = await Message.updateOne(
+        { ...scope, parentMessageId },
+        { $set: { parentMessageId: edge.parent } },
+        { timestamps: false, session: deps.saveSession },
+      );
+      if (result.matchedCount) current.parentMessageId = edge.parent;
+      else current = await Message.findOne(scope).session(deps.saveSession ?? null);
+    }
+    return null;
+  }
+
   /**
    * Saves a message in the database.
    */
@@ -923,8 +1402,10 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       /** `null` unsets a previously stored value; omission leaves it in place. */
       contextMeta?: IMessage['contextMeta'] | null;
     },
-    metadata?: { context?: string },
+    metadata?: MessageSaveMetadata,
+    reservation?: CheckpointReservation,
   ) {
+    const claim = fixedScheduleClaim(deps);
     if (!userId) {
       throw new Error('User not authenticated');
     }
@@ -937,6 +1418,30 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       return;
     }
 
+    if (
+      metadata?.requireParent &&
+      (metadata.insertOnly ||
+        !params.parentMessageId ||
+        params.parentMessageId === (params.newMessageId ?? params.messageId))
+    ) {
+      return null;
+    }
+
+    const fence = getGenerationWrites();
+    const messageId = params.newMessageId ?? params.messageId;
+    let reserved: GenerationTarget | undefined;
+    if (fence && fence.user === userId && fence.conversationId === conversationId) {
+      if (!messageId) throw new Error('Missing fenced generation message identity');
+      reserved =
+        (await createGenerationFenceStorage(mongoose).reserveMessage(
+          fence,
+          fence.epoch,
+          messageId,
+        )) ?? undefined;
+      if (reserved == null || (reservation && reservation.id.toHexString() !== reserved.id))
+        return null;
+    }
+    const target = reserved?.id;
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
       const update: Record<string, unknown> = {
@@ -944,15 +1449,44 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         user: userId,
         messageId: params.newMessageId || params.messageId,
       };
+      delete update.artifactRevisions;
+      delete update.checkpointReservation;
+      delete update.playgroundEdge;
+      delete update.playgroundSequence;
+      delete update.playgroundTurn;
+      delete update.playgroundOrigin;
+      delete update.snapshotOwner;
+      delete update.privateText;
+      delete update.privacyRevision;
+      delete update.privateTextTokens;
+      if (metadata?.privateText != null) {
+        if (params.isCreatedByUser !== true || typeof params.text !== 'string') {
+          throw new Error('Private text requires a user message.');
+        }
+        update.privateText = metadata.privateText.envelope;
+        update.privacyRevision = metadata.privateText.revision;
+      }
       delete update.isTemporary;
       delete update.expiredAt;
       let retentionOnInsert: { expiredAt: Date; isTemporary: false } | undefined;
 
+      const forcedTemporary = isForcedTemporaryRetention(interfaceConfig?.retentionMode);
       if (expiredAt instanceof Date && !Number.isNaN(expiredAt.getTime())) {
-        if (typeof isTemporary === 'boolean') {
+        if (forcedTemporary) {
+          update.isTemporary = true;
+        } else if (typeof isTemporary === 'boolean') {
           update.isTemporary = isTemporary;
         }
         update.expiredAt = expiredAt;
+      } else if (forcedTemporary) {
+        update.isTemporary = true;
+        try {
+          update.expiredAt = createTempChatExpirationDate(interfaceConfig);
+        } catch (err) {
+          logger.error('Error creating temporary chat expiration date:', err);
+          logger.info(`---\`saveMessage\` context: ${metadata?.context}`);
+          update.expiredAt = createFallbackRetentionDate();
+        }
       } else if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
         if (typeof isTemporary === 'boolean') {
           update.isTemporary = isTemporary;
@@ -997,6 +1531,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         update.expiredAt = null;
       }
 
+      /** Uploads this message references are made safe before it is saved, so a file sweep that
+       *  already read one cannot delete it afterwards. A save that names no deadline writes a row
+       *  that never ends, or leaves a stored one in place, and is held as one that never ends. */
+      await holdFiles(mongoose, referencedFileIds(update as FileReferences), holdScope(userId), {
+        expiredAt:
+          update.expiredAt instanceof Date ? update.expiredAt : retentionOnInsert?.expiredAt,
+      });
+
       /** A response that ends with nothing to carry must drop what an earlier
        * partial save (a disconnect snapshot) stored, or the next turn would seed
        * from stale state; omission never unsets, and the unset rides the same
@@ -1021,31 +1563,202 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       );
       delete update.userSubmittedPaths;
       delete update.userSubmittedMessageFieldPaths;
+      delete update.__v;
       const stampModelOutputOnInsert =
         params.isCreatedByUser === false && params.isUserSubmitted === undefined;
-      const hasProvenance =
-        userSubmittedPaths.length > 0 || userSubmittedMessageFieldPaths.length > 0;
-      const message = hasProvenance
-        ? await findOneAndMergeMessageProvenance(
-            Message,
-            { messageId: params.messageId, user: userId },
-            update,
+      const createdAtOnInsert =
+        metadata?.createdAtOnInsert instanceof Date &&
+        !Number.isNaN(metadata.createdAtOnInsert.getTime())
+          ? metadata.createdAtOnInsert
+          : undefined;
+      if (createdAtOnInsert != null) {
+        /** With Mongoose's own stamp off, a caller-supplied value would rewrite stored rows. */
+        delete update.createdAt;
+      }
+      const snapshot = metadata?.snapshot;
+      const owner = metadata?.snapshotOwner;
+      if (owner && params.unfinished && (snapshot === 'insert' || typeof snapshot === 'object')) {
+        const version = snapshot === 'insert' ? 0 : snapshot.version + 1;
+        update.snapshotOwner = { streamId: owner.streamId, createdAt: owner.createdAt, version };
+      }
+      let identity: QueryFilter<IMessage>;
+      if (target && fence) {
+        identity = {
+          _id: target,
+          generationWriteEpoch: fence.epoch,
+          ...(reservation && {
+            'checkpointReservation.token': reservation.token,
+            'checkpointReservation.until': { $gt: new Date() },
+          }),
+        };
+      } else if (reservation) {
+        identity = {
+          _id: reservation.id,
+          'checkpointReservation.token': reservation.token,
+          'checkpointReservation.until': { $gt: new Date() },
+        };
+      } else {
+        identity = { messageId: params.messageId, user: userId, ...(claim && { conversationId }) };
+      }
+      if (metadata?.artifactEdit) identity.playgroundTurn = null;
+      else identity.playgroundOrigin = { $ne: true };
+      if (reservation?.fresh) {
+        update.expiredAt ??= retentionOnInsert?.expiredAt ?? null;
+        if (retentionOnInsert) update.isTemporary = false;
+        if (stampModelOutputOnInsert) update.isUserSubmitted = false;
+        if (typeof snapshot === 'object') return null;
+      }
+      const artifact = metadata?.artifactEdit;
+      if (artifact) {
+        const path = `artifactRevisions.${artifact.index}`;
+        identity.__v = artifact.version;
+        identity[path] = artifact.revision === 0 ? { $in: [null, 0] } : artifact.revision;
+        update[path] = artifact.revision + 1;
+      }
+      const scope = { user: userId, conversationId };
+      const retention =
+        update.expiredAt instanceof Date ||
+        retentionOnInsert != null ||
+        interfaceConfig?.retentionMode === RetentionMode.ALL;
+      const claimWrite = claim && (() => claim(scope, { retention, session: deps.saveSession }));
+      if (target && (metadata?.insertOnly || snapshot === 'insert' || snapshot === 'promote')) {
+        const placeholder = `generation-reservation:${target}`;
+        if (snapshot === 'promote') {
+          identity.$or = [{ messageId: placeholder }, { unfinished: true }];
+        } else {
+          identity.messageId = placeholder;
+        }
+      } else if (
+        !reservation?.fresh &&
+        (metadata?.insertOnly || snapshot === 'insert' || snapshot === 'promote')
+      ) {
+        if (metadata?.privateText != null) {
+          throw new Error('A private message cannot use the ordinary insert-only writer.');
+        }
+        const now = new Date();
+        if (claimWrite) await claimWrite();
+        const existingOrInserted = await Message.findOneAndUpdate(
+          identity,
+          {
+            $setOnInsert: {
+              ...update,
+              ...(snapshot && stampModelOutputOnInsert && { isUserSubmitted: false }),
+              ...(userSubmittedPaths.length > 0 && { userSubmittedPaths }),
+              ...(userSubmittedMessageFieldPaths.length > 0 && { userSubmittedMessageFieldPaths }),
+              ...retentionOnInsert,
+              createdAt: createdAtOnInsert ?? now,
+              updatedAt: now,
+            },
+          },
+          {
+            upsert: !reservation,
+            new: true,
+            timestamps: false,
+            includeResultMetadata: true,
+            session: deps.saveSession,
+          },
+        );
+        if (!existingOrInserted.value) return null;
+        if (!snapshot || existingOrInserted.lastErrorObject?.updatedExisting === false) {
+          return await reconcileSaved(existingOrInserted.value);
+        }
+        if (snapshot !== 'promote' || existingOrInserted.value?.unfinished !== true) {
+          return null;
+        }
+        identity._id = existingOrInserted.value._id;
+        identity.__v = existingOrInserted.value.__v ?? null;
+        identity.unfinished = true;
+      } else if (typeof snapshot === 'object') {
+        identity._id = snapshot.id;
+        identity.__v = snapshot.version;
+        identity.unfinished = true;
+      }
+      const fencedTarget = target && fence ? { generationWriteEpoch: fence.epoch } : {};
+      const write = (filter: QueryFilter<IMessage>, fresh = false) =>
+        writeMessage(
+          filter,
+          {
+            ...(fresh && {
+              createdAt: createdAtOnInsert ?? new Date(),
+              // The placeholder's own expiry must not outlive it into the stored message.
+              expiredAt: null,
+              ...(stampModelOutputOnInsert && { isUserSubmitted: false }),
+              ...retentionOnInsert,
+            }),
+            ...update,
             userSubmittedPaths,
             userSubmittedMessageFieldPaths,
-            { upsert: true, stampModelOutputOnInsert, unsetContextMeta, retentionOnInsert },
-          )
-        : await Message.findOneAndUpdate(
-            { messageId: params.messageId, user: userId },
-            buildMessageSaveUpdate(update, {
-              stampModelOutputOnInsert,
-              unsetContextMeta,
-              retentionOnInsert,
-            }),
-            { upsert: true, new: true },
-          );
+          },
+          {
+            upsert: target == null && !reservation && !snapshot && !artifact,
+            materializing: fresh,
+            claimWrite,
+            stampModelOutputOnInsert: !target && !reservation && stampModelOutputOnInsert,
+            unsetContextMeta,
+            retentionOnInsert: target || reservation ? undefined : retentionOnInsert,
+            createdAtOnInsert: target ? undefined : createdAtOnInsert,
+            unsetPrivateText:
+              metadata?.privateText == null && Object.prototype.hasOwnProperty.call(update, 'text'),
+          },
+        );
 
-      if (message == null) {
-        return message;
+      let message: IMessage | null = null;
+      if (target && typeof snapshot !== 'object' && !artifact) {
+        const { $or: _snapshotAlternatives, ...freshIdentity } = identity;
+        // A row this generation already stored is no longer a placeholder.
+        if (reserved?.fresh !== false) {
+          message = await write(
+            { ...freshIdentity, messageId: `generation-reservation:${target}` },
+            true,
+          );
+        }
+        if (message == null && metadata?.insertOnly && !snapshot) {
+          message = await Message.findOne({ ...identity, messageId, user: userId });
+        } else if (message == null && !identity.messageId) {
+          message = await write({ ...identity, messageId, user: userId });
+        }
+      } else {
+        message = await write(identity);
+      }
+      if (message == null) return message;
+      if (reserved) reserved.fresh = false;
+
+      const fenceFilter = fencedTarget;
+      if (metadata?.requireParent) {
+        const scope = { user: userId, conversationId };
+        let verified = false;
+        try {
+          verified = !!(await Message.exists({ ...scope, messageId: params.parentMessageId })
+            .read('primary')
+            .session(deps.saveSession ?? null));
+        } finally {
+          if (!verified) {
+            // A retry or concurrent edit may already own a newer revision of this row.
+            await Message.deleteOne(
+              {
+                ...scope,
+                _id: message._id,
+                ...fenceFilter,
+                __v: message.get('__v'),
+                updatedAt: message.updatedAt,
+              },
+              { session: deps.saveSession },
+            );
+          }
+        }
+        if (!verified) {
+          if (reserved) reserved.fresh = true;
+          return null;
+        }
+      }
+
+      if (forcedTemporary) {
+        const deadline = await stampForcedRetention(
+          { userId, interfaceConfig },
+          { conversationId, messageIds: [message.messageId] },
+          message.expiredAt ?? undefined,
+        );
+        if (deadline) message.expiredAt = deadline;
       }
 
       /** Reuse the saved row's chat type when callers omit it, preserving existing deadlines. */
@@ -1056,14 +1769,16 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         message.expiredAt == null
       ) {
         const deadline = createChatExpirationDate(interfaceConfig, message.isTemporary === true);
+        if (claimWrite) await claimWrite();
         const result = await Message.updateOne(
           {
             _id: message._id,
+            ...fenceFilter,
             expiredAt: null,
             isTemporary: message.isTemporary === true ? true : { $ne: true },
           },
           { $set: { expiredAt: deadline } },
-          { timestamps: false },
+          { timestamps: false, session: deps.saveSession },
         );
         if (result.modifiedCount > 0) {
           message.expiredAt = deadline;
@@ -1077,14 +1792,28 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
           (message.isTemporary === false && message.$isDefault('isTemporary')))
       ) {
         await Message.updateOne(
-          { _id: message._id, isTemporary: { $ne: false } },
+          { _id: message._id, ...fenceFilter, isTemporary: { $ne: false } },
           { $set: { isTemporary: false } },
+          { session: deps.saveSession },
         );
         message.isTemporary = false;
       }
 
-      return message.toObject();
+      const saved = await reconcileSaved(message, fencedTarget.generationWriteEpoch);
+      if (saved == null && reserved) reserved.fresh = true;
+      return saved;
     } catch (err: unknown) {
+      if (err instanceof FixedScheduleConflict) throw err;
+      if ((reservation || target) && isDuplicateKeyError(err)) return null;
+      if (reservation) throw err;
+      if (metadata?.snapshot && isDuplicateKeyError(err) && !deps.saveSession) return null;
+      if (
+        deps.saveSession ||
+        metadata?.requireParent ||
+        metadata?.snapshot ||
+        metadata?.artifactEdit
+      )
+        throw err;
       logger.error('Error saving message:', err);
       logger.info(`---\`saveMessage\` context: ${metadata?.context}`);
 
@@ -1099,12 +1828,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
             user: userId,
           });
 
-          if (existingMessage) {
-            return existingMessage.toObject();
+          if (existingMessage && (!claim || existingMessage.conversationId === conversationId)) {
+            if (claim) await claim({ user: userId, conversationId }, { session: deps.saveSession });
+            return await reconcileSaved(existingMessage);
           }
 
           return undefined;
         } catch (findError) {
+          if (findError instanceof FixedScheduleConflict) throw findError;
           logger.warn(
             `Could not retrieve existing message with ID ${params.messageId}: ${(findError as Error).message}`,
           );
@@ -1122,119 +1853,199 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   async function bulkSaveMessages(
     messages: Array<Record<string, unknown>>,
     overrideTimestamp = false,
+    provenance?: { privateTextTokens: ReadonlyMap<string, readonly string[]> },
   ) {
+    const claim = fixedScheduleClaim(deps);
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
+      const scopes = claim
+        ? new Map<string, { user: string; conversationId: string; retention: boolean }>()
+        : undefined;
       const bulkOps = messages.map((message) => {
-        const normalizedMessage = { ...message };
-        const provenance = capNormalizedProvenance(
+        const { user, conversationId } = message;
+        if (scopes) {
+          if (
+            typeof user !== 'string' ||
+            !user ||
+            typeof conversationId !== 'string' ||
+            !conversationId
+          )
+            throw new FixedScheduleConflict();
+          const key = JSON.stringify([user, conversationId]);
+          const scope = scopes.get(key);
+          const retention = message.expiredAt != null || message.isTemporary === true;
+          if (scope) scope.retention ||= retention;
+          else scopes.set(key, { user, conversationId, retention });
+        }
+        const normalizedMessage = sanitizeMessageUpdate(message);
+        delete normalizedMessage.playgroundOrigin;
+        delete normalizedMessage.snapshotOwner;
+        delete normalizedMessage.privateText;
+        delete normalizedMessage.privacyRevision;
+        delete normalizedMessage.privateTextTokens;
+        const tokens = provenance?.privateTextTokens.get(String(message.messageId));
+        const text = message.text;
+        if (
+          tokens?.length &&
+          tokens.length <= 4096 &&
+          message.isCreatedByUser === true &&
+          typeof text === 'string'
+        ) {
+          normalizedMessage.privateTextTokens = tokens.filter(
+            (token) =>
+              /^\[(?:EMAIL|PHONE|NAME|CREDENTIAL|CUSTOM)_\d+_[a-f0-9]{32}\]$/.test(token) &&
+              text.includes(token),
+          );
+        }
+        const submittedProvenance = capNormalizedProvenance(
           normalizeUserSubmittedPaths(message.userSubmittedPaths),
           normalizeUserSubmittedMessageFieldPaths(message.userSubmittedMessageFieldPaths),
         );
-        if (provenance.userSubmittedPaths.length > 0) {
-          normalizedMessage.userSubmittedPaths = provenance.userSubmittedPaths;
+        if (submittedProvenance.userSubmittedPaths.length > 0) {
+          normalizedMessage.userSubmittedPaths = submittedProvenance.userSubmittedPaths;
         } else {
           delete normalizedMessage.userSubmittedPaths;
         }
-        if (provenance.userSubmittedMessageFieldPaths.length > 0) {
+        if (submittedProvenance.userSubmittedMessageFieldPaths.length > 0) {
           normalizedMessage.userSubmittedMessageFieldPaths =
-            provenance.userSubmittedMessageFieldPaths;
+            submittedProvenance.userSubmittedMessageFieldPaths;
         } else {
           delete normalizedMessage.userSubmittedMessageFieldPaths;
         }
-        if (provenance.promoteWholeMessage) {
+        if (submittedProvenance.promoteWholeMessage) {
           normalizedMessage.isUserSubmitted = true;
         }
         return {
           updateOne: {
-            filter: { messageId: message.messageId },
-            update: normalizedMessage,
+            filter: {
+              messageId: message.messageId,
+              playgroundOrigin: { $ne: true },
+              ...(user != null ? { user } : {}),
+              ...(claim && { conversationId }),
+            },
+            update: {
+              $set: normalizedMessage,
+              $inc: { __v: 1 },
+              $unset: {
+                privateText: 1,
+                privacyRevision: 1,
+                ...(normalizedMessage.privateTextTokens == null && { privateTextTokens: 1 }),
+              },
+            },
             timestamps: !overrideTimestamp,
             upsert: true,
           },
         };
       });
-      const result = await tenantSafeBulkWrite(Message, bulkOps);
-      return result;
+      if (claim && scopes) {
+        // Admit the whole batch before any child write. One claim per destination, not per row.
+        for (const { user, conversationId, retention } of scopes.values()) {
+          await claim({ user, conversationId }, { retention });
+        }
+      }
+      await holdRows(
+        mongoose,
+        messages.map((message) => ({
+          user: message.user,
+          expiredAt: message.expiredAt,
+          ids: referencedFileIds(message as FileReferences),
+        })),
+      );
+      // Keep no-App imports batched. The atomic predicate makes a race with App attachment
+      // creation collide on the unique key, at which point only that row uses guarded admission.
+      const guarded: typeof bulkOps = [];
+      const ordinary = bulkOps.filter((op) => {
+        if (hasBoundAppSnapshots(op.updateOne.update.$set.attachments)) {
+          guarded.push(op);
+          return false;
+        }
+        return true;
+      });
+      let result:
+        | {
+            matchedCount: number;
+            modifiedCount: number;
+            upsertedCount: number;
+            upsertedIds: Record<number, unknown>;
+          }
+        | undefined;
+      const repaired = {
+        matchedCount: 0,
+        modifiedCount: 0,
+        upsertedCount: 0,
+        upsertedIds: {} as Record<number, unknown>,
+      };
+      if (ordinary.length) {
+        try {
+          result = await tenantSafeBulkWrite(
+            Message,
+            ordinary.map((op) => ({
+              updateOne: {
+                ...op.updateOne,
+                filter: { ...op.updateOne.filter, ...NO_BOUND_APPS },
+              },
+            })),
+            { ordered: false },
+          );
+        } catch (error) {
+          const failure = error as {
+            writeErrors?: Array<{ code: number; index: number }>;
+            result?: typeof result;
+          };
+          if (
+            !failure.writeErrors?.length ||
+            failure.writeErrors.some((item) => item.code !== 11000)
+          )
+            throw error;
+          result = failure.result;
+          for (const { index } of failure.writeErrors) guarded.push(ordinary[index]);
+        }
+      }
+      // Ordinary imports stay batched; exceptional App rows are admitted one at a time.
+      for (const op of guarded) {
+        const { filter, update } = op.updateOne;
+        const { user, conversationId } = filter;
+        await writeMessage(filter as QueryFilter<IMessage>, update.$set, {
+          claimWrite:
+            claim && typeof user === 'string' && typeof conversationId === 'string'
+              ? () =>
+                  claim(
+                    { user, conversationId },
+                    {
+                      retention: update.$set.expiredAt != null || update.$set.isTemporary === true,
+                    },
+                  )
+              : undefined,
+          upsert: true,
+          unsetPrivateText: true,
+          timestamps: !overrideTimestamp,
+          onWrite: (inserted, id) => {
+            if (inserted) {
+              repaired.upsertedCount++;
+              repaired.upsertedIds[bulkOps.indexOf(op)] = id;
+            } else {
+              repaired.matchedCount++;
+              repaired.modifiedCount++;
+            }
+          },
+        });
+      }
+      if (!guarded.length) return result;
+      const upsertedIds: Record<number, unknown> = { ...repaired.upsertedIds };
+      for (const [index, id] of Object.entries(result?.upsertedIds ?? {})) {
+        upsertedIds[bulkOps.indexOf(ordinary[Number(index)])] = id;
+      }
+      return {
+        insertedCount: 0,
+        deletedCount: 0,
+        insertedIds: {},
+        upsertedIds,
+        matchedCount: (result?.matchedCount ?? 0) + repaired.matchedCount,
+        modifiedCount: (result?.modifiedCount ?? 0) + repaired.modifiedCount,
+        upsertedCount: (result?.upsertedCount ?? 0) + repaired.upsertedCount,
+      };
     } catch (err) {
       logger.error('Error saving messages in bulk:', err);
-      throw err;
-    }
-  }
-
-  /**
-   * Records a message in the database (no UUID validation).
-   */
-  async function recordMessage({
-    user,
-    endpoint,
-    messageId,
-    conversationId,
-    parentMessageId,
-    ...rest
-  }: {
-    user: string;
-    endpoint?: string;
-    messageId: string;
-    conversationId?: string;
-    parentMessageId?: string;
-    [key: string]: unknown;
-  }) {
-    try {
-      const Message = mongoose.models.Message as Model<IMessage>;
-      const provenance = capNormalizedProvenance(
-        normalizeUserSubmittedPaths(rest.userSubmittedPaths),
-        normalizeUserSubmittedMessageFieldPaths(rest.userSubmittedMessageFieldPaths),
-      );
-      const {
-        userSubmittedPaths: _userSubmittedPaths,
-        userSubmittedMessageFieldPaths: _userSubmittedMessageFieldPaths,
-        ...safeRest
-      } = rest;
-      const message = {
-        user,
-        endpoint,
-        messageId,
-        conversationId,
-        parentMessageId,
-        ...safeRest,
-        ...(provenance.userSubmittedPaths.length > 0 && {
-          userSubmittedPaths: provenance.userSubmittedPaths,
-        }),
-        ...(provenance.userSubmittedMessageFieldPaths.length > 0 && {
-          userSubmittedMessageFieldPaths: provenance.userSubmittedMessageFieldPaths,
-        }),
-        ...(provenance.promoteWholeMessage && { isUserSubmitted: true }),
-      };
-      const update =
-        rest.isCreatedByUser === false &&
-        rest.isUserSubmitted === undefined &&
-        !provenance.promoteWholeMessage
-          ? { $set: message, $setOnInsert: { isUserSubmitted: false } }
-          : message;
-
-      return await Message.findOneAndUpdate({ user, messageId }, update, {
-        upsert: true,
-        new: true,
-      });
-    } catch (err) {
-      logger.error('Error recording message:', err);
-      throw err;
-    }
-  }
-
-  /**
-   * Updates the text of a message.
-   */
-  async function updateMessageText(
-    userId: string,
-    { messageId, text }: { messageId: string; text: string },
-  ) {
-    try {
-      const Message = mongoose.models.Message as Model<IMessage>;
-      await Message.updateOne({ messageId, user: userId }, { text });
-    } catch (err) {
-      logger.error('Error updating message text:', err);
       throw err;
     }
   }
@@ -1346,6 +2157,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     stepMatch: string | null | undefined,
     fallback?: SteplessToolCallFallback,
   ): Promise<{ matched: boolean; unfinished: boolean }> {
+    const claim = fixedScheduleClaim(deps);
     /** One source of truth for which content part this settle may touch:
      * `prefix: ''` yields the `$elemMatch` document filter, `prefix: 'part.'`
      * the arrayFilters element filter — the same predicate in one dialect,
@@ -1400,7 +2212,8 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         }
       }
     }
-    const mergingAttachments = attachments !== undefined && attachments.length > 0;
+    const incomingAttachments = attachments ?? [];
+    const mergingAttachments = incomingAttachments.length > 0;
     if (Object.keys(partPatch).length === 0 && !mergingAttachments) {
       return { matched: false, unfinished: false };
     }
@@ -1415,11 +2228,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         : {}),
     };
     const settleUpdate = {
+      $inc: { __v: 1 },
       ...(Object.keys(settlePatch).length > 0 ? { $set: settlePatch } : {}),
       ...(disarmWakeup
         ? { $unset: { 'content.$[part].tool_call.backgroundTask.completionWakeup': 1 } }
         : {}),
     };
+    const claimWrite = claim && (() => claim({ user: userId, conversationId }));
     const settleOptions = {
       new: true,
       projection: { unfinished: 1 },
@@ -1439,6 +2254,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
        * deliver the same result. A crash between the writes is healed by the
        * settle retry, whose claim write no-ops against its own stamp. */
       if (fallback == null && backgroundTask?.resultClaim != null) {
+        if (claimWrite) await claimWrite();
         await Message.updateOne(
           messageFilter,
           {
@@ -1454,12 +2270,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         );
       }
       if (!mergingAttachments) {
-        const result = await Message.findOneAndUpdate(
-          messageFilter,
+        if (claimWrite) await claimWrite();
+        const fast = await Message.findOneAndUpdate(
+          { ...messageFilter, ...NO_BOUND_APPS },
           settleUpdate,
           settleOptions,
         ).lean<{ unfinished?: boolean } | null>();
-        return { matched: result != null, unfinished: result?.unfinished === true };
+        if (fast) return { matched: true, unfinished: fast.unfinished === true };
+        // Either absent, or a bound-App row needs an exact candidate even for tiny results.
       }
       /** Dedupe key mirrors the resume merge: `file_id ?? filepath`, so
        * download-fallback attachments (no `file_id`, only a filepath) stay
@@ -1471,7 +2289,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
        * agent's attachment under the same id/key must survive (missing agent
        * identity = legacy wildcard). */
       const attachmentKeys = new Set(
-        attachments
+        incomingAttachments
           .map((attachment) => {
             const { file_id, filepath } = attachment as { file_id?: unknown; filepath?: unknown };
             return typeof file_id === 'string' ? file_id : filepath;
@@ -1496,33 +2314,111 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         if (stepId != null && entryStep !== null && entryStep !== stepId) return false;
         return true;
       };
-      /** The old pipeline replaced-and-appended `attachments` in one atomic
-       * write; classic `$pull` and `$push` conflict on one field and splitting
-       * them opens a window where a crash strips attachments and concurrent
-       * re-applications duplicate them. Instead: read the array, merge it here
-       * with the exact semantics the old `$filter`/`$concatArrays` had, and
-       * write everything back in ONE update fenced on the array being unchanged
-       * — the same guarded full-array compare-and-swap this file already uses
-       * for `subagentTask.controlReceipts`. A lost fence means a concurrent
-       * writer advanced the array; re-reading converges to exactly one copy. */
+      /** Classic `$pull` and `$push` conflict on the same field. Keep merge and
+       * part patch in one update; ordinary attachments retain the preexisting
+       * array compare-and-swap. For bound Apps, a large array in BOTH the filter
+       * and update exceeds MongoDB's 16 MiB command limit even when the resulting
+       * document fits. Use the small `__v` fence instead: every save with
+       * attachments and every background settle increments it. A lost fence is
+       * re-read and re-budgeted before retrying the combined write. */
+      const incomingApp = hasBoundAppSnapshots(incomingAttachments);
       for (let attempt = 0; attempt < ATTACHMENT_MERGE_CAS_ATTEMPTS; attempt += 1) {
         const row = await Message.findOne(messageFilter)
-          .select({ _id: 1, attachments: 1 })
-          .lean<{ _id: Types.ObjectId; attachments?: unknown[] } | null>();
+          .select(incomingApp ? privateMessagePaths() : { _id: 1, attachments: 1, __v: 1 })
+          .lean<
+            | (Record<string, unknown> & {
+                _id: Types.ObjectId;
+                attachments?: unknown[];
+                __v?: number;
+              })
+            | null
+          >();
         if (row == null) {
           return { matched: false, unfinished: false };
         }
-        const prior = Array.isArray(row.attachments) ? row.attachments : [];
-        const merged = [...prior.filter((entry) => !replacesEntry(entry)), ...attachments];
+        const hasApps = incomingApp || hasBoundAppSnapshots(row.attachments);
+        /** Avoid materializing the whole message for ordinary file attachments. */
+        const current =
+          hasApps && !incomingApp
+            ? await Message.findOne({
+                ...messageFilter,
+                _id: row._id,
+                __v: row.__v ?? null,
+              })
+                .select(privateMessagePaths())
+                .lean<
+                  | (Record<string, unknown> & { _id: Types.ObjectId; attachments?: unknown[] })
+                  | null
+                >()
+            : row;
+        if (current == null) continue;
+        const prior = Array.isArray(current.attachments) ? current.attachments : [];
+        const merged = [...prior.filter((entry) => !replacesEntry(entry)), ...incomingAttachments];
+        let admitted = merged;
+        if (hasApps) {
+          const content = Array.isArray(current.content) ? current.content : [];
+          const nextContent = content.map((entry) => {
+            if (entry == null || typeof entry !== 'object') return entry;
+            const part = entry as {
+              type?: unknown;
+              agentId?: unknown;
+              tool_call?: {
+                id?: unknown;
+                stepId?: unknown;
+                agentId?: unknown;
+                backgroundTask?: Record<string, unknown>;
+              };
+            };
+            // Exactly the agentOwnershipFilter precedence: part agent, then call agent, then wildcard.
+            const owner = part.agentId ?? part.tool_call?.agentId;
+            if (
+              part.type !== 'tool_call' ||
+              part.tool_call?.id !== toolCallId ||
+              (stepId != null && part.tool_call.stepId !== stepId) ||
+              (agentId != null && owner != null && owner !== agentId)
+            )
+              return entry;
+            const task = { ...part.tool_call.backgroundTask };
+            if (backgroundTask) {
+              Object.assign(task, {
+                version: 1,
+                taskId: backgroundTask.taskId,
+                toolName: backgroundTask.toolName,
+                status: backgroundTask.status,
+                cancelled: backgroundTask.cancelled === true,
+                settledAt: backgroundTask.settledAt,
+              });
+              if (backgroundTask.completionReceipt) task.completionReceipt = true;
+              if (backgroundTask.completionWakeup) task.completionWakeup = true;
+              else delete task.completionWakeup;
+            }
+            return {
+              ...part,
+              tool_call: {
+                ...part.tool_call,
+                ...(output !== undefined && { output }),
+                ...((output !== undefined || backgroundTask != null) &&
+                  markBackgrounded && { backgrounded: true }),
+                ...(backgroundTask && { backgroundTask: task }),
+              },
+            };
+          });
+          admitted = (
+            await prepareAppUpdate({ attachments: merged, content: nextContent }, current)
+          ).attachments as unknown[];
+        }
+        if (claimWrite) await claimWrite();
         const result = await Message.findOneAndUpdate(
           {
             ...messageFilter,
-            _id: row._id,
-            attachments: row.attachments == null ? null : row.attachments,
+            _id: current._id,
+            ...(hasApps
+              ? { __v: current.__v ?? null }
+              : { attachments: current.attachments == null ? null : current.attachments }),
           },
           {
             ...settleUpdate,
-            $set: { ...settlePatch, attachments: merged },
+            $set: { ...settlePatch, attachments: admitted },
           },
           settleOptions,
         ).lean<{ unfinished?: boolean } | null>();
@@ -1555,7 +2451,15 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   function readBackgroundToolResultClaim(
     row: Pick<IMessage, 'content'>,
     taskId: string,
-  ): { kind: 'manual' | 'wakeup'; claimId: string; generationId?: string } | undefined {
+  ):
+    | {
+        kind: 'manual' | 'wakeup';
+        claimId: string;
+        generationId?: string;
+        batchId?: string;
+        receiptReconciled?: true;
+      }
+    | undefined {
     for (const part of row.content ?? []) {
       if (part == null || typeof part !== 'object' || Array.isArray(part)) {
         continue;
@@ -1565,7 +2469,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
           tool_call?: {
             backgroundTask?: {
               taskId?: unknown;
-              resultClaim?: { kind?: unknown; claimId?: unknown; generationId?: unknown };
+              resultClaim?: {
+                kind?: unknown;
+                claimId?: unknown;
+                generationId?: unknown;
+                batchId?: unknown;
+                receiptReconciled?: unknown;
+              };
             };
           };
         }
@@ -1582,6 +2492,8 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         return {
           kind: claim.kind,
           claimId: claim.claimId,
+          ...(typeof claim.batchId === 'string' && { batchId: claim.batchId }),
+          ...(claim.receiptReconciled === true && { receiptReconciled: true }),
           ...(typeof claim.generationId === 'string' && claim.generationId.length > 0
             ? { generationId: claim.generationId }
             : {}),
@@ -1593,7 +2505,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
 
   function parseBackgroundToolResults(
     message: IMessage,
-    claim: { kind: 'manual' | 'wakeup'; claimId: string },
+    claim: { kind: 'manual' | 'wakeup'; claimId: string; batchId?: string },
   ): BackgroundToolResultRecord[] {
     const results: BackgroundToolResultRecord[] = [];
     for (const part of message.content ?? []) {
@@ -1612,7 +2524,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
             status?: unknown;
             cancelled?: unknown;
             settledAt?: unknown;
-            resultClaim?: { kind?: unknown; claimId?: unknown };
+            resultClaim?: { kind?: unknown; claimId?: unknown; batchId?: unknown };
           };
         };
       };
@@ -1624,7 +2536,8 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         typeof task.toolName !== 'string' ||
         (task.status !== 'completed' && task.status !== 'error') ||
         task.resultClaim?.kind !== claim.kind ||
-        task.resultClaim.claimId !== claim.claimId
+        task.resultClaim.claimId !== claim.claimId ||
+        task.resultClaim.batchId !== claim.batchId
       ) {
         continue;
       }
@@ -1705,9 +2618,11 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     kind,
     claimId,
     generationId,
+    batchId,
     allowUnfinished = false,
     limit = kind === 'wakeup' ? 8 : 1,
     maxMetadataChars,
+    settle,
   }: Parameters<
     MessageMethods['claimBackgroundToolResults']
   >[0]): Promise<BackgroundToolResultClaim> {
@@ -1716,6 +2631,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     if (
       (requestedMessageId != null &&
         (requestedMessageId.length === 0 || requestedMessageId.length > 256)) ||
+      (batchId != null && (batchId.length === 0 || batchId.length > 128 || kind !== 'wakeup')) ||
       taskId.length === 0 ||
       taskId.length > 256 ||
       claimId.length === 0 ||
@@ -1786,7 +2702,10 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     }
     const recoveredSource = requestedMessageId == null ? { messageId: resolvedMessageId } : {};
     const requestedClaim = readBackgroundToolResultClaim(row, taskId);
-    const replaying = requestedClaim?.kind === kind && requestedClaim.claimId === claimId;
+    const replaying =
+      requestedClaim?.kind === kind &&
+      requestedClaim.claimId === claimId &&
+      requestedClaim.batchId === batchId;
     const candidates: string[] = [];
     const costs = new Map<string, number>();
     let receiptBacked = false;
@@ -1805,8 +2724,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       }
       const terminal = task?.status === 'completed' || task?.status === 'error';
       const wakeupEligible = kind !== 'wakeup' || task?.completionWakeup === true;
-      const resultClaim = task?.resultClaim as { kind?: unknown; claimId?: unknown } | undefined;
-      const replay = resultClaim?.kind === kind && resultClaim.claimId === claimId;
+      const resultClaim = task?.resultClaim as
+        | { kind?: unknown; claimId?: unknown; batchId?: unknown }
+        | undefined;
+      const replay =
+        resultClaim?.kind === kind &&
+        resultClaim.claimId === claimId &&
+        resultClaim.batchId === batchId;
       const sameAgent =
         agentId == null ||
         partAgentId == null ||
@@ -1817,6 +2741,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       const claimable =
         terminal && wakeupEligible && sameAgent && (replaying ? replay : resultClaim == null);
       if (candidateId === taskId) {
+        if (claimable && !replaying && settle != null && kind === 'wakeup') {
+          const stamp = task?.settledAt;
+          const settledAt = stamp instanceof Date ? stamp.getTime() : Date.parse(String(stamp));
+          const until = settle.until;
+          if (settledAt > (settle.parentCompletedAt ?? 0) && until > settle.now) {
+            return { status: 'settling', until: new Date(until) };
+          }
+        }
         receiptBacked = task?.completionReceipt === true;
         if (claimable) {
           requestedState = 'ready';
@@ -1887,105 +2819,103 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       kind,
       claimId,
       claimedAt,
+      ...(batchId != null && { batchId }),
       ...(kind === 'manual' && requestedGenerationId != null
         ? { generationId: requestedGenerationId }
         : {}),
     };
-    const updated = await Message.findOneAndUpdate(
-      {
-        user: userId,
-        conversationId,
-        messageId: resolvedMessageId,
-        ...(kind === 'manual' && allowUnfinished ? {} : { unfinished: { $ne: true } }),
-        content: {
-          $elemMatch: {
-            type: 'tool_call',
-            'tool_call.backgroundTask.taskId': taskId,
-            'tool_call.backgroundTask.status': { $in: ['completed', 'error'] },
-            ...(kind === 'wakeup' ? { 'tool_call.backgroundTask.completionWakeup': true } : {}),
-            ...(replaying
-              ? {
-                  'tool_call.backgroundTask.resultClaim.kind': kind,
-                  'tool_call.backgroundTask.resultClaim.claimId': claimId,
-                }
-              : /** Missing OR stored null: the in-memory claimable scan, the
-                 * claim arrayFilters, and the settle stamp all treat a null
-                 * claim as unclaimed, and the subfield-preserving settle write
-                 * keeps a persisted null a whole-object rewrite used to drop.
-                 * `$exists: false` here would strand such a part as terminal
-                 * but permanently unclaimable. */
-                { 'tool_call.backgroundTask.resultClaim': null }),
-          },
+    const claimFilter: QueryFilter<IMessage> = {
+      user: userId,
+      conversationId,
+      messageId: resolvedMessageId,
+      ...(kind === 'manual' && allowUnfinished ? {} : { unfinished: { $ne: true } }),
+      content: {
+        $elemMatch: {
+          type: 'tool_call',
+          'tool_call.backgroundTask.taskId': taskId,
+          'tool_call.backgroundTask.status': { $in: ['completed', 'error'] },
+          ...(kind === 'wakeup' ? { 'tool_call.backgroundTask.completionWakeup': true } : {}),
+          ...(replaying
+            ? {
+                'tool_call.backgroundTask.resultClaim.kind': kind,
+                'tool_call.backgroundTask.resultClaim.claimId': claimId,
+                'tool_call.backgroundTask.resultClaim.batchId': batchId ?? null,
+              }
+            : /** Missing OR stored null: the in-memory claimable scan, the
+               * claim arrayFilters, and the settle stamp all treat a null
+               * claim as unclaimed, and the subfield-preserving settle write
+               * keeps a persisted null a whole-object rewrite used to drop.
+               * `$exists: false` here would strand such a part as terminal
+               * but permanently unclaimable. */
+              { 'tool_call.backgroundTask.resultClaim': null }),
         },
-        ...(agentId != null
-          ? {
-              $expr: {
-                $anyElementTrue: {
-                  $map: {
-                    input: { $ifNull: ['$content', []] },
-                    as: 'candidate',
-                    in: {
-                      $and: [
-                        { $eq: ['$$candidate.tool_call.backgroundTask.taskId', taskId] },
-                        {
-                          $in: [
-                            {
-                              $ifNull: [
-                                {
-                                  $ifNull: ['$$candidate.agentId', '$$candidate.tool_call.agentId'],
-                                },
-                                null,
-                              ],
-                            },
-                            [null, agentId],
-                          ],
-                        },
-                      ],
-                    },
+      },
+      ...(agentId != null
+        ? {
+            $expr: {
+              $anyElementTrue: {
+                $map: {
+                  input: { $ifNull: ['$content', []] },
+                  as: 'candidate',
+                  in: {
+                    $and: [
+                      { $eq: ['$$candidate.tool_call.backgroundTask.taskId', taskId] },
+                      {
+                        $in: [
+                          {
+                            $ifNull: [
+                              {
+                                $ifNull: ['$$candidate.agentId', '$$candidate.tool_call.agentId'],
+                              },
+                              null,
+                            ],
+                          },
+                          [null, agentId],
+                        ],
+                      },
+                    ],
                   },
                 },
               },
-            }
-          : {}),
-      },
-      /** Stamps the claim onto every part this pass admitted. The filtered
-       * positional operator selects those parts by predicate, so the write
-       * touches only them instead of re-emitting the whole content array, and
-       * needs no read-modify-write. Amazon DocumentDB rejects the
-       * aggregation-pipeline form this replaces. */
-      { $set: { 'content.$[part].tool_call.backgroundTask.resultClaim': claimStamp } },
-      {
-        new: true,
-        projection: { content: 1 },
-        arrayFilters: [
+            },
+          }
+        : {}),
+    };
+    const updated = replaying
+      ? await Message.findOne(claimFilter).select({ content: 1 }).lean<IMessage | null>()
+      : await Message.findOneAndUpdate(
+          claimFilter,
+          /** Stamps the claim onto every part this pass admitted. The filtered
+           * positional operator selects those parts by predicate, so the write
+           * touches only them instead of re-emitting the whole content array, and
+           * needs no read-modify-write. Amazon DocumentDB rejects the
+           * aggregation-pipeline form this replaces. */
+          { $set: { 'content.$[part].tool_call.backgroundTask.resultClaim': claimStamp } },
           {
-            'part.type': 'tool_call',
-            'part.tool_call.backgroundTask.taskId': { $in: candidates },
-            'part.tool_call.backgroundTask.status': { $in: ['completed', 'error'] },
-            ...(kind === 'wakeup'
-              ? { 'part.tool_call.backgroundTask.completionWakeup': true }
-              : {}),
-            $and: [
+            new: true,
+            projection: { content: 1 },
+            arrayFilters: [
               {
-                /** Unclaimed, or already held by this exact claimant (replay). */
-                $or: [
-                  { 'part.tool_call.backgroundTask.resultClaim': null },
+                'part.type': 'tool_call',
+                'part.tool_call.backgroundTask.taskId': { $in: candidates },
+                'part.tool_call.backgroundTask.status': { $in: ['completed', 'error'] },
+                ...(kind === 'wakeup'
+                  ? { 'part.tool_call.backgroundTask.completionWakeup': true }
+                  : {}),
+                $and: [
                   {
-                    'part.tool_call.backgroundTask.resultClaim.kind': kind,
-                    'part.tool_call.backgroundTask.resultClaim.claimId': claimId,
+                    'part.tool_call.backgroundTask.resultClaim': null,
                   },
+                  ...(agentId == null ? [] : [agentOwnershipFilter('part.', agentId)]),
                 ],
               },
-              ...(agentId == null ? [] : [agentOwnershipFilter('part.', agentId)]),
             ],
           },
-        ],
-      },
-    ).lean<IMessage | null>();
+        ).lean<IMessage | null>();
     if (updated == null) {
       return { status: 'not_ready' };
     }
-    const results = parseBackgroundToolResults(updated, { kind, claimId });
+    const results = parseBackgroundToolResults(updated, { kind, claimId, batchId });
     const competingClaim = readBackgroundToolResultClaim(updated, taskId);
     return results.some((result) => result.taskId === taskId)
       ? { status: 'acquired', results, ...recoveredSource }
@@ -1996,21 +2926,82 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         };
   }
 
+  /** Manual ownership is committed only after receipt arbitration completes. */
+  async function confirmBackgroundToolResultClaim(
+    input: Parameters<MessageMethods['confirmBackgroundToolResultClaim']>[0],
+  ): Promise<boolean> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const identity = {
+      'tool_call.backgroundTask.taskId': input.taskId,
+      'tool_call.backgroundTask.resultClaim.kind': 'manual',
+      'tool_call.backgroundTask.resultClaim.claimId': input.claimId,
+    };
+    try {
+      const confirmed = await Message.updateOne(
+        {
+          user: input.userId,
+          conversationId: input.conversationId,
+          messageId: input.messageId,
+          content: { $elemMatch: identity },
+        },
+        {
+          $set: { 'content.$[part].tool_call.backgroundTask.resultClaim.receiptReconciled': true },
+        },
+        {
+          arrayFilters: [
+            {
+              'part.tool_call.backgroundTask.taskId': input.taskId,
+              'part.tool_call.backgroundTask.resultClaim.kind': 'manual',
+              'part.tool_call.backgroundTask.resultClaim.claimId': input.claimId,
+            },
+          ],
+        },
+      );
+      return confirmed.matchedCount === 1;
+    } catch (error) {
+      // A lost write reply is not an uncommitted handoff. Read only the exact
+      // manual claim, never manufacture success from another claimant.
+      const committed = await Message.exists({
+        user: input.userId,
+        conversationId: input.conversationId,
+        messageId: input.messageId,
+        content: {
+          $elemMatch: {
+            ...identity,
+            'tool_call.backgroundTask.resultClaim.receiptReconciled': true,
+          },
+        },
+      });
+      if (committed != null) return true;
+      throw error;
+    }
+  }
+
   async function releaseBackgroundToolResultClaims({
     userId,
     conversationId,
     messageId,
     taskIds,
+    allowMissingMessage,
+    onlyIfUnreconciled,
     kind,
     claimId,
+    batchId,
   }: {
     userId: string;
     conversationId: string;
     messageId: string;
     taskIds?: string[];
+    /** Receipt-backed results can precede the message projection. */
+    allowMissingMessage?: true;
+    /** Manual rollback must not erase a committed receipt handoff. */
+    onlyIfUnreconciled?: true;
+    batchId?: string;
     kind: 'manual' | 'wakeup';
     claimId: string;
   }): Promise<boolean> {
+    if (onlyIfUnreconciled === true && kind !== 'manual')
+      throw new TypeError('Unreconciled rollback requires a manual claim');
     if (taskIds?.length === 0) {
       return true;
     }
@@ -2032,6 +3023,10 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
           {
             'part.tool_call.backgroundTask.resultClaim.kind': kind,
             'part.tool_call.backgroundTask.resultClaim.claimId': claimId,
+            'part.tool_call.backgroundTask.resultClaim.batchId': batchId ?? null,
+            ...(onlyIfUnreconciled === true && {
+              'part.tool_call.backgroundTask.resultClaim.receiptReconciled': { $ne: true },
+            }),
             ...(taskIds == null
               ? {}
               : { 'part.tool_call.backgroundTask.taskId': { $in: taskIds } }),
@@ -2046,9 +3041,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         messageId,
         content: { $not: { $type: 'array' } },
       });
-      return arraylessRow != null;
+      if (arraylessRow != null) return true;
+      return (
+        allowMissingMessage === true &&
+        (await Message.exists({ user: userId, conversationId, messageId })) == null
+      );
     }
-    const remaining = parseBackgroundToolResults(updated, { kind, claimId });
+    const remaining = parseBackgroundToolResults(updated, { kind, claimId, batchId });
     return taskIds == null
       ? remaining.length === 0
       : !remaining.some((result) => taskIds.includes(result.taskId));
@@ -2060,28 +3059,93 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   async function updateMessage(
     userId: string,
     message: { messageId: string; [key: string]: unknown },
-    metadata?: { context?: string },
+    metadata?: { context?: string; editPublishedTurn?: boolean },
   ) {
+    const claim = fixedScheduleClaim(deps);
     try {
-      const Message = mongoose.models.Message as Model<IMessage>;
       const { messageId, ...update } = message;
-      const submittedPaths = normalizeUserSubmittedPaths(update.userSubmittedPaths);
-      const submittedMessageFields = normalizeUserSubmittedMessageFieldPaths(
-        update.userSubmittedMessageFieldPaths,
+      delete update.checkpointReservation;
+      delete update.playgroundEdge;
+      delete update.playgroundSequence;
+      delete update.playgroundTurn;
+      delete update.playgroundOrigin;
+      delete update.snapshotOwner;
+      delete update.privateText;
+      delete update.privacyRevision;
+      delete update.privateTextTokens;
+      const protectedFields = [
+        'text',
+        'content',
+        'isCreatedByUser',
+        'sender',
+        'parentMessageId',
+        'isUserSubmitted',
+        'userSubmittedPaths',
+        'userSubmittedMessageFieldPaths',
+      ];
+      const changesHistory = protectedFields.some((field) =>
+        Object.prototype.hasOwnProperty.call(update, field),
       );
-      delete update.userSubmittedPaths;
-      delete update.userSubmittedMessageFieldPaths;
-      const updatedMessage =
-        submittedPaths.length > 0 || submittedMessageFields.length > 0
-          ? await findOneAndMergeMessageProvenance(
-              Message,
-              { messageId, user: userId },
-              update,
-              submittedPaths,
-              submittedMessageFields,
-              { upsert: false },
-            )
-          : await Message.findOneAndUpdate({ messageId, user: userId }, update, { new: true });
+      const Message = mongoose.models.Message as Model<IMessage>;
+      const fence = getGenerationWrites();
+      const scoped = fence?.user === userId ? fence : undefined;
+      const reserved = scoped
+        ? await createGenerationFenceStorage(mongoose).reserveMessage(
+            scoped,
+            scoped.epoch,
+            messageId,
+          )
+        : undefined;
+      if (reserved === null) throw new Error('Message not found or user not authorized.');
+      const target = reserved?.id;
+      const identity = {
+        messageId,
+        user: userId,
+        ...(target &&
+          scoped && {
+            _id: target,
+            conversationId: scoped.conversationId,
+            generationWriteEpoch: scoped.epoch,
+          }),
+      };
+      const changesRetention =
+        Object.prototype.hasOwnProperty.call(update, 'expiredAt') ||
+        Object.prototype.hasOwnProperty.call(update, 'isTemporary');
+      const stored =
+        claim && (changesHistory || changesRetention)
+          ? await Message.findOne(identity)
+              .select('conversationId')
+              .lean<Pick<IMessage, 'conversationId'>>()
+          : null;
+      if (claim && (changesHistory || changesRetention) && !stored) {
+        throw new Error('Message not found or user not authorized.');
+      }
+      const updatedMessage = await writeMessage(
+        {
+          ...identity,
+          ...(stored && { conversationId: stored.conversationId }),
+          ...(changesHistory &&
+            (metadata?.editPublishedTurn
+              ? { playgroundTurn: null }
+              : { playgroundOrigin: { $ne: true } })),
+        },
+        update,
+        {
+          upsert: false,
+          claimWrite:
+            stored && claim
+              ? () =>
+                  claim(
+                    { user: userId, conversationId: stored.conversationId },
+                    {
+                      retention: changesRetention,
+                      session: deps.saveSession,
+                    },
+                  )
+              : undefined,
+          unsetPrivateText: Object.prototype.hasOwnProperty.call(update, 'text'),
+        },
+      );
 
       if (!updatedMessage) {
         throw new Error('Message not found or user not authorized.');
@@ -2100,9 +3164,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         tokenCount: updatedMessage.tokenCount,
         feedback: updatedMessage.feedback,
         endpoint: updatedMessage.endpoint,
+        isTemporary: isTemporaryMessage(updatedMessage),
         langfuseSampled: updatedMessage.langfuseSampled,
         langfuseDestinationIds: updatedMessage.langfuseDestinationIds,
         langfuseRunId: updatedMessage.langfuseRunId,
+        ...(metadata?.context === 'updateFeedback' && {
+          expiredAt: updatedMessage.expiredAt,
+          langfuseCentralTraceExportEnabled: updatedMessage.langfuseCentralTraceExportEnabled,
+        }),
       };
     } catch (err) {
       logger.error('Error updating message:', err);
@@ -2155,7 +3224,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     const Message = mongoose.models.Message as Model<IMessage>;
     const recordsTerminalRejection =
       receipt.status === 'rejected' && receipt.reason === 'task_not_running';
-    const identity = {
+    const identity: QueryFilter<IMessage> = {
       user: userId,
       conversationId,
       ...(tenantId == null ? { tenantId: { $exists: false } } : { tenantId }),
@@ -2204,12 +3273,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     taskId,
     invocationId,
     tenantId,
+    activeOnly = false,
   }: {
     userId: string;
     conversationId: string;
     taskId: string;
     invocationId: string;
     tenantId?: string;
+    activeOnly?: boolean;
   }): Promise<StoredSubagentControlReceipt | null> {
     if (
       userId.length === 0 ||
@@ -2224,6 +3295,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     }
     const Message = mongoose.models.Message as Model<IMessage>;
     const input = await Message.findOne({
+      ...(activeOnly ? activeExpirationFilter<IMessage>() : {}),
       user: userId,
       conversationId,
       ...(tenantId == null ? { tenantId: { $exists: false } } : { tenantId }),
@@ -2388,7 +3460,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     }
     const Message = mongoose.models.Message as Model<IMessage>;
     const messageId = `${taskId}:assistant`;
-    const terminal = ['completed', 'error', 'cancelled'];
+    const terminal = ['completed', 'error', 'cancelled'] as const;
     const claim = {
       kind,
       claimId,
@@ -2488,52 +3560,82 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     return result.modifiedCount === 1;
   }
 
-  /**
-   * Deletes messages in a conversation since a specific message.
-   */
-  async function deleteMessagesSince(
-    userId: string,
-    { messageId, conversationId }: { messageId: string; conversationId: string },
-  ) {
-    try {
-      const Message = mongoose.models.Message as Model<IMessage>;
-      const message = await Message.findOne({ messageId, user: userId }).lean<IMessage>();
-
-      if (message) {
-        const query = Message.find({ conversationId, user: userId });
-        return await query.deleteMany({
-          createdAt: { $gt: message.createdAt },
-        });
-      }
-      return undefined;
-    } catch (err) {
-      logger.error('Error deleting messages:', err);
-      throw err;
+  /** The response ID may change after an early disconnect. Match the writing generation
+   * and the exact version it saved, even when cleanup has only the conversation ID. */
+  const settleCompactionSnapshot: MessageMethods['settleCompactionSnapshot'] = async (
+    job,
+    finalize,
+  ) => {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const identity = {
+      user: job.userId,
+      conversationId: job.conversationId,
+      ...(job.messageId && { messageId: job.messageId }),
+      tenantId: job.tenantId ?? null,
+      unfinished: true,
+      isCreatedByUser: false,
+      'snapshotOwner.streamId': job.streamId,
+      'snapshotOwner.createdAt': job.createdAt,
+      $expr: { $eq: ['$__v', '$snapshotOwner.version'] },
+    };
+    const rows = await Message.find(identity).select('_id __v content').lean();
+    let settled = false;
+    for (const row of rows) {
+      const result = await Message.updateOne(
+        { ...identity, _id: row._id, __v: row.__v },
+        {
+          $set: { content: finalize(row.content ?? []), unfinished: false, error: true },
+          $unset: { snapshotOwner: 1 },
+          $inc: { __v: 1 },
+        },
+      );
+      settled ||= result.modifiedCount === 1;
     }
+    return settled;
+  };
+
+  function redactCheckpoint(row: IMessage) {
+    if (row.summary) row.hasCheckpointSummary = true;
+    delete row.summary;
   }
 
   /**
    * Retrieves messages from the database.
    */
   async function getMessages(
-    filter: FilterQuery<IMessage>,
+    filter: QueryFilter<IMessage>,
     select?: string,
     options: MessageQueryOptions = {},
+    witness?: RowWitness,
   ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
       const query = Message.find(filter);
-      if (select) {
-        query.select(select);
-      }
+      const history = select === CLIENT_MESSAGE_SELECT;
+      const projection = markerProjection(
+        history ? select?.replace('-summary ', '') : select,
+        witness,
+      );
+      if (projection) query.select(projection);
       if (options.sort !== false) {
         query.sort(options.sort ?? { createdAt: 1 });
       }
       if (options.limit != null && options.limit > 0) {
         query.limit(options.limit);
+      } else {
+        /* A full history read materializes every row anyway; the driver's default first batch
+           of 101 only adds a getMore round trip to longer chats. Batches still cap at 16 MB. */
+        query.batchSize(HISTORY_BATCH_SIZE);
       }
 
-      return await query.lean<IMessage[]>();
+      const rows = await hideTrashedMessageFiles(
+        mongoose,
+        await query.lean<IMessage[]>(),
+        typeof filter.user === 'string' ? filter.user : undefined,
+      );
+      if (witness) for (const row of rows) observe(row, witness);
+      if (history) rows.forEach(redactCheckpoint);
+      return rows;
     } catch (err) {
       logger.error('Error getting messages:', err);
       throw err;
@@ -2583,7 +3685,10 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       };
       const activityProjectionAvailable = {
         $and: [
-          { $eq: ['$subagentActivityProjection.version', 1] },
+          { $in: ['$subagentActivityProjection.version', [1, 2]] },
+          {
+            $eq: ['$messageId', { $concat: ['$subagentActivityProjection.taskId', ':assistant'] }],
+          },
           '$_subagentActivityProjectionSourceIsString',
           {
             $lte: [
@@ -2596,8 +3701,28 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       const transcriptAvailable = {
         $and: [
           '$_subagentTranscriptSourceIsString',
+          { $eq: ['$messageId', { $concat: ['$subagentTranscript.taskId', ':assistant'] }] },
           {
             $lte: ['$_subagentTranscriptSourceBytes', SUBAGENT_TRANSCRIPT_SOURCE_BYTE_LIMIT],
+          },
+        ],
+      };
+      // Legacy reprojection is optional: retain the usable projection until the
+      // API validates the current input boundary against the bounded transcript.
+      const legacySteeringTranscriptAvailable = {
+        $and: [
+          { $eq: ['$subagentActivityProjection.version', 1] },
+          {
+            $cond: [
+              transcriptAvailable,
+              {
+                $gte: [
+                  { $indexOfBytes: ['$subagentTranscript.messagesJson', '"source":"steer"'] },
+                  0,
+                ],
+              },
+              false,
+            ],
           },
         ],
       };
@@ -2659,17 +3784,14 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         message: {
           $cond: [
             { $eq: [{ $type: '$$receipt.message' }, 'string'] },
-            boundedString('$$receipt.message', SUBAGENT_VIEW_CONTROL_STRING_CODE_POINT_LIMIT),
+            boundedString('$$receipt.message', MAX_SUBAGENT_CONTROL_MESSAGE_LENGTH),
             null,
           ],
         },
         messageTruncated: {
           $or: [
             { $eq: ['$$receipt.messageTruncated', true] },
-            stringProjectionTruncated(
-              '$$receipt.message',
-              SUBAGENT_VIEW_CONTROL_STRING_CODE_POINT_LIMIT,
-            ),
+            stringProjectionTruncated('$$receipt.message', MAX_SUBAGENT_CONTROL_MESSAGE_LENGTH),
           ],
         },
       };
@@ -3062,6 +4184,12 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         createdAt: 1,
         error: 1,
         unfinished: 1,
+        contentRecoveryAvailable: {
+          $and: [
+            { $eq: [{ $ifNull: ['$subagentContent.version', 0] }, 1] },
+            { $ne: [{ $ifNull: ['$subagentContent.deleted', false] }, true] },
+          ],
+        },
         subagentTranscriptProjectionTruncated: {
           $cond: [{ $ne: [{ $type: '$subagentTranscript.messagesJson' }, 'missing'] }, true, null],
         },
@@ -3126,13 +4254,23 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         },
         subagentTranscript: {
           $cond: [
-            activityProjectionAvailable,
-            null,
+            {
+              $and: [
+                transcriptAvailable,
+                {
+                  $or: [
+                    { $eq: [activityProjectionAvailable, false] },
+                    legacySteeringTranscriptAvailable,
+                  ],
+                },
+              ],
+            },
             {
               taskId: '$subagentTranscript.taskId',
               mode: '$subagentTranscript.mode',
               messagesJson: '$subagentTranscript.messagesJson',
             },
+            null,
           ],
         },
       };
@@ -3337,6 +4475,9 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
           return {
             ...projected,
             subagentActivityProjectionJson: source.subagentActivityProjectionJson,
+            ...(source.subagentTranscript == null
+              ? {}
+              : { subagentTranscript: source.subagentTranscript }),
             ...(source.subagentActivityProjectionTruncated === true
               ? { subagentActivityProjectionTruncated: true }
               : {}),
@@ -3463,9 +4604,12 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
           $group: {
             _id: { conversationId: '$conversationId', taskId: '$_subagentTaskId' },
             task: { $first: taskProjection },
+            /** The brief's time; `$min` passes over the reply's null. */
+            startedAt: { $min: { $cond: ['$_subagentIsAssistant', null, '$createdAt'] } },
             sourceRows: { $sum: 1 },
           },
         },
+        { $addFields: { 'task.startedAt': '$startedAt' } },
         {
           $sort: {
             '_id.conversationId': 1,
@@ -3494,6 +4638,20 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     ]);
     const sourceTruncated =
       recentRecords.reduce((total, record) => total + (record.sourceRows ?? 0), 0) > sourceLimit;
+    type TaskRow = ParentSubagentTaskRecord['tasks'][number];
+    /** A task read as its newest row alone knows its start only when that row is its brief. */
+    const withStart = (task: TaskRow & { startedAt?: Date | null }): TaskRow => {
+      const { startedAt, ...row } = task;
+      const start = startedAt ?? (row.messageId.endsWith(':user') ? row.createdAt : undefined);
+      return start == null ? row : { ...row, startedAt: start };
+    };
+    const earliest = (left?: Date, right?: Date): Date | undefined => {
+      if (left == null || right == null) return left ?? right;
+      return left <= right ? left : right;
+    };
+    for (const record of [...recentRecords, ...latestRecords]) {
+      record.tasks = record.tasks.map(withStart);
+    }
     const records = new Map<string, ParentSubagentTaskRecord>(
       recentRecords.map((record) => [
         record.conversationId,
@@ -3526,7 +4684,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
           candidate.occurrenceId,
           existing?.occurrenceId,
         );
-        if (
+        const chosen =
           existing == null ||
           candidateTime > existingTime ||
           (candidateTime === existingTime && occurrenceDifference > 0) ||
@@ -3534,9 +4692,11 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
             occurrenceDifference === 0 &&
             candidateIsAssistant &&
             !existingIsAssistant)
-        ) {
-          tasksById.set(taskId, candidate);
-        }
+            ? candidate
+            : existing;
+        /** Whichever read saw the brief knows the start, whichever row stands for the task. */
+        const startedAt = earliest(existing?.startedAt, candidate.startedAt);
+        tasksById.set(taskId, startedAt == null ? chosen : { ...chosen, startedAt });
       }
       current.tasks = [...tasksById.values()]
         .sort((left, right) => {
@@ -3673,25 +4833,404 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   }
 
   /**
+   * Every message of a conversation, on every branch, reduced to the fields a parent-chain walk
+   * reads. One small read answers which level a branch last ran at and which rows a later history
+   * read can skip; the walks themselves are in memory.
+   */
+  async function getBranchLinks(
+    {
+      user,
+      conversationId,
+    }: {
+      user: string;
+      conversationId: string;
+    },
+    witness?: RowWitness,
+  ): Promise<BranchLinkRow[]> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const rows = await Message.find({ user, conversationId })
+      .select(
+        markerProjection(
+          '-_id messageId parentMessageId isCreatedByUser reasoningOverride',
+          witness,
+        )!,
+      )
+      .lean<BranchLinkRow[]>();
+    if (witness) rows.forEach((row) => observe(row, witness));
+    return rows;
+  }
+
+  /**
    * Retrieves a single message from the database.
    */
-  async function getMessage({ user, messageId }: { user: string; messageId: string }) {
+  async function getMessage(
+    { user, messageId }: { user: string; messageId: string },
+    witness?: RowWitness,
+  ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      return await Message.findOne({ user, messageId }).lean<IMessage>();
+      const query = Message.findOne({ user, messageId });
+      const projection = markerProjection(undefined, witness);
+      if (projection) query.select(projection);
+      const row = await query.lean<IMessage>();
+      if (row && witness) observe(row, witness);
+      return row;
     } catch (err) {
       logger.error('Error getting message:', err);
       throw err;
     }
   }
 
-  /**
-   * Deletes messages from the database.
-   */
-  async function deleteMessages(filter: FilterQuery<IMessage>) {
+  async function getRunAnswer({
+    user,
+    conversationId,
+    from,
+    to,
+  }: {
+    user: string;
+    conversationId: string;
+    from?: Date;
+    to?: Date;
+  }): Promise<Pick<IMessage, 'text' | 'content'> | null> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const createdAt = {
+      ...(from != null && { $gte: from }),
+      ...(to != null && { $lte: to }),
+    };
+    return Message.findOne(
+      {
+        conversationId,
+        user,
+        isCreatedByUser: false,
+        ...(Object.keys(createdAt).length > 0 && { createdAt }),
+      },
+      { text: 1, content: 1 },
+    )
+      .sort({ createdAt: -1 })
+      .lean<Pick<IMessage, 'text' | 'content'>>();
+  }
+
+  /** Promote immediate children and revoke only the grants belonging to this message. */
+  async function deleteMessage(
+    input: { user: string; conversationId: string; messageId: string },
+    fence?: () => Promise<void>,
+    recovering = false,
+  ): ReturnType<MessageMethods['deleteMessage']> {
+    const { user, conversationId, messageId } = input;
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const Share = mongoose.models.SharedLink;
+    const scope = { user, conversationId };
+    const Conversation = mongoose.models.Conversation;
+    const [stored, conversation] = await Promise.all([
+      Message.findOne(input)
+        .select('parentMessageId endpoint files attachments content expiredAt')
+        .lean(),
+      Conversation.findOne(scope)
+        .select(
+          '+messageDeletionInProgress +playgroundPublication +playgroundReceipt expiredAt endpoint endpointType',
+        )
+        .lean<IConversation>(),
+    ]);
+    if (
+      isRetiredEndpoint(conversation?.endpoint) ||
+      isRetiredEndpoint(conversation?.endpointType) ||
+      isRetiredEndpoint(stored?.endpoint)
+    )
+      return 'assistants_history_locked';
+    const interrupted = conversation?.messageDeletionInProgress;
+    if (!recovering && interrupted && interrupted !== messageId) {
+      const reason = await deleteMessage({ ...scope, messageId: interrupted }, fence, true);
+      if (reason && reason !== 'compaction_history_locked') return reason;
+    }
+    const release = (changed = true) =>
+      Conversation.updateOne(
+        { ...scope, messageDeletionInProgress: messageId },
+        {
+          ...(changed && {
+            $set: { messageHistoryRevision: new mongoose.Types.ObjectId().toHexString() },
+          }),
+          $unset: { messageDeletionInProgress: 1 },
+          $inc: { agentEventActorEpoch: 1 },
+        },
+        { timestamps: false },
+      );
+    const durable = [
+      { 'agentEventActor.checkpoint': { $ne: null } },
+      { 'agentEventActor.summary': { $ne: null } },
+      {
+        'agentEventActorSuspension.status': {
+          $in: ['pending', 'claimed', 'pending_owned', 'claimed_owned'],
+        },
+      },
+    ];
+    const journal = deletionJournal(mongoose, scope);
+    const entry = stored && !interrupted ? null : await journal.read(messageId);
+    const row =
+      stored ??
+      (entry?.source && !entry.done ? { _id: entry.source, parentMessageId: entry.parent } : null);
+    if (!row) {
+      if (
+        conversation?.playgroundPublication?.published &&
+        conversation.playgroundReceipt?.messageId === messageId
+      ) {
+        return 'conversation_busy' as const;
+      }
+      if (interrupted === messageId) await release();
+      return;
+    }
+    const parentMessageId =
+      row.parentMessageId === messageId
+        ? Constants.NO_PARENT
+        : (row.parentMessageId ?? Constants.NO_PARENT);
+    const expires = stored?.expiredAt ?? conversation?.expiredAt ?? entry?.expiredAt;
+    if (expires) await journal.ensureExpiration();
+    // Remove public grants before removing their source. A retry can still find the row.
+    await fence?.();
+    // New tree edits exclude holds; an interrupted edit can replay its existing claim.
+    const claimed = await Conversation.updateOne(
+      {
+        ...scope,
+        $nor: durable,
+        playgroundPublication: null,
+        $or: [
+          { messageDeletionInProgress: messageId },
+          { messageDeletionInProgress: null, ...noFixedScheduleHold },
+        ],
+      },
+      { $set: { messageDeletionInProgress: messageId }, $inc: { agentEventActorEpoch: 1 } },
+      { timestamps: false },
+    );
+    if (!claimed.matchedCount && (await Conversation.exists(scope))) {
+      return (await Conversation.exists({ ...scope, $or: durable }))
+        ? ('agent_history_locked' as const)
+        : ('conversation_busy' as const);
+    }
+    // A publisher either committed before this update and appears in the checkpoint
+    // scan, or its message-level compare-and-set can no longer match.
+    await withoutMeiliIndexing(
+      Message.updateMany(
+        { 'checkpointReservation.scope': historyLeaseKey(user, conversationId) },
+        { $unset: { checkpointReservation: 1 } },
+        { timestamps: false },
+      ),
+    );
+    const checkpoints = await Message.find({
+      ...scope,
+      $or: [{ summary: { $type: 'string', $ne: '' } }, { 'content.type': 'summary' }],
+    })
+      .select('messageId parentMessageId summary content')
+      .lean();
+    if (checkpoints.length) {
+      const edges = await Message.find(scope).select('messageId parentMessageId').lean();
+      if (coveredByCompaction([...edges, ...checkpoints]).has(messageId)) {
+        await release(false);
+        return 'compaction_history_locked' as const;
+      }
+    }
+    // A republish can add turns outside a link's previous snapshot. Fence every
+    // existing link before repairing only those that currently contain this turn.
+    await Share.updateMany(scope, { $inc: { __v: 1 } }, { timestamps: false });
+    const edge = await journal.resolve(messageId, parentMessageId);
+    const parent = edge.deleted ? parentMessageId : (edge.parent ?? parentMessageId);
+    await fence?.();
+    await journal.mark(messageId, parent, row._id, expires);
+    const retention = await Conversation.findOne(scope)
+      .select('expiredAt +retentionDeadline')
+      .lean<Pick<IConversation, 'expiredAt' | 'retentionDeadline'>>();
+    const deadline = retention?.expiredAt ?? retention?.retentionDeadline;
+    if (deadline && (!expires || deadline < expires)) await journal.expire(deadline);
+    const targets = await Share.distinct('_id', { ...scope, targetMessageId: messageId });
+    const removed = [...new Set([...(entry?.shares ?? []), ...targets.map(String)])];
+    if (removed.length) {
+      if (targets.length) await journal.rememberShares(messageId, targets.map(String));
+      const acl = createAclEntryMethods(mongoose);
+      await acl.deleteSharedLinkAclEntries(removed);
+      await Share.deleteMany({ ...scope, targetMessageId: messageId, _id: { $in: targets } });
+      await acl.deleteSharedLinkAclEntries(removed);
+    }
+    const children = await Message.distinct('_id', { ...scope, parentMessageId: messageId });
+    const links = await Share.find({ ...scope, messages: { $in: [row._id, ...children] } })
+      .select('messages targetMessageId fixedMessageSet publicParents')
+      .lean();
+    const linkedIds = new Set(links.flatMap((link) => link.messages.map(String)));
+    const rows = linkedIds.size
+      ? await Message.find({ ...scope, _id: { $in: [...linkedIds] } })
+          .select('messageId parentMessageId files attachments content')
+          .lean()
+      : [];
+    const byId = new Map(rows.map((item) => [String(item._id), item]));
+    for (const link of links) {
+      const ordered = (link.messages as { toString(): string }[]).flatMap((id) => {
+        const item = byId.get(String(id));
+        return item ? [item] : [];
+      });
+      const published = applySharedParents(ordered, link.publicParents);
+      const visible =
+        link.targetMessageId && !link.fixedMessageSet
+          ? getMessagesUpToTarget(published, link.targetMessageId)
+          : published;
+      const surviving = visible.filter((item) => item.messageId !== messageId);
+      const publicParent = published.find((item) => item.messageId === messageId)?.parentMessageId;
+      const overrides = (link.publicParents ?? []).flatMap(
+        (edge: { messageId: string; parentMessageId: string }) =>
+          edge.messageId === messageId
+            ? []
+            : [
+                {
+                  messageId: edge.messageId,
+                  parentMessageId:
+                    edge.parentMessageId === messageId
+                      ? (publicParent ?? parent)
+                      : edge.parentMessageId,
+                },
+              ],
+      );
+      const publicParents =
+        publicParent && publicParent !== parent
+          ? retainSharedParents(
+              overrides,
+              surviving.flatMap((item) =>
+                item.parentMessageId === messageId
+                  ? [{ messageId: item.messageId, parentMessageId: publicParent }]
+                  : [],
+              ),
+            )
+          : overrides;
+      const retained = [...sharedFileIds(surviving)];
+      await fence?.();
+      const changed = await Share.updateOne(
+        {
+          ...scope,
+          _id: link._id,
+          messages: link.messages,
+          targetMessageId: link.targetMessageId ?? null,
+        },
+        {
+          $inc: { __v: 1 },
+          $set: {
+            messages: surviving.map((item) => item._id),
+            fixedMessageSet: true,
+            ...((link.publicParents?.length || publicParents.length) && { publicParents }),
+          },
+          $pull: { fileSnapshots: { file_id: { $nin: retained } } },
+        },
+      );
+      if (!changed.matchedCount && (await Share.exists({ ...scope, _id: link._id }))) {
+        throw new Error('Shared link changed during deletion');
+      }
+    }
+    const fileIds = stored ? [...sharedFileIds([stored])] : [];
+    if (fileIds.length) {
+      const refs = await Message.find({
+        ...scope,
+        messageId: { $ne: messageId },
+        $or: [
+          { 'files.file_id': { $in: fileIds } },
+          { 'attachments.file_id': { $in: fileIds } },
+          { 'content.files.file_id': { $in: fileIds } },
+        ],
+      })
+        .select('files attachments content')
+        .lean();
+      const kept = sharedFileIds(refs);
+      await mongoose.models.Conversation.updateOne(
+        scope,
+        { $pull: { file_ids: { $in: fileIds.filter((id) => !kept.has(id)) } } },
+        { timestamps: false },
+      );
+    }
+    await mongoose.models.Conversation.updateOne(
+      scope,
+      {
+        $pull: { messages: row._id },
+      },
+      { timestamps: false },
+    );
+    await Message.updateMany(
+      { ...scope, parentMessageId: messageId },
+      { $set: { parentMessageId: parent } },
+    );
+    await fence?.();
+    await deleteMessages(input);
+    await release();
+    await journal.finish(messageId);
+  }
+
+  async function deleteMessages(filter: QueryFilter<IMessage>) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      return await Message.deleteMany(filter);
+      if (typeof filter.messageId === 'string' && !/:(user|assistant)$/.test(filter.messageId)) {
+        return await Message.deleteMany(filter);
+      }
+      const wholeScope =
+        typeof filter.user === 'string' &&
+        Object.keys(filter).every((key) => ['user', 'conversationId', 'tenantId'].includes(key));
+      const contentSources = wholeScope
+        ? []
+        : await Message.find({
+            $and: [filter, { subagentContent: { $exists: true } }],
+          })
+            .select('user tenantId conversationId messageId')
+            .lean<IMessage[]>();
+      const SubagentContent = mongoose.models.SubagentContent as
+        | Model<ISubagentContentChunk>
+        | undefined;
+      if (SubagentContent != null) {
+        if (wholeScope) {
+          await prepareSubagentContentDeletion(mongoose, filter);
+        }
+        const scopes = new Map<
+          string,
+          {
+            user: string;
+            conversationId: string;
+            taskId: string;
+            tenantId: string | { $exists: false };
+          }
+        >();
+        for (const source of contentSources) {
+          const taskId = source.messageId.replace(/:(user|assistant)$/, '');
+          if (taskId === source.messageId) continue;
+          scopes.set(`${source.tenantId ?? ''}:${source.user}:${source.conversationId}:${taskId}`, {
+            user: source.user,
+            conversationId: source.conversationId,
+            taskId,
+            tenantId: source.tenantId ?? { $exists: false },
+          });
+        }
+        if (scopes.size > 0) {
+          const contentScopes = [...scopes.values()];
+          /** Revoke the task before cleanup, including appends already admitted.
+           * Retain both markers until payload deletion succeeds so retries rediscover them. */
+          await Message.updateMany(
+            {
+              $or: contentScopes.map(({ taskId, ...scope }) => ({
+                ...scope,
+                messageId: { $in: [`${taskId}:user`, `${taskId}:assistant`] },
+              })),
+            },
+            { $set: { 'subagentContent.deleted': true } },
+          );
+          await SubagentContent.deleteMany({ $or: contentScopes });
+        }
+      }
+      const removed = await Message.deleteMany(filter);
+      if (wholeScope && typeof filter.user === 'string') {
+        const value = filter.conversationId;
+        if (
+          value == null ||
+          typeof value === 'string' ||
+          (typeof value === 'object' && '$in' in value && Array.isArray(value.$in))
+        ) {
+          const tenant = typeof filter.tenantId === 'string' ? filter.tenantId : undefined;
+          const scope = value as string | { $in: string[] } | undefined;
+          await Promise.all([
+            clearDeletionJournal(mongoose, filter.user, scope, tenant),
+            clearGenerationFences(mongoose, filter.user, scope, tenant),
+          ]);
+        }
+      }
+      return removed;
     } catch (err) {
       logger.error('Error deleting messages:', err);
       throw err;
@@ -3702,7 +5241,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
    * Retrieves paginated messages with custom sorting and cursor support.
    */
   async function getMessagesByCursor(
-    filter: FilterQuery<IMessage>,
+    filter: QueryFilter<IMessage>,
     options: {
       sortField?: string;
       sortOrder?: 1 | -1;
@@ -3710,32 +5249,101 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       cursor?: string | null;
       /** Projection for the page, e.g. `CLIENT_MESSAGE_SELECT` for client-facing reads. */
       select?: string;
+      /**
+       * The most stored bytes a page holds. Rows come off a database cursor in order and the
+       * read stops before the row that would pass it, so a heavy conversation is never
+       * materialized whole. A page always holds one row, however large that row is.
+       */
+      maxBytes?: number;
     } = {},
+    witness?: RowWitness,
   ) {
     const Message = mongoose.models.Message as Model<IMessage>;
-    const { sortField = 'createdAt', sortOrder = -1, limit = 25, cursor, select } = options;
-    const queryFilter = { ...filter };
-    if (cursor) {
-      queryFilter[sortField] = sortOrder === 1 ? { $gt: cursor } : { $lt: cursor };
+    const {
+      sortField = 'createdAt',
+      sortOrder = -1,
+      limit = 25,
+      cursor,
+      select,
+      maxBytes,
+    } = options;
+    const queryFilter: QueryFilter<IMessage> = { ...filter };
+    const position = cursor ? parseMessageCursor(cursor) : null;
+    if (position != null) {
+      const op = sortOrder === 1 ? '$gt' : '$lt';
+      const value =
+        DATE_SORT_FIELDS.has(sortField) && position.value !== NULL_SORT_VALUE
+          ? new Date(position.value)
+          : position.value;
+      const id = position.id == null ? undefined : new mongoose.Types.ObjectId(position.id);
+      const after = buildCursorFilter(sortField, op, value, { value: position.value, id });
+      queryFilter.$and = [...(queryFilter.$and ?? []), after];
     }
     const query = Message.find(queryFilter);
-    if (select) {
-      query.select(select);
+    /** The cursor needs `_id`, so an `-_id` projection is applied after it is read. */
+    const history = select === CLIENT_MESSAGE_SELECT;
+    const tokens = select
+      ? select.split(/\s+/).filter((token) => token && !(history && token === '-summary'))
+      : [];
+    const omitId = tokens.includes('-_id');
+    if (tokens.length > 0) {
+      query.select(
+        markerProjection(tokens.filter((token) => token !== '-_id').join(' '), witness)!,
+      );
+    } else if (witness) {
+      query.select(markerProjection(undefined, witness)!);
     }
-    const messages = await query
-      .sort({ [sortField]: sortOrder })
-      .limit(limit + 1)
-      .lean<IMessage[]>();
+    /** `_id` makes the order total, so a page boundary inside a run of equal sort values is stable. */
+    const ordered = query.sort({ [sortField]: sortOrder, _id: sortOrder }).limit(limit + 1);
+    let messages: IMessage[];
+    let more = false;
+    if (maxBytes == null) {
+      messages = await ordered.lean<IMessage[]>();
+      if (witness) messages.forEach((row) => observe(row, witness));
+      if (history) messages.forEach(redactCheckpoint);
+      if (messages.length > limit) {
+        messages.pop();
+        more = true;
+      }
+    } else {
+      messages = [];
+      let bytes = 0;
+      const rows = ordered.lean<IMessage[]>().cursor();
+      try {
+        for await (const row of rows) {
+          if (witness) observe(row, witness);
+          if (history) redactCheckpoint(row as IMessage);
+          const size = mongoose.mongo.BSON.calculateObjectSize(row);
+          if (messages.length >= limit || (messages.length > 0 && bytes + size > maxBytes)) {
+            more = true;
+            break;
+          }
+          messages.push(row as IMessage);
+          bytes += size;
+        }
+      } finally {
+        await rows.close();
+      }
+    }
 
     let nextCursor: string | null = null;
-    if (messages.length > limit) {
-      messages.pop();
+    if (more) {
       const last = messages[messages.length - 1];
-      const cursorValue =
-        sortField === 'createdAt' ? last.createdAt : last[sortField as keyof IMessage];
-      nextCursor = String(cursorValue ?? '');
+      nextCursor = formatMessageCursor(last[sortField as keyof IMessage], last._id);
     }
-    return { messages, nextCursor };
+    if (omitId) {
+      for (const message of messages) {
+        delete (message as { _id?: unknown })._id;
+      }
+    }
+    return {
+      messages: await hideTrashedMessageFiles(
+        mongoose,
+        messages,
+        typeof filter.user === 'string' ? filter.user : undefined,
+      ),
+      nextCursor,
+    };
   }
 
   /**
@@ -3754,13 +5362,102 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     return Message.meiliSearch(query, searchOptions, hydrate);
   }
 
+  async function getPersistedPrivateTextId(input: {
+    userId: string;
+    tenantId?: string;
+    conversationId: string;
+    messageId: string;
+    privacyRevision: string;
+    text: string;
+  }): Promise<string | null> {
+    if (
+      !input.userId ||
+      !input.messageId ||
+      !input.privacyRevision ||
+      !UUID_REGEX.test(input.conversationId)
+    ) {
+      return null;
+    }
+    const activeTenant = tenantStorage.getStore()?.tenantId;
+    if (activeTenant != null && activeTenant !== input.tenantId) {
+      return null;
+    }
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const stored = await Message.exists({
+      user: input.userId,
+      ...traceTenantScope(input.tenantId),
+      conversationId: input.conversationId,
+      messageId: input.messageId,
+      text: input.text,
+      privacyRevision: input.privacyRevision,
+      privateText: { $exists: true },
+      $or: [{ expiredAt: null }, { expiredAt: { $gt: new Date() } }],
+    });
+    return stored == null ? null : String(stored._id);
+  }
+
+  async function hasPersistedPrivateText(
+    input: Parameters<MessageMethods['hasPersistedPrivateText']>[0],
+  ): Promise<boolean> {
+    return (await getPersistedPrivateTextId(input)) != null;
+  }
+
+  async function getPrivateMessageTexts(input: {
+    userId: string;
+    tenantId?: string;
+    conversationId: string;
+    messageIds: readonly string[];
+  }): Promise<PrivateTextRead[]> {
+    if (!input.userId || !UUID_REGEX.test(input.conversationId) || input.messageIds.length > 50) {
+      throw new Error('Invalid private message read.');
+    }
+    const activeTenant = tenantStorage.getStore()?.tenantId;
+    if (activeTenant != null && activeTenant !== input.tenantId) {
+      return [];
+    }
+    const Message = mongoose.models.Message as Model<IMessage>;
+    return Message.find({
+      user: input.userId,
+      ...traceTenantScope(input.tenantId),
+      conversationId: input.conversationId,
+      messageId: { $in: input.messageIds },
+      isCreatedByUser: true,
+      privateText: { $exists: true },
+      $or: [{ expiredAt: null }, { expiredAt: { $gt: new Date() } }],
+    })
+      .select('messageId text privacyRevision +privateText')
+      .limit(50)
+      .lean<PrivateTextRead[]>();
+  }
+
+  function readHistory<T>(
+    filter: QueryFilter<IMessage>,
+    load: (witness?: RowWitness) => Promise<T>,
+    options?: PublicationRead,
+  ): Promise<T> {
+    if (
+      !deps.readPlaygroundHistory ||
+      typeof filter.user !== 'string' ||
+      typeof filter.conversationId !== 'string'
+    )
+      return load();
+    return deps.readPlaygroundHistory(
+      { user: filter.user, conversationId: filter.conversationId },
+      load,
+      options ?? {},
+    );
+  }
+
   return {
-    saveMessage,
+    hasPersistedPrivateText,
+    getPersistedPrivateTextId,
+    getPrivateMessageTexts,
+    saveMessage: createCheckpointWriter(mongoose, saveMessage, deps.saveSession),
+    settleCompactionSnapshot,
     bulkSaveMessages,
-    recordMessage,
-    updateMessageText,
     updateToolCallResult,
     claimBackgroundToolResults,
+    confirmBackgroundToolResultClaim,
     releaseBackgroundToolResultClaims,
     updateMessage,
     recordSubagentTaskControlReceipt,
@@ -3768,15 +5465,23 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
     getSubagentTaskControlReplay,
     claimSubagentTaskResult,
     releaseSubagentTaskResultClaim,
-    deleteMessagesSince,
-    getMessages,
+    getMessages: (filter, select, options) =>
+      readHistory(filter, (witness) => getMessages(filter, select, options, witness), options),
     getConversationTraceRefs,
     hasSampledTraceMessage,
     getMessagesForSubagentThreadView,
     listSubagentTasksForThreads,
-    getMessage,
-    getMessagesByCursor,
+    getMessage: (identity) =>
+      deps.readPlaygroundMessage
+        ? deps.readPlaygroundMessage(identity, (witness) => getMessage(identity, witness))
+        : getMessage(identity),
+    getRunAnswer,
+    getBranchLinks: (scope, options) =>
+      readHistory(scope, (witness) => getBranchLinks(scope, witness), options),
+    getMessagesByCursor: (filter, options) =>
+      readHistory(filter, (witness) => getMessagesByCursor(filter, options, witness), options),
     searchMessages,
     deleteMessages,
+    deleteMessage,
   };
 }

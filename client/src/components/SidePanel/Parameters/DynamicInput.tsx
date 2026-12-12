@@ -1,12 +1,11 @@
 import { useEffect, useRef } from 'react';
-import { Label, Input, HoverCard, HoverCardTrigger } from '@librechat/client';
+import { Label, Input } from '@librechat/client';
 import { OptionTypes, SettingTypes, clampSettingRange } from 'librechat-data-provider';
 import type { DynamicSettingProps } from 'librechat-data-provider';
 import { useLocalize, useDebouncedInput, useParameterEffects, TranslationKeys } from '~/hooks';
 import { cn, sanitizeIntegerInput } from '~/utils';
 import { useChatContext } from '~/Providers';
-import OptionHover from './OptionHover';
-import { ESide } from '~/common';
+import ParamInfo from './ParamInfo';
 
 function DynamicInput({
   type,
@@ -169,16 +168,16 @@ function DynamicInput({
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full'
       }`}
     >
-      <HoverCard openDelay={300}>
-        <HoverCardTrigger className="grid w-full items-center gap-2">
-          <div className="flex w-full justify-between">
+      <div className="grid h-full w-full content-between items-center gap-2">
+        <div className="flex w-full justify-between">
+          <span className="flex items-center gap-1">
             <Label
               htmlFor={`${settingKey}-dynamic-input`}
-              className="text-left text-xs font-medium"
+              className="text-start text-xs font-medium"
             >
               {labelCode ? localize(label as TranslationKeys) || label : label || settingKey}{' '}
               {showDefault && (
-                <small className="opacity-40 high-contrast:opacity-100">
+                <small className="high-contrast:opacity-100 opacity-40">
                   (
                   {typeof defaultValue === 'undefined' || !(defaultValue as string).length
                     ? localize('com_endpoint_default_blank')
@@ -187,31 +186,22 @@ function DynamicInput({
                 </small>
               )}
             </Label>
-          </div>
-          <Input
-            id={`${settingKey}-dynamic-input`}
-            disabled={readonly}
-            inputMode={type === 'number' ? 'numeric' : undefined}
-            value={inputValue ?? defaultValue ?? ''}
-            onChange={handleInputChange}
-            onBlur={handleInputBlur}
-            placeholder={placeholderText}
-            className={cn(
-              'flex h-9 max-h-9 w-full resize-none rounded-lg border border-border-light bg-surface-secondary px-3 py-2',
-            )}
-          />
-        </HoverCardTrigger>
-        {description && (
-          <OptionHover
-            description={
-              descriptionCode
-                ? localize(description as TranslationKeys) || description
-                : description
-            }
-            side={ESide.Left}
-          />
-        )}
-      </HoverCard>
+            <ParamInfo description={description} descriptionCode={descriptionCode} />
+          </span>
+        </div>
+        <Input
+          id={`${settingKey}-dynamic-input`}
+          disabled={readonly}
+          inputMode={type === 'number' ? 'numeric' : undefined}
+          value={inputValue ?? defaultValue ?? ''}
+          onChange={handleInputChange}
+          onBlur={handleInputBlur}
+          placeholder={placeholderText}
+          className={cn(
+            'bg-surface-secondary flex h-9 max-h-9 w-full resize-none rounded-lg px-3 py-2',
+          )}
+        />
+      </div>
     </div>
   );
 }

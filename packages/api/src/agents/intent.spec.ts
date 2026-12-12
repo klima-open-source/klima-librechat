@@ -5,7 +5,6 @@ import {
   NATIVE_INTENT_TOOL_NAMES,
   isIntentEligibleToolName,
   hasIntentArg,
-  readIntentArg,
   stripIntentArg,
   injectIntentParam,
   stripIntentFromToolDefinitions,
@@ -71,17 +70,11 @@ describe('isIntentEligibleToolName', () => {
   });
 });
 
-describe('hasIntentArg / readIntentArg / stripIntentArg', () => {
-  it('detects and reads the arg on object and stringified args', () => {
+describe('hasIntentArg / stripIntentArg', () => {
+  it('detects the arg on object and stringified args', () => {
     expect(hasIntentArg({ [INTENT_ARG]: 'Searching for OAuth handling' })).toBe(true);
     expect(hasIntentArg({})).toBe(false);
     expect(hasIntentArg('{"intent":"Searching"}')).toBe(true);
-    expect(readIntentArg({ [INTENT_ARG]: 'Searching for OAuth handling' })).toBe(
-      'Searching for OAuth handling',
-    );
-    expect(readIntentArg({ [INTENT_ARG]: '   ' })).toBeUndefined();
-    expect(readIntentArg({ [INTENT_ARG]: 42 })).toBeUndefined();
-    expect(readIntentArg('not json')).toBeUndefined();
   });
 
   it('strips the arg without mutating the original', () => {
@@ -185,6 +178,27 @@ describe('applyIntentLabels', () => {
     });
     expect(intentToolNames).toEqual(['web_search']);
     expect(toolDefinitions.find((d) => d.name === 'set_memory')).toBe(setMemory);
+  });
+
+  it('labels create_agent by default as a native tool', () => {
+    expect(NATIVE_INTENT_TOOL_NAMES.has('create_agent')).toBe(true);
+    const { toolDefinitions, intentToolNames } = applyIntentLabels({
+      toolDefinitions: [{ ...mcpDef('create_agent'), allowed_callers: ['direct'] }],
+      toolRegistry: undefined,
+      toolOptions: undefined,
+    });
+    expect(intentToolNames).toEqual(['create_agent']);
+    expect(Object.keys(toolDefinitions[0].parameters?.properties ?? {})[0]).toBe(INTENT_ARG);
+  });
+
+  it('labels update_agent by default as a native tool', () => {
+    expect(NATIVE_INTENT_TOOL_NAMES.has('update_agent')).toBe(true);
+    const { intentToolNames } = applyIntentLabels({
+      toolDefinitions: [{ ...mcpDef('update_agent'), allowed_callers: ['direct'] }],
+      toolRegistry: undefined,
+      toolOptions: undefined,
+    });
+    expect(intentToolNames).toEqual(['update_agent']);
   });
 
   it('covers every advertised native tool name', () => {

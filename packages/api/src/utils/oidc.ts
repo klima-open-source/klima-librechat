@@ -1,3 +1,4 @@
+import jwt from 'jsonwebtoken';
 import { logger } from '@librechat/data-schemas';
 import type { IUser, OIDCTokens } from '@librechat/data-schemas';
 import { OPENID_EXPIRY_BUFFER_SECONDS } from '~/oauth/expiry';
@@ -37,6 +38,27 @@ export type OpenIDTokenField = (typeof OPENID_TOKEN_FIELDS)[number];
  * and requires special handling outside the synchronous processMCPEnv pipeline.
  */
 export const GRAPH_TOKEN_PLACEHOLDER = '{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}';
+
+/**
+ * The subset of OpenID placeholders that cannot resolve without a usable token
+ * set. Identity metadata (`USER_ID`, `USER_EMAIL`, `USER_NAME`) comes from the
+ * user document and `EXPIRES_AT` is only ever a hint, so those must keep their
+ * pre-existing literal-then-strip behaviour when the token set is invalid
+ * rather than raising re-auth. Non-global so `exec` stays stateless, and
+ * unknown names are excluded so a typo stays literal and diagnosable.
+ */
+export const OPENID_CREDENTIAL_PLACEHOLDER_PATTERN: RegExp =
+  /\{\{LIBRECHAT_OPENID_(?:ACCESS_TOKEN|ID_TOKEN|TOKEN)\}\}/;
+
+/**
+ * Whether a value names a credential LibreChat fills in for each user: an OpenID token, or the
+ * Microsoft Graph token the OBO flow obtains. Identity and request placeholders are not.
+ */
+export function hasUserCredentialPlaceholder(value: string): boolean {
+  return (
+    OPENID_CREDENTIAL_PLACEHOLDER_PATTERN.test(value) || value.includes(GRAPH_TOKEN_PLACEHOLDER)
+  );
+}
 
 /**
  * Default Microsoft Graph API scopes for OBO token exchange.
@@ -136,6 +158,167 @@ export function isAccessTokenJwt(
   return claims.scp != null || claims.scope != null;
 }
 
+/** The entries of a comma-separated `OPENID_AUDIENCE` value, trimmed, without empty ones. */
+function parseOpenIDAudiences(audience?: string): string[] {
+  return (audience ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+/** Every audience the OpenID bearer verifier accepts: the client id plus each `OPENID_AUDIENCE` entry. */
+export function getOpenIDBearerAudiences(clientId?: string, audience?: string): string[] {
+  const configured = parseOpenIDAudiences(audience);
+  return [...new Set([clientId, ...configured].filter((value): value is string => Boolean(value)))];
+}
+
+/** Access-token role claims are trusted only for an explicitly accepted resource audience. */
+export function hasOpenIDRoleAudience(
+  claims: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const configured = env.OPENID_ROLE_TOKEN_AUDIENCE || env.OPENID_AUDIENCE || env.OPENID_CLIENT_ID;
+  const audiences = parseOpenIDAudiences(configured);
+  if (!audiences.length) {
+    return false;
+  }
+  const aud = claims && typeof claims === 'object' && 'aud' in claims ? claims.aud : undefined;
+  if (typeof aud === 'string') {
+    return audiences.includes(aud);
+  }
+  return (
+    Array.isArray(aud) &&
+    aud.some((value) => typeof value === 'string' && audiences.includes(value))
+  );
+}
+
+/** Decodes a role source, but never exposes claims from an access token for another audience. */
+export function getOpenIDRoleSource(
+  kind: string | undefined,
+  label: string,
+  tokens: { access_token?: string; id_token?: string },
+  userinfo: object,
+  decode: (token: string | undefined) => object | null,
+): object | null {
+  if (kind === 'userinfo') return userinfo;
+  if (kind === 'id') return decode(tokens.id_token);
+  if (kind === 'access') {
+    const claims = decode(tokens.access_token);
+    if (hasOpenIDRoleAudience(claims)) return claims;
+    logger.warn(`[openidStrategy] ${label} access token audience mismatch; skipping role claims`);
+    return null;
+  }
+  logger.error(
+    `[openidStrategy] Invalid ${label} token kind: ${kind}. Must be one of 'access', 'id', or 'userinfo'.`,
+  );
+  throw new Error(`Invalid ${label} token kind`);
+}
+
+/** A mismatched access token cannot enforce a required role or deny login. */
+export function getOpenIDRequiredRoleSource(
+  role: string | undefined,
+  kind: string | undefined,
+  tokens: { access_token?: string; id_token?: string },
+  userinfo: object,
+  decode: (token: string | undefined) => object | null,
+): object | null | undefined {
+  if (!role) return undefined;
+  const source = getOpenIDRoleSource(kind, 'required role', tokens, userinfo, decode);
+  return kind === 'access' && !source ? undefined : source;
+}
+
+/** Only server-side session data may provide an ID token on bearer reuse. */
+export function selectOpenIDSessionTokens(
+  session: { accessToken?: string; idToken?: string; refreshToken?: string } | undefined,
+  cookies: { openid_access_token?: string; refreshToken?: string },
+): { accessToken?: string; idToken?: string; refreshToken?: string } {
+  return {
+    accessToken: session?.accessToken || cookies.openid_access_token,
+    idToken: session?.idToken,
+    refreshToken: session?.refreshToken || cookies.refreshToken,
+  };
+}
+
+/** The `audience` an OpenID authorization request asks for: the first `OPENID_AUDIENCE` entry. */
+export function getOpenIDAuthorizationAudience(audience?: string): string | undefined {
+  return parseOpenIDAudiences(audience)[0];
+}
+
+function decodeJwtClaims(token: string): jwt.JwtPayload | undefined {
+  const decoded = jwt.decode(token);
+  return decoded && typeof decoded === 'object' ? decoded : undefined;
+}
+
+/**
+ * Whether claims name an audience the OpenID bearer verifier accepts. An access token minted for
+ * another resource (Entra issues Microsoft Graph tokens to sign-in clients by default) is still
+ * time-valid, yet the verifier rejects it, so handing it out as the app token makes every protected
+ * request answer 401 and the client refresh in a loop. With no configured audience the verifier
+ * checks none, and neither does this.
+ */
+export function hasOpenIDBearerAudience(
+  claims: JwtTypeClaims | undefined,
+  audiences: readonly string[],
+): boolean {
+  if (!audiences.length) {
+    return true;
+  }
+  return audienceList(claims?.aud).some((audience) => audiences.includes(audience));
+}
+
+/**
+ * The access token as the app auth fallback, unless it is a JWT whose `aud` provably names none of
+ * the verifier's audiences. Opaque tokens keep the legacy fallback, since nothing can be read from them.
+ */
+export function getOpenIDAppAccessToken(
+  accessToken: string | undefined,
+  audiences: readonly string[],
+): string | undefined {
+  if (!accessToken) {
+    return undefined;
+  }
+  const claims = decodeJwtClaims(accessToken);
+  if (!claims || hasOpenIDBearerAudience(claims, audiences)) {
+    return accessToken;
+  }
+  return undefined;
+}
+
+export type ReusableOpenIDBearer = { token: string; type: 'id_token' | 'access_token' };
+
+/**
+ * Picks a cached session token the app can hand out again without an IdP refresh: the ID token,
+ * then the access token, each only while it outlives `expiryBufferSeconds`. The access token also
+ * has to carry an audience the bearer verifier accepts; otherwise the caller refreshes instead.
+ * Decode only: the tokens come from the trusted server-side session.
+ */
+export function selectReusableOpenIDBearer(
+  tokens: { idToken?: string; accessToken?: string } | undefined,
+  options: { audiences: readonly string[]; expiryBufferSeconds: number; nowSeconds?: number },
+): ReusableOpenIDBearer | null {
+  const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const candidates: ReusableOpenIDBearer[] = [];
+  if (tokens?.idToken) {
+    candidates.push({ token: tokens.idToken, type: 'id_token' });
+  }
+  if (tokens?.accessToken) {
+    candidates.push({ token: tokens.accessToken, type: 'access_token' });
+  }
+
+  for (const candidate of candidates) {
+    const claims = decodeJwtClaims(candidate.token);
+    if (typeof claims?.exp !== 'number' || claims.exp <= now + options.expiryBufferSeconds) {
+      continue;
+    }
+    if (candidate.type === 'access_token' && !hasOpenIDBearerAudience(claims, options.audiences)) {
+      continue;
+    }
+    return candidate;
+  }
+
+  return null;
+}
+
 /**
  * Signals that the stored OpenID credentials cannot satisfy a placeholder, so the user must
  * re-authenticate. `ErrorController` maps this to a 401, and `statusCode` additionally lets
@@ -197,10 +380,6 @@ export function extractOpenIDTokenInfo(
         );
         tokenInfo.claims = payload;
 
-        /** Cached profile claims, not an authentication assertion: stale claims stay usable for identity fields even when the ID token itself is expired */
-        if (payload.sub) tokenInfo.userId = payload.sub;
-        if (payload.email) tokenInfo.userEmail = payload.email;
-        if (payload.name) tokenInfo.userName = payload.name;
         if (typeof payload.exp === 'number') {
           tokenInfo.idTokenExpiresAt = payload.exp;
         }
@@ -292,30 +471,17 @@ export function processOpenIDPlaceholders(
         break;
     }
 
-    processedValue = processedValue.replace(new RegExp(placeholder, 'g'), replacementValue);
+    processedValue = processedValue.replace(new RegExp(placeholder, 'g'), () => replacementValue);
   }
 
   const genericPlaceholder = '{{LIBRECHAT_OPENID_TOKEN}}';
   if (fields.includes('ACCESS_TOKEN') && processedValue.includes(genericPlaceholder)) {
     const replacementValue = tokenInfo.accessToken || '';
-    processedValue = processedValue.replace(new RegExp(genericPlaceholder, 'g'), replacementValue);
+    processedValue = processedValue.replace(
+      new RegExp(genericPlaceholder, 'g'),
+      () => replacementValue,
+    );
   }
 
   return processedValue;
-}
-
-export function createBearerAuthHeader(tokenInfo: OpenIDTokenInfo | null): string {
-  if (!tokenInfo || !tokenInfo.accessToken) {
-    return '';
-  }
-
-  return `Bearer ${tokenInfo.accessToken}`;
-}
-
-export function isOpenIDAvailable(): boolean {
-  const openidClientId = process.env.OPENID_CLIENT_ID;
-  const openidClientSecret = process.env.OPENID_CLIENT_SECRET;
-  const openidIssuer = process.env.OPENID_ISSUER;
-
-  return !!(openidClientId && openidClientSecret && openidIssuer);
 }

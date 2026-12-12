@@ -1,15 +1,16 @@
 import { Agent } from 'undici';
-import { logger } from '@librechat/data-schemas';
 import { AnthropicClientOptions } from '@librechat/agents';
 import {
   THINKING_BINDING_BETA,
   THINKING_DISPLAY_UPDATES_BETA,
+  VERTEX_PATH_SEGMENT_PATTERN,
   requestsThinkingDisplayUpdates,
   clampOutputConfigEffort,
   omitsSamplingParameters,
   bindsThinkingBlocks,
   isThinkingOffConfig,
   anthropicSettings,
+  tConversationSchema,
   removeNullishValues,
   ThinkingDisplay,
   AuthKeys,
@@ -18,6 +19,7 @@ import type { Dispatcher } from 'undici';
 import type {
   AnthropicLLMConfigResult,
   AnthropicConfigOptions,
+  AnthropicVertexCredentials,
   AnthropicCredentials,
 } from '~/types/anthropic';
 import {
@@ -28,11 +30,7 @@ import {
   configureReasoning,
   getClaudeHeaders,
 } from './helpers';
-import {
-  createAnthropicVertexClient,
-  isAnthropicVertexCredentials,
-  getVertexDeploymentName,
-} from './vertex';
+import { createAnthropicVertexClient, getVertexDeploymentName } from './vertex';
 import { createSSRFSafeUndiciConnect } from '~/auth';
 import { getProxyDispatcher } from '~/utils/proxy';
 import { mergeHeaders } from '~/utils/headers';
@@ -69,28 +67,6 @@ function mergeFetchOptions(
     ...currentOptions,
     ...options,
   } as NonNullable<AnthropicClientOptions['clientOptions']>['fetchOptions'];
-}
-
-/**
- * Parses credentials from string or object format
- * - If a valid JSON string is passed, it parses and returns the object
- * - If a plain API key string is passed, it wraps it in an AnthropicCredentials object
- * - If an object is passed, it returns it directly
- * - If undefined, returns an empty object
- */
-function parseCredentials(
-  credentials: string | AnthropicCredentials | undefined,
-): AnthropicCredentials {
-  if (typeof credentials === 'string') {
-    try {
-      return JSON.parse(credentials);
-    } catch {
-      // If not valid JSON, treat as a plain API key
-      logger.debug('[Anthropic] Credentials not JSON, treating as API key');
-      return { [AuthKeys.ANTHROPIC_API_KEY]: credentials };
-    }
-  }
-  return credentials && typeof credentials === 'object' ? credentials : {};
 }
 
 /** Known Anthropic parameters that map directly to the client config */
@@ -132,7 +108,7 @@ function applyDefaultParams(target: Record<string, unknown>, defaults: Record<st
  * @returns Configuration options for creating an Anthropic LLM instance, with null and undefined values removed.
  */
 function getLLMConfig(
-  credentials: string | AnthropicCredentials | undefined,
+  credentials: string | AnthropicCredentials | AnthropicVertexCredentials | undefined,
   options: AnthropicConfigOptions = {},
 ): AnthropicLLMConfigResult {
   /**
@@ -206,26 +182,40 @@ function getLLMConfig(
       mergedOptions.maxOutputTokens || anthropicSettings.maxOutputTokens.reset(mergedOptions.model),
     clientOptions: {},
     invocationKwargs: {
+      ...options.inferenceParameters,
       metadata: {
         user_id: mergedOptions.user,
       },
     },
   };
 
-  const creds = parseCredentials(credentials);
-  const apiKey = creds[AuthKeys.ANTHROPIC_API_KEY] ?? null;
+  const vertex =
+    credentials != null &&
+    typeof credentials === 'object' &&
+    AuthKeys.GOOGLE_SERVICE_KEY in credentials
+      ? credentials
+      : undefined;
+  let apiKey: string | null = null;
+  if (typeof credentials === 'string') {
+    apiKey = credentials;
+  } else if (!vertex && credentials && AuthKeys.ANTHROPIC_API_KEY in credentials) {
+    apiKey = credentials[AuthKeys.ANTHROPIC_API_KEY] ?? null;
+  }
 
-  if (isAnthropicVertexCredentials(creds)) {
+  if (vertex) {
     // Vertex AI configuration - use custom client with optional YAML config
     // Map the visible model name to the actual deployment name for Vertex AI
     const deploymentName = getVertexDeploymentName(
       requestOptions.model ?? '',
       options.vertexConfig,
     );
+    if (deploymentName !== '' && !VERTEX_PATH_SEGMENT_PATTERN.test(deploymentName)) {
+      throw new Error('The Vertex AI deployment name for this model is not a valid model ID.');
+    }
     requestOptions.model = deploymentName;
 
     requestOptions.createClient = () =>
-      createAnthropicVertexClient(creds, requestOptions.clientOptions, options.vertexOptions);
+      createAnthropicVertexClient(vertex, requestOptions.clientOptions, options.vertexOptions);
   } else if (apiKey) {
     // Direct API configuration
     requestOptions.apiKey = apiKey;
@@ -323,11 +313,20 @@ function getLLMConfig(
         continue;
       }
 
+      if (requestOptions.invocationKwargs?.[key] !== undefined) {
+        continue;
+      }
       if (knownAnthropicParams.has(key)) {
         /** Route known Anthropic params to requestOptions only if undefined */
         applyDefaultParams(requestOptions as Record<string, unknown>, { [key]: value });
+      } else if (
+        options.inferenceParameters != null &&
+        !Object.prototype.hasOwnProperty.call(tConversationSchema.shape, key)
+      ) {
+        const kwargs = requestOptions.invocationKwargs ?? {};
+        applyDefaultParams(kwargs, { [key]: value });
+        requestOptions.invocationKwargs = kwargs;
       }
-      /** Leave other params for transform to handle - they might be OpenAI params */
     }
   }
 
@@ -344,9 +343,16 @@ function getLLMConfig(
 
       if (knownAnthropicParams.has(key)) {
         /** Route known Anthropic params to requestOptions */
+        if (requestOptions.invocationKwargs) {
+          delete requestOptions.invocationKwargs[key];
+        }
         (requestOptions as Record<string, unknown>)[key] = value;
+      } else if (
+        options.inferenceParameters != null &&
+        !Object.prototype.hasOwnProperty.call(tConversationSchema.shape, key)
+      ) {
+        requestOptions.invocationKwargs = { ...requestOptions.invocationKwargs, [key]: value };
       }
-      /** Leave other params for transform to handle - they might be OpenAI params */
     }
   }
 
@@ -412,7 +418,7 @@ function getLLMConfig(
       name: 'web_search',
     });
 
-    if (isAnthropicVertexCredentials(creds) && !shouldDropClientOptions) {
+    if (vertex && !shouldDropClientOptions) {
       if (!requestOptions.clientOptions) {
         requestOptions.clientOptions = {};
       }

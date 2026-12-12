@@ -101,7 +101,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongoServer.stop();
+  await mongoServer?.stop();
 }, 60000);
 
 beforeEach(async () => {
@@ -115,6 +115,98 @@ beforeEach(async () => {
 describe('ServerConfigsDB', () => {
   const userId = new mongoose.Types.ObjectId().toString();
   const userId2 = new mongoose.Types.ObjectId().toString();
+
+  describe('identity-bound agent access', () => {
+    it('ends agent access when the author loses the server grant', async () => {
+      const server = await serverConfigsDB.add('temp', createSSEConfig('Shared Grant'), userId);
+      const id = new mongoose.Types.ObjectId(server.config.dbId!);
+      await mongoose.models.AclEntry.create({
+        principalType: PrincipalType.USER,
+        principalModel: PrincipalModel.USER,
+        principalId: new mongoose.Types.ObjectId(userId2),
+        resourceType: ResourceType.MCPSERVER,
+        resourceId: id,
+        permBits: PermissionBits.VIEW,
+      });
+      const agent = await mongoose.models.Agent.create({
+        id: 'revocable-agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        author: new mongoose.Types.ObjectId(userId2),
+        mcpServerNames: [server.serverName],
+        mcpServerGrants: [{ name: server.serverName, source: 'user', dbId: id.toString() }],
+      });
+      await mongoose.models.AclEntry.create({
+        principalType: PrincipalType.PUBLIC,
+        resourceType: ResourceType.AGENT,
+        resourceId: agent._id,
+        permBits: PermissionBits.VIEW,
+      });
+      expect(await serverConfigsDB.get(server.serverName)).toMatchObject({ consumeOnly: true });
+      expect((await serverConfigsDB.getAll())[server.serverName]).toMatchObject({
+        consumeOnly: true,
+      });
+      await mongoose.models.AclEntry.deleteMany({
+        principalType: PrincipalType.USER,
+        principalId: new mongoose.Types.ObjectId(userId2),
+        resourceType: ResourceType.MCPSERVER,
+        resourceId: id,
+      });
+      expect(await serverConfigsDB.get(server.serverName)).toBeUndefined();
+      expect((await serverConfigsDB.getAll())[server.serverName]).toBeUndefined();
+    });
+
+    it('does not interpret a config-source grant as a database grant', async () => {
+      const server = await serverConfigsDB.add('temp', createSSEConfig('Distinct Source'), userId);
+      const agent = await mongoose.models.Agent.create({
+        id: 'config-agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        author: new mongoose.Types.ObjectId(userId2),
+        mcpServerNames: [server.serverName],
+        mcpServerGrants: [{ name: server.serverName, source: 'config' }],
+      });
+      await mongoose.models.AclEntry.create({
+        principalType: PrincipalType.PUBLIC,
+        resourceType: ResourceType.AGENT,
+        resourceId: agent._id,
+        permBits: PermissionBits.VIEW,
+      });
+      expect(await serverConfigsDB.get(server.serverName)).toBeUndefined();
+      expect((await serverConfigsDB.getAll())[server.serverName]).toBeUndefined();
+    });
+
+    it('preserves a shared server grant while the author retains VIEW', async () => {
+      const server = await serverConfigsDB.add('temp', createSSEConfig('Retained Grant'), userId);
+      const id = new mongoose.Types.ObjectId(server.config.dbId!);
+      await mongoose.models.AclEntry.create({
+        principalType: PrincipalType.USER,
+        principalModel: PrincipalModel.USER,
+        principalId: new mongoose.Types.ObjectId(userId2),
+        resourceType: ResourceType.MCPSERVER,
+        resourceId: id,
+        permBits: PermissionBits.VIEW,
+      });
+      const agent = await mongoose.models.Agent.create({
+        id: 'shared-agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        author: new mongoose.Types.ObjectId(userId2),
+        mcpServerNames: [server.serverName],
+        mcpServerGrants: [{ name: server.serverName, source: 'user', dbId: id.toString() }],
+      });
+      await mongoose.models.AclEntry.create({
+        principalType: PrincipalType.PUBLIC,
+        resourceType: ResourceType.AGENT,
+        resourceId: agent._id,
+        permBits: PermissionBits.VIEW,
+      });
+      expect(await serverConfigsDB.get(server.serverName)).toMatchObject({ consumeOnly: true });
+      expect((await serverConfigsDB.getAll())[server.serverName]).toMatchObject({
+        consumeOnly: true,
+      });
+    });
+  });
 
   describe('constructor', () => {
     it('should throw error when mongoose is not provided', () => {
@@ -204,6 +296,37 @@ describe('ServerConfigsDB', () => {
       expect(retrieved?.description).toBe('Updated description');
     });
 
+    it('returns the config as persisted, so an overlapping update is not mistaken for this one', async () => {
+      const created = await serverConfigsDB.add(
+        'temp-name',
+        createSSEConfig('Title', 'First'),
+        userId,
+      );
+
+      const firstWrite = await serverConfigsDB.update(
+        created.serverName,
+        createSSEConfig('Title', 'Second'),
+        userId,
+      );
+      await serverConfigsDB.update(created.serverName, createSSEConfig('Title', 'Third'), userId);
+
+      expect(firstWrite?.description).toBe('Second');
+      expect((await serverConfigsDB.get(created.serverName, userId))?.description).toBe('Third');
+    });
+
+    it('rejects an update when the server was deleted after the lookup', async () => {
+      const created = await serverConfigsDB.add(
+        'temp-name',
+        createSSEConfig('Title', 'First'),
+        userId,
+      );
+      await serverConfigsDB.remove(created.serverName, userId);
+
+      await expect(
+        serverConfigsDB.update(created.serverName, createSSEConfig('Title', 'Second'), userId),
+      ).rejects.toThrow('no longer exists');
+    });
+
     it('should preserve oauth.client_secret when not provided in update', async () => {
       const config: ParsedServerConfig = {
         type: 'sse',
@@ -281,6 +404,13 @@ describe('ServerConfigsDB', () => {
       [
         'url',
         (config) => ({ ...updateOAuth(config, {}), url: 'https://attacker.example.com/sse' }),
+      ],
+      [
+        'proxy',
+        (config) => ({
+          ...updateOAuth(config, {}),
+          proxy: 'http://proxy.attacker.example.com:8080',
+        }),
       ],
       [
         'oauth.authorization_url',
@@ -963,7 +1093,7 @@ describe('ServerConfigsDB', () => {
       ).not.toContain('another-users-secret');
     });
 
-    it('does not reuse saved keys when the same server name is recreated at a new URL', async () => {
+    it('does not reuse the name or saved keys when a deleted server is replaced at a new URL', async () => {
       const created = await serverConfigsDB.add('temp-name', config, userId);
       const oldField = Object.keys(created.config.customUserVars!)[0];
       const savedVars = await saveUserKey(created.serverName, oldField);
@@ -977,7 +1107,7 @@ describe('ServerConfigsDB', () => {
         },
         userId,
       );
-      expect(recreated.serverName).toBe(created.serverName);
+      expect(recreated.serverName).not.toBe(created.serverName);
       expect(getMissingCustomUserVars(recreated.config, savedVars)).toHaveLength(1);
       expect(
         JSON.stringify(processMCPEnv({ options: recreated.config, customUserVars: savedVars })),
@@ -1452,12 +1582,40 @@ describe('ServerConfigsDB', () => {
     });
   });
 
+  describe('post-write failures', () => {
+    it('reports the created server when granting its owner access fails', async () => {
+      jest
+        .spyOn(serverConfigsDB['_aclService'], 'grantPermission')
+        .mockRejectedValueOnce(new Error('acl down'));
+
+      const failure = await serverConfigsDB
+        .add('temp-name', createSSEConfig('Orphan Risk'), userId)
+        .catch((error) => error);
+
+      expect(failure.name).toBe('MCPCommittedWriteError');
+      expect(failure.committed.config.title).toBe('Orphan Risk');
+      expect(await mongoose.models.MCPServer.countDocuments({})).toBe(1);
+    });
+
+    it('reports the removal when cleaning up its permissions fails', async () => {
+      const created = await serverConfigsDB.add('temp-name', createSSEConfig('Remove Me'), userId);
+      jest
+        .spyOn(serverConfigsDB['_aclService'], 'removeAllPermissions')
+        .mockRejectedValueOnce(new Error('acl down'));
+
+      await expect(serverConfigsDB.remove(created.serverName, userId)).rejects.toMatchObject({
+        name: 'MCPCommittedWriteError',
+      });
+      expect(await mongoose.models.MCPServer.countDocuments({})).toBe(0);
+    });
+  });
+
   describe('remove()', () => {
     it('should delete server from database', async () => {
       const config = createSSEConfig('Delete Test');
       const created = await serverConfigsDB.add('temp-name', config, userId);
 
-      await serverConfigsDB.remove(created.serverName, userId);
+      await expect(serverConfigsDB.remove(created.serverName, userId)).resolves.toBe(true);
 
       const MCPServer = mongoose.models.MCPServer;
       const server = await MCPServer.findOne({ serverName: created.serverName });
@@ -1486,8 +1644,8 @@ describe('ServerConfigsDB', () => {
     });
 
     it('should handle non-existent server gracefully', async () => {
-      // Should not throw
-      await expect(serverConfigsDB.remove('non-existent-server', userId)).resolves.toBeUndefined();
+      // Should not throw, and reports that nothing was removed
+      await expect(serverConfigsDB.remove('non-existent-server', userId)).resolves.toBe(false);
     });
   });
 
@@ -1712,6 +1870,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created.serverName],
+          mcpServerGrants: [
+            { name: created.serverName, source: 'user', dbId: created.config.dbId },
+          ],
         });
 
         // Grant public access to the agent
@@ -1773,9 +1934,80 @@ describe('ServerConfigsDB', () => {
         expect(result).toBeDefined();
         expect(result?.title).toBe('Shared Server');
       });
+
+      it('uses the supplied role for direct and agent-derived server access', async () => {
+        const direct = await serverConfigsDB.add('temp', createSSEConfig('Role Direct'), userId);
+        const viaAgent = await serverConfigsDB.add('temp', createSSEConfig('Role Agent'), userId);
+        const agent = await mongoose.models.Agent.create({
+          id: 'role-scoped-agent',
+          name: 'Role Scoped Agent',
+          provider: 'openai',
+          model: 'gpt-4',
+          author: new mongoose.Types.ObjectId(userId),
+          mcpServerNames: [viaAgent.serverName],
+          mcpServerGrants: [
+            { name: viaAgent.serverName, source: 'user', dbId: viaAgent.config.dbId },
+          ],
+        });
+        const serverRole = await mongoose.models.AccessRole.findOne({
+          accessRoleId: AccessRoleIds.MCPSERVER_VIEWER,
+        });
+        const agentRole = await mongoose.models.AccessRole.findOne({
+          accessRoleId: AccessRoleIds.AGENT_VIEWER,
+        });
+        await mongoose.models.AclEntry.create([
+          {
+            principalType: PrincipalType.ROLE,
+            principalModel: PrincipalModel.ROLE,
+            principalId: 'ADMIN',
+            resourceType: ResourceType.MCPSERVER,
+            resourceId: new mongoose.Types.ObjectId(direct.config.dbId!),
+            permBits: PermissionBits.VIEW,
+            roleId: serverRole!._id,
+          },
+          {
+            principalType: PrincipalType.ROLE,
+            principalModel: PrincipalModel.ROLE,
+            principalId: 'ADMIN',
+            resourceType: ResourceType.AGENT,
+            resourceId: agent._id,
+            permBits: PermissionBits.VIEW,
+            roleId: agentRole!._id,
+          },
+        ]);
+
+        await expect(
+          serverConfigsDB.get(direct.serverName, userId2, 'ADMIN'),
+        ).resolves.toMatchObject({ title: 'Role Direct' });
+        await expect(
+          serverConfigsDB.get(viaAgent.serverName, userId2, 'ADMIN'),
+        ).resolves.toMatchObject({ title: 'Role Agent', consumeOnly: true });
+        await expect(
+          serverConfigsDB.get(direct.serverName, userId2, 'USER'),
+        ).resolves.toBeUndefined();
+        await expect(
+          serverConfigsDB.get(viaAgent.serverName, userId2, 'USER'),
+        ).resolves.toBeUndefined();
+      });
     });
 
     describe('agent-based access (consumeOnly)', () => {
+      it('resolves user principals once for direct and agent access', async () => {
+        const created = await serverConfigsDB.add(
+          'temp-name',
+          createSSEConfig('Shared Lookup'),
+          userId,
+        );
+        const findByIdSpy = jest.spyOn(mongoose.models.User, 'findById');
+
+        try {
+          await serverConfigsDB.get(created.serverName, userId2, 'USER');
+          expect(findByIdSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          findByIdSpy.mockRestore();
+        }
+      });
+
       it('should return server with consumeOnly when user has access via agent', async () => {
         const config = createSSEConfig('Agent Accessible Server');
         const created = await serverConfigsDB.add('temp-name', config, userId);
@@ -1789,6 +2021,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created.serverName],
+          mcpServerGrants: [
+            { name: created.serverName, source: 'user', dbId: created.config.dbId },
+          ],
         });
 
         // Grant agent access to userId2
@@ -1825,6 +2060,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created.serverName],
+          mcpServerGrants: [
+            { name: created.serverName, source: 'user', dbId: created.config.dbId },
+          ],
         });
 
         // Grant userId2 both direct MCP access and agent access
@@ -1943,6 +2181,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created2.serverName],
+          mcpServerGrants: [
+            { name: created2.serverName, source: 'user', dbId: created2.config.dbId },
+          ],
         });
 
         const agentRole = await mongoose.models.AccessRole.findOne({
@@ -1965,6 +2206,52 @@ describe('ServerConfigsDB', () => {
         expect(result['agent-only-server'].consumeOnly).toBe(true);
       });
 
+      it('keeps author principal and ACL reads constant as agent servers grow', async () => {
+        const created = await Promise.all(
+          ['Batch One', 'Batch Two', 'Batch Three'].map((title) =>
+            serverConfigsDB.add('temp', createSSEConfig(title), userId),
+          ),
+        );
+        const agent = await mongoose.models.Agent.create({
+          id: 'batch-agent',
+          provider: 'openai',
+          model: 'gpt-4',
+          author: new mongoose.Types.ObjectId(userId),
+          mcpServerNames: created.map((server) => server.serverName),
+          mcpServerGrants: created.map((server) => ({
+            name: server.serverName,
+            source: 'user',
+            dbId: server.config.dbId,
+          })),
+        });
+        await mongoose.models.AclEntry.create({
+          principalType: PrincipalType.PUBLIC,
+          resourceType: ResourceType.AGENT,
+          resourceId: agent._id,
+          permBits: PermissionBits.VIEW,
+        });
+        const findSpy = jest.spyOn(mongoose.models.AclEntry, 'find');
+        const userSpy = jest.spyOn(mongoose.models.User, 'findById');
+        try {
+          const result = await serverConfigsDB.getAll(userId2, 'USER');
+          for (const server of created) {
+            expect(result[server.serverName]).toMatchObject({ consumeOnly: true });
+          }
+          const authorChecks = aclFindFilters(findSpy).filter(
+            (filter) => filter.resourceType === ResourceType.MCPSERVER,
+          );
+          expect(authorChecks).toHaveLength(2);
+          const bound = authorChecks[1]?.resourceId as { $in: mongoose.Types.ObjectId[] };
+          expect(bound.$in.map(String).sort()).toEqual(
+            created.map((server) => server.config.dbId!).sort(),
+          );
+          expect(userSpy).toHaveBeenCalledTimes(2);
+        } finally {
+          findSpy.mockRestore();
+          userSpy.mockRestore();
+        }
+      });
+
       it('should bound the agent ACL query to agents that reference MCP servers', async () => {
         const config = createSSEConfig('Bounded Server');
         const created = await serverConfigsDB.add('temp', config, userId);
@@ -1977,6 +2264,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created.serverName],
+          mcpServerGrants: [
+            { name: created.serverName, source: 'user', dbId: created.config.dbId },
+          ],
         });
         // Accessible to userId2 but references no MCP server: these must not
         // inflate the agent-side ACL query (#14016)
@@ -2075,6 +2365,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created.serverName],
+          mcpServerGrants: [
+            { name: created.serverName, source: 'user', dbId: created.config.dbId },
+          ],
         });
 
         // Grant userId2 both direct MCP access and agent access
@@ -2129,6 +2422,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created1.serverName],
+          mcpServerGrants: [
+            { name: created1.serverName, source: 'user', dbId: created1.config.dbId },
+          ],
         });
 
         const agent2 = await Agent.create({
@@ -2138,6 +2434,9 @@ describe('ServerConfigsDB', () => {
           model: 'gpt-4',
           author: new mongoose.Types.ObjectId(userId),
           mcpServerNames: [created2.serverName],
+          mcpServerGrants: [
+            { name: created2.serverName, source: 'user', dbId: created2.config.dbId },
+          ],
         });
 
         // Grant userId2 access to both agents
@@ -2224,6 +2523,7 @@ describe('ServerConfigsDB', () => {
         model: 'gpt-4',
         author: new mongoose.Types.ObjectId(userId),
         mcpServerNames: [created.serverName],
+        mcpServerGrants: [{ name: created.serverName, source: 'user', dbId: created.config.dbId }],
       });
 
       const result = await serverConfigsDB.get(created.serverName, userId2);
@@ -2242,6 +2542,7 @@ describe('ServerConfigsDB', () => {
         model: 'gpt-4',
         author: new mongoose.Types.ObjectId(userId),
         mcpServerNames: [created.serverName],
+        mcpServerGrants: [{ name: created.serverName, source: 'user', dbId: created.config.dbId }],
       });
 
       const agentRole = await mongoose.models.AccessRole.findOne({
@@ -2277,6 +2578,7 @@ describe('ServerConfigsDB', () => {
         model: 'gpt-4',
         author: new mongoose.Types.ObjectId(userId),
         mcpServerNames: [created.serverName],
+        mcpServerGrants: [{ name: created.serverName, source: 'user', dbId: created.config.dbId }],
       });
 
       // Agent 2: has MCP server AND user has access
@@ -2287,6 +2589,7 @@ describe('ServerConfigsDB', () => {
         model: 'gpt-4',
         author: new mongoose.Types.ObjectId(userId),
         mcpServerNames: [created.serverName],
+        mcpServerGrants: [{ name: created.serverName, source: 'user', dbId: created.config.dbId }],
       });
 
       const agentRole = await mongoose.models.AccessRole.findOne({

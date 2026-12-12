@@ -1,18 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { createCodeWorkerSetupCommand, isCodeWorkerShell } from 'librechat-data-provider';
 import {
+  cn,
   Button,
   Chip,
   Input,
+  Dropdown,
   Label,
   OGDialog,
   OGDialogTemplate,
   OGDialogTrigger,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   Spinner,
   useToastContext,
 } from '@librechat/client';
@@ -51,7 +48,7 @@ function EnvironmentStatus({ environmentId }: { environmentId: string }) {
     <div className="flex min-w-0 flex-col items-end gap-1">
       <Chip tone={presentation.tone}>{localize(presentation.label)}</Chip>
       {query.data.sandboxProfile != null && (
-        <span className="max-w-48 truncate text-xs text-text-tertiary">
+        <span className="text-text-tertiary max-w-48 truncate text-xs">
           {[query.data.sandboxProfile, ...(query.data.runtimes ?? [])].join(' · ')}
         </span>
       )}
@@ -68,37 +65,32 @@ function WorkerCommand({ pairing }: { pairing: CodeEnvironmentPairingResponse['p
     allowWorkspaceCommands: true,
   });
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-border-medium bg-surface-secondary p-3">
+    <div className="border-border-medium bg-surface-secondary flex flex-col gap-2 rounded-lg border p-3">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm font-medium text-text-primary">
+        <p className="text-text-primary text-sm font-medium">
           {localize('com_ui_code_environment_pairing_ready')}
         </p>
-        <Select
+        <Dropdown
           value={shell}
-          onValueChange={(value) => {
+          options={[
+            { value: 'posix', label: localize('com_ui_code_environment_shell_posix') },
+            { value: 'powershell', label: localize('com_ui_code_environment_shell_powershell') },
+          ]}
+          onChange={(value) => {
             if (isCodeWorkerShell(value)) {
               setShell(value);
             }
           }}
-        >
-          <SelectTrigger
-            className="w-auto min-w-36"
-            aria-label={localize('com_ui_code_environment_shell')}
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="posix">{localize('com_ui_code_environment_shell_posix')}</SelectItem>
-            <SelectItem value="powershell">
-              {localize('com_ui_code_environment_shell_powershell')}
-            </SelectItem>
-          </SelectContent>
-        </Select>
+          ariaLabel={localize('com_ui_code_environment_shell')}
+          testId="code-environment-shell"
+          className="shrink-0"
+          minWidth="12rem"
+        />
       </div>
-      <p className="text-xs text-text-secondary">
+      <p className="text-text-secondary text-xs">
         {localize('com_ui_code_environment_pairing_description')}
       </p>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-surface-tertiary p-3 text-xs text-text-primary">
+      <pre className="bg-surface-tertiary text-text-primary overflow-x-auto rounded-md p-3 text-xs break-all whitespace-pre-wrap">
         {command}
       </pre>
       <Button
@@ -140,6 +132,7 @@ function EnvironmentPermissions({ environment }: { environment: TCodeEnvironment
   const localize = useLocalize();
   const { showToast } = useToastContext();
   const updateMutation = useUpdateCodeEnvironmentSettingsMutation();
+  const idPrefix = useId();
   const fields = environment.configSchema?.permissions;
   if (fields == null || !environment.canEdit) return null;
 
@@ -178,31 +171,30 @@ function EnvironmentPermissions({ environment }: { environment: TCodeEnvironment
   ].filter((control) => control.field != null);
 
   return (
-    <div className="mt-3 grid gap-3 border-t border-border-light pt-3 sm:grid-cols-2">
+    <div className="border-border-light mt-3 grid gap-3 border-t pt-3 sm:grid-cols-2">
       {controls.map(({ category, label, field }) => {
         if (field == null) return null;
         const value = effectivePermission(field, environment.settings?.permissions?.[category]);
         return (
           <div key={category} className="flex flex-col gap-1.5">
-            <Label htmlFor={`${environment.id}-${category}`}>{localize(label)}</Label>
-            <Select
+            <div id={`${idPrefix}-${category}`} className="text-text-primary text-sm font-medium">
+              {localize(label)}
+            </div>
+            <Dropdown
               value={value}
+              options={field.allowed.map((decision) => ({
+                value: decision,
+                label: localize(permissionLabels[decision]),
+              }))}
               disabled={updateMutation.isLoading}
-              onValueChange={(decision) =>
+              onChange={(decision) =>
                 updatePermission(category, decision as CodeEnvironmentPermissionDecision)
               }
-            >
-              <SelectTrigger id={`${environment.id}-${category}`}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {field.allowed.map((decision) => (
-                  <SelectItem key={decision} value={decision}>
-                    {localize(permissionLabels[decision])}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              aria-labelledby={`${idPrefix}-${category}`}
+              testId={`code-environment-${category}`}
+              variant="field"
+              minWidth="12rem"
+            />
           </div>
         );
       })}
@@ -212,6 +204,8 @@ function EnvironmentPermissions({ environment }: { environment: TCodeEnvironment
 
 export default function CodeEnvironments() {
   const localize = useLocalize();
+  const nameId = useId();
+  const planeId = useId();
   const { showToast } = useToastContext();
   const query = useCodeEnvironmentsQuery();
   const pairMutation = usePairCodeEnvironmentMutation();
@@ -219,8 +213,41 @@ export default function CodeEnvironments() {
   const [name, setName] = useState('');
   const [controlPlaneId, setControlPlaneId] = useState('');
   const [pairing, setPairing] = useState<CodeEnvironmentPairingResponse['pairing']>();
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const pairButtonRef = useRef<HTMLButtonElement>(null);
+  const restorePairFocusRef = useRef(false);
+  const removeConfirmRef = useRef<HTMLButtonElement>(null);
+  const restoreRemoveFocusRef = useRef(false);
   const controlPlanes = query.data?.controlPlanes ?? [];
   const selectedControlPlane = controlPlaneId || controlPlanes[0]?.id || '';
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pairMutation.isLoading && restorePairFocusRef.current) {
+      restorePairFocusRef.current = false;
+      if (document.activeElement == null || document.activeElement === document.body) {
+        pairButtonRef.current?.focus();
+      }
+    }
+  }, [pairMutation.isLoading]);
+
+  useEffect(() => {
+    if (removingId == null) {
+      restoreRemoveFocusRef.current = false;
+      return;
+    }
+    if (!deleteMutation.isLoading && restoreRemoveFocusRef.current) {
+      restoreRemoveFocusRef.current = false;
+      removeConfirmRef.current?.focus();
+    }
+  }, [deleteMutation.isLoading, removingId]);
 
   useEffect(() => {
     if (pairing == null) return;
@@ -232,13 +259,17 @@ export default function CodeEnvironments() {
 
   const pair = () => {
     const trimmedName = name.trim();
-    if (!trimmedName || !selectedControlPlane) return;
+    if (!trimmedName || !selectedControlPlane || pairMutation.isLoading) return;
+    restorePairFocusRef.current = document.activeElement === pairButtonRef.current;
     pairMutation.mutate(
       { name: trimmedName, controlPlaneId: selectedControlPlane },
       {
         onSuccess: (result) => {
-          setName('');
-          setPairing(result.pairing);
+          restorePairFocusRef.current = false;
+          if (mountedRef.current) {
+            setName('');
+            setPairing(result.pairing);
+          }
           showToast({
             message: localize('com_ui_code_environment_pairing_created'),
             status: 'success',
@@ -253,56 +284,127 @@ export default function CodeEnvironments() {
     );
   };
 
+  const handleRemoveOpenChange = (environmentId: string, nextOpen: boolean) => {
+    if (deleteMutation.isLoading) {
+      return;
+    }
+    setRemovingId(nextOpen ? environmentId : null);
+  };
+
+  const confirmRemove = (environmentId: string) => {
+    if (deleteMutation.isLoading) {
+      return;
+    }
+    restoreRemoveFocusRef.current = false;
+    deleteMutation.mutate(environmentId, {
+      onSuccess: () => {
+        if (mountedRef.current) {
+          setRemovingId(null);
+        }
+        showToast({
+          message: localize('com_ui_code_environment_removed'),
+          status: 'success',
+        });
+      },
+      onError: () => {
+        restoreRemoveFocusRef.current = true;
+        showToast({
+          message: localize('com_ui_code_environment_remove_error'),
+          status: 'error',
+        });
+        if (mountedRef.current && removeConfirmRef.current && !removeConfirmRef.current.disabled) {
+          restoreRemoveFocusRef.current = false;
+          removeConfirmRef.current.focus();
+        }
+      },
+    });
+  };
+
+  const pairLabel = localize('com_ui_code_environment_pair');
+  const deleteLabel = localize('com_ui_delete');
+
   let pairingControls = (
-    <p className="text-sm text-text-secondary">{localize('com_ui_code_environment_unavailable')}</p>
+    <p className="text-text-secondary text-sm">{localize('com_ui_code_environment_unavailable')}</p>
   );
   if (query.isLoading) {
     pairingControls = (
-      <div className="flex items-center gap-2 text-sm text-text-secondary">
+      <div role="status" className="text-text-secondary flex items-center gap-2 text-sm">
         <Spinner />
         {localize('com_ui_loading')}
       </div>
     );
   } else if (query.isError) {
     pairingControls = (
-      <p className="text-sm text-text-destructive">
+      <p className="text-text-destructive text-sm">
         {localize('com_ui_code_environment_load_error')}
       </p>
     );
   } else if (controlPlanes.length > 0) {
     pairingControls = (
-      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-        <Input
-          id="code-environment-name"
-          value={name}
-          maxLength={100}
-          placeholder={localize('com_ui_code_environment_name_placeholder')}
-          onChange={(event) => setName(event.target.value)}
-        />
-        <Select value={selectedControlPlane} onValueChange={setControlPlaneId}>
-          <SelectTrigger aria-label={localize('com_ui_code_environment_control_plane')}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {controlPlanes.map((controlPlane) => (
-              <SelectItem key={controlPlane.id} value={controlPlane.id}>
-                {controlPlane.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button type="button" disabled={!name.trim() || pairMutation.isLoading} onClick={pair}>
-          {pairMutation.isLoading ? <Spinner /> : localize('com_ui_code_environment_pair')}
+      <form
+        className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end"
+        onSubmit={(event) => {
+          event.preventDefault();
+          pair();
+        }}
+      >
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <Label htmlFor={nameId}>{localize('com_ui_name')}</Label>
+          <Input
+            id={nameId}
+            value={name}
+            maxLength={100}
+            placeholder={localize('com_ui_code_environment_name_placeholder')}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </div>
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div id={planeId} className="text-text-primary text-sm font-medium">
+            {localize('com_ui_code_environment_control_plane')}
+          </div>
+          <Dropdown
+            value={selectedControlPlane}
+            options={controlPlanes.map((controlPlane) => ({
+              value: controlPlane.id,
+              label: controlPlane.name,
+            }))}
+            onChange={setControlPlaneId}
+            aria-labelledby={planeId}
+            testId="code-environment-control-plane"
+            variant="field"
+            minWidth="12rem"
+          />
+        </div>
+        <Button
+          ref={pairButtonRef}
+          type="submit"
+          disabled={!name.trim() || pairMutation.isLoading}
+          aria-busy={pairMutation.isLoading || undefined}
+          aria-label={pairLabel}
+        >
+          <span className="inline-grid place-items-center">
+            <span
+              aria-hidden={pairMutation.isLoading || undefined}
+              className={cn('col-start-1 row-start-1', pairMutation.isLoading && 'opacity-0')}
+            >
+              {pairLabel}
+            </span>
+            {pairMutation.isLoading && (
+              <Spinner size={16} className="col-start-1 row-start-1 size-4" />
+            )}
+          </span>
         </Button>
-      </div>
+      </form>
     );
   }
 
   return (
     <div className="flex w-full flex-col gap-4">
       <div>
-        <Label htmlFor="code-environment-name">{localize('com_ui_code_environments')}</Label>
-        <p className="mt-1 text-xs text-text-secondary">
+        <h3 className="text-text-primary text-sm font-medium">
+          {localize('com_ui_code_environments')}
+        </h3>
+        <p className="text-text-secondary mt-1 text-xs">
           {localize('com_ui_code_environments_description')}
         </p>
       </div>
@@ -313,50 +415,87 @@ export default function CodeEnvironments() {
 
       <div className="flex flex-col gap-2">
         {(query.data?.environments ?? []).map((environment) => (
-          <div key={environment.id} className="rounded-lg border border-border-medium p-3">
+          <div key={environment.id} className="border-border-medium rounded-lg border p-3">
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-text-primary">{environment.name}</p>
-                <p className="truncate text-xs text-text-secondary">{environment.id}</p>
+                <p className="text-text-primary truncate text-sm font-medium">{environment.name}</p>
+                <p className="text-text-secondary truncate text-xs">{environment.id}</p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <EnvironmentStatus environmentId={environment.id} />
-                {environment.canDelete && (
-                  <OGDialog>
-                    <OGDialogTrigger asChild>
-                      <Button type="button" variant="outline" size="sm">
-                        {localize('com_ui_delete')}
-                      </Button>
-                    </OGDialogTrigger>
-                    <OGDialogTemplate
-                      showCloseButton={false}
-                      title={localize('com_ui_code_environment_remove_title')}
-                      main={
-                        <p className="text-sm text-text-secondary">
-                          {localize('com_ui_code_environment_remove_description')}
-                        </p>
-                      }
-                      selection={{
-                        selectHandler: () =>
-                          deleteMutation.mutate(environment.id, {
-                            onSuccess: () =>
-                              showToast({
-                                message: localize('com_ui_code_environment_removed'),
-                                status: 'success',
-                              }),
-                            onError: () =>
-                              showToast({
-                                message: localize('com_ui_code_environment_remove_error'),
-                                status: 'error',
-                              }),
-                          }),
-                        selectClasses:
-                          'bg-surface-destructive text-text-on-status transition-all duration-200 hover:bg-surface-destructive-hover',
-                        selectText: localize('com_ui_delete'),
-                      }}
-                    />
-                  </OGDialog>
-                )}
+                {environment.canDelete &&
+                  (() => {
+                    const isRemoveOpen = removingId === environment.id;
+                    const isDeleting = deleteMutation.isLoading && isRemoveOpen;
+                    return (
+                      <OGDialog
+                        open={isRemoveOpen}
+                        onOpenChange={(nextOpen) =>
+                          handleRemoveOpenChange(environment.id, nextOpen)
+                        }
+                      >
+                        <OGDialogTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={deleteMutation.isLoading}
+                            aria-label={localize('com_ui_delete_var', { 0: environment.name })}
+                          >
+                            {deleteLabel}
+                          </Button>
+                        </OGDialogTrigger>
+                        <OGDialogTemplate
+                          className="max-w-md grid-cols-1"
+                          footerClassName="sm:flex-wrap"
+                          showCloseButton={false}
+                          cancelDisabled={isDeleting}
+                          onEscapeKeyDown={(event) => {
+                            if (isDeleting) {
+                              event.preventDefault();
+                            }
+                          }}
+                          onInteractOutside={(event) => {
+                            if (isDeleting) {
+                              event.preventDefault();
+                            }
+                          }}
+                          title={localize('com_ui_code_environment_remove_title')}
+                          main={
+                            <p className="text-text-secondary text-sm">
+                              {localize('com_ui_code_environment_remove_description')}
+                            </p>
+                          }
+                          selection={
+                            <Button
+                              ref={isRemoveOpen ? removeConfirmRef : undefined}
+                              type="button"
+                              variant="destructive"
+                              onClick={() => confirmRemove(environment.id)}
+                              disabled={isDeleting}
+                              aria-busy={isDeleting || undefined}
+                              aria-label={deleteLabel}
+                            >
+                              <span className="inline-grid place-items-center">
+                                <span
+                                  aria-hidden={isDeleting || undefined}
+                                  className={cn(
+                                    'col-start-1 row-start-1',
+                                    isDeleting && 'opacity-0',
+                                  )}
+                                >
+                                  {deleteLabel}
+                                </span>
+                                {isDeleting && (
+                                  <Spinner size={16} className="col-start-1 row-start-1 size-4" />
+                                )}
+                              </span>
+                            </Button>
+                          }
+                        />
+                      </OGDialog>
+                    );
+                  })()}
               </div>
             </div>
             <EnvironmentPermissions environment={environment} />

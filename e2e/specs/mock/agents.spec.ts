@@ -49,7 +49,7 @@ async function fillAnthropicStyleModelParameters(page: Page) {
   const form = page.getByRole('form', { name: 'Agent configuration form' });
 
   await expect(form.getByLabel('Max Context Tokens')).toBeVisible();
-  await expect(form.getByLabel('Max Output Tokens')).toBeVisible();
+  await expect(form.locator('#maxOutputTokens-dynamic-input')).toBeVisible();
   await expect(form.getByText('Temperature', { exact: true })).toBeVisible();
   await expect(form.getByText('Top P', { exact: true })).toBeVisible();
   await expect(form.getByText('Top K', { exact: true })).toBeVisible();
@@ -133,7 +133,7 @@ test.describe('agent builder', () => {
 
       await form.getByLabel('Agent name').fill(agentName);
       await form.getByLabel('Agent description').fill(DESCRIPTION);
-      await form.getByLabel('Instructions').fill(INSTRUCTIONS);
+      await form.getByRole('textbox', { name: 'Instructions', exact: true }).fill(INSTRUCTIONS);
 
       await selectMockModel(page);
       await fillAnthropicStyleModelParameters(page);
@@ -180,7 +180,9 @@ test.describe('agent builder', () => {
 
       await expect(form.getByLabel('Agent name')).toHaveValue(agentName);
       await expect(form.getByLabel('Agent description')).toHaveValue(DESCRIPTION);
-      await expect(form.getByLabel('Instructions')).toHaveValue(INSTRUCTIONS);
+      await expect(form.getByRole('textbox', { name: 'Instructions', exact: true })).toHaveValue(
+        INSTRUCTIONS,
+      );
 
       await form.locator('label[for="provider"] + button').click();
       await expectAnthropicStyleModelParameters(page);

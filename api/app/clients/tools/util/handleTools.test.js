@@ -30,12 +30,27 @@ jest.mock('~/server/services/Files/Code/process', () => ({
   primeFiles: (...args) => mockPrimeCodeFiles(...args),
 }));
 
-jest.mock('@librechat/api', () => ({
-  ...jest.requireActual('@librechat/api'),
-  loadWebSearchAuth: (...args) => mockLoadWebSearchAuth(...args),
-}));
+let mockAgentBuilderDeps;
+
+jest.mock('@librechat/api', () => {
+  const actual = jest.requireActual('@librechat/api');
+  return {
+    ...actual,
+    loadWebSearchAuth: (...args) => mockLoadWebSearchAuth(...args),
+    createAgentBuilderToolResolver: (deps) => {
+      mockAgentBuilderDeps = deps;
+      return actual.createAgentBuilderToolResolver(deps);
+    },
+  };
+});
 
 jest.mock('~/server/services/PluginService', () => mockPluginService);
+
+/** The image toolkit factory always yields both tools; the loader is expected
+ *  to narrow the result to the tools the agent actually selected. */
+jest.mock('../structured/OpenAIImageTools', () =>
+  jest.fn(async () => [{ name: 'image_gen_oai' }, { name: 'image_edit_oai' }]),
+);
 
 jest.mock('~/server/services/Config', () => ({
   getAppConfig: jest.fn().mockResolvedValue({
@@ -47,11 +62,11 @@ jest.mock('~/server/services/Config', () => ({
   }),
   getCachedTools: jest.fn().mockResolvedValue({
     // Default cached tools for tests
-    dalle: {
+    flux: {
       type: 'function',
       function: {
-        name: 'dalle',
-        description: 'DALL-E image generation',
+        name: 'flux',
+        description: 'Flux image generation',
         parameters: {},
       },
     },
@@ -94,19 +109,19 @@ jest.mock('~/config', () => ({
 
 const { Calculator } = require('@librechat/agents');
 const { Tools, Constants } = require('librechat-data-provider');
-const { ASK_USER_QUESTION_TOOL_NAME } = require('@librechat/api');
+const { ASK_USER_QUESTION_TOOL_NAME, STANDARD_MCP_CAPABILITY_PROFILE } = require('@librechat/api');
 
-const { User } = require('~/db/models');
+const { User, Agent } = require('~/db/models');
 const PluginService = require('~/server/services/PluginService');
-const { validateTools, loadTools, loadToolWithAuth } = require('./handleTools');
-const { StructuredSD, availableTools, DALLE3 } = require('../');
+const { loadTools, loadToolWithAuth } = require('./handleTools');
+const { StructuredSD, availableTools, FluxAPI } = require('../');
 
 describe('Tool Handlers', () => {
   let mongoServer;
   let fakeUser;
-  const pluginKey = 'dalle';
+  const pluginKey = 'flux';
   const pluginKey2 = 'wolfram';
-  const ToolClass = DALLE3;
+  const ToolClass = FluxAPI;
   const initialTools = [pluginKey, pluginKey2];
   const mockCredential = 'mock-credential';
   const mainPlugin = availableTools.find((tool) => tool.pluginKey === pluginKey);
@@ -157,7 +172,7 @@ describe('Tool Handlers', () => {
 
   afterAll(async () => {
     await mongoose.disconnect();
-    await mongoServer.stop();
+    await mongoServer?.stop();
   });
 
   beforeEach(async () => {
@@ -187,38 +202,6 @@ describe('Tool Handlers', () => {
         mockCredential,
       );
     }
-  });
-
-  describe('validateTools', () => {
-    it('returns valid tools given input tools and user authentication', async () => {
-      const validTools = await validateTools(fakeUser._id, initialTools);
-      expect(validTools).toBeDefined();
-      expect(validTools.some((tool) => tool === pluginKey)).toBeTruthy();
-      expect(validTools.length).toBeGreaterThan(0);
-    });
-
-    it('removes tools without valid credentials from the validTools array', async () => {
-      const validTools = await validateTools(fakeUser._id, initialTools);
-      expect(validTools.some((tool) => tool.pluginKey === pluginKey2)).toBeFalsy();
-    });
-
-    it('returns an empty array when no authenticated tools are provided', async () => {
-      const validTools = await validateTools(fakeUser._id, []);
-      expect(validTools).toEqual([]);
-    });
-
-    it('should validate a tool from an Environment Variable', async () => {
-      const plugin = availableTools.find((tool) => tool.pluginKey === pluginKey2);
-      const authConfigs = plugin.authConfig;
-      for (const authConfig of authConfigs) {
-        process.env[authConfig.authField] = mockCredential;
-      }
-      const validTools = await validateTools(fakeUser._id, [pluginKey2]);
-      expect(validTools.length).toEqual(1);
-      for (const authConfig of authConfigs) {
-        delete process.env[authConfig.authField];
-      }
-    });
   });
 
   describe('loadTools', () => {
@@ -273,48 +256,55 @@ describe('Tool Handlers', () => {
       expect(tool).toBeInstanceOf(ToolClass2);
     });
 
+    class AuthTool {}
+
     it('should initialize an authenticated tool with primary auth field', async () => {
-      process.env.DALLE3_API_KEY = 'mocked_api_key';
+      process.env.PRIMARY_API_KEY = 'mocked_api_key';
       const initToolFunction = loadToolWithAuth(
         'userId',
-        ['DALLE3_API_KEY||DALLE_API_KEY'],
-        ToolClass,
+        ['PRIMARY_API_KEY||ALTERNATE_API_KEY'],
+        AuthTool,
       );
       const authTool = await initToolFunction();
 
-      expect(authTool).toBeInstanceOf(ToolClass);
+      expect(authTool).toBeInstanceOf(AuthTool);
       expect(mockPluginService.getUserPluginAuthValue).not.toHaveBeenCalled();
     });
 
     it('should initialize an authenticated tool with alternate auth field when primary is missing', async () => {
-      delete process.env.DALLE3_API_KEY; // Ensure the primary key is not set
-      process.env.DALLE_API_KEY = 'mocked_alternate_api_key';
+      delete process.env.PRIMARY_API_KEY; // Ensure the primary key is not set
+      process.env.ALTERNATE_API_KEY = 'mocked_alternate_api_key';
       const initToolFunction = loadToolWithAuth(
         'userId',
-        ['DALLE3_API_KEY||DALLE_API_KEY'],
-        ToolClass,
+        ['PRIMARY_API_KEY||ALTERNATE_API_KEY'],
+        AuthTool,
       );
       const authTool = await initToolFunction();
 
-      expect(authTool).toBeInstanceOf(ToolClass);
+      expect(authTool).toBeInstanceOf(AuthTool);
       expect(mockPluginService.getUserPluginAuthValue).toHaveBeenCalledTimes(1);
       expect(mockPluginService.getUserPluginAuthValue).toHaveBeenCalledWith(
         'userId',
-        'DALLE3_API_KEY',
+        'PRIMARY_API_KEY',
         true,
       );
     });
 
     it('should fallback to getUserPluginAuthValue when env vars are missing', async () => {
-      mockPluginService.updateUserPluginAuth('userId', 'DALLE_API_KEY', 'dalle', 'mocked_api_key');
+      mockPluginService.updateUserPluginAuth(
+        'userId',
+        'ALTERNATE_API_KEY',
+        'custom-tool',
+        'mocked_api_key',
+      );
       const initToolFunction = loadToolWithAuth(
         'userId',
-        ['DALLE3_API_KEY||DALLE_API_KEY'],
-        ToolClass,
+        ['PRIMARY_API_KEY||ALTERNATE_API_KEY'],
+        AuthTool,
       );
       const authTool = await initToolFunction();
 
-      expect(authTool).toBeInstanceOf(ToolClass);
+      expect(authTool).toBeInstanceOf(AuthTool);
       expect(mockPluginService.getUserPluginAuthValue).toHaveBeenCalledTimes(2);
     });
 
@@ -348,12 +338,11 @@ describe('Tool Handlers', () => {
       });
       expect(toolFunctions).toEqual({});
     });
-    it('should return the StructuredTool version when using functions', async () => {
+    it('should return the StructuredTool version', async () => {
       process.env.SD_WEBUI_URL = mockCredential;
       toolFunctions = await loadTools({
         user: fakeUser._id,
         tools: ['stable-diffusion'],
-        functions: true,
         returnMap: true,
         useSpecs: true,
       });
@@ -571,6 +560,7 @@ describe('Tool Handlers', () => {
         fakeUser._id.toString(),
         serverName,
         serverConfig,
+        STANDARD_MCP_CAPABILITY_PROFILE,
       );
       expect(mockCreateMCPTool).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -578,6 +568,55 @@ describe('Tool Handlers', () => {
           jobCreatedAt,
           toolKey,
           config: serverConfig,
+        }),
+      );
+    });
+
+    it('resolves endpoint imageInputMimeTypes preferring agent.endpoint over mutated agent.provider', async () => {
+      const serverName = 'vision-server';
+      const toolKey = `screenshot${Constants.mcp_delimiter}${serverName}`;
+      const serverConfig = {
+        type: 'streamable-http',
+        url: 'https://vision.example.com/mcp',
+        source: 'yaml',
+      };
+      mockGetServerConfig.mockResolvedValue(serverConfig);
+      mockCreateMCPTool.mockResolvedValue({ name: toolKey });
+
+      const req = {
+        user: { id: fakeUser._id.toString(), role: 'USER' },
+        config: {
+          fileConfig: {
+            endpoints: {
+              'My Gateway': { supportedMimeTypes: ['^image\\/(png|webp)$'] },
+            },
+          },
+        },
+      };
+
+      await loadTools({
+        user: fakeUser._id.toString(),
+        agent: { id: 'agent_1', endpoint: 'My Gateway', provider: 'openAI', model: 'vision-v1' },
+        tools: [toolKey],
+        options: { req },
+      });
+
+      expect(mockCreateMCPTool).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          imageInputMimeTypes: ['image/png', 'image/webp'],
+        }),
+      );
+
+      await loadTools({
+        user: fakeUser._id.toString(),
+        agent: { id: 'agent_2', provider: 'My Gateway', model: 'vision-v1' },
+        tools: [toolKey],
+        options: { req },
+      });
+
+      expect(mockCreateMCPTool).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          imageInputMimeTypes: ['image/png', 'image/webp'],
         }),
       );
     });
@@ -613,8 +652,16 @@ describe('Tool Handlers', () => {
         tools: [normalizedKey],
         options: {
           req: {
-            user: { id: fakeUser._id.toString(), role: 'USER' },
+            user: { id: fakeUser._id.toString(), role: 'USER', idOnTheSource: null },
             body: {},
+            config: {
+              mcpSettings: { apps: true },
+              mcpAppSandbox: {
+                maxPersistedAppBytes: 2048,
+                maxAdmissionRequestsPerMinute: 12,
+                url: 'https://sandbox.example.com',
+              },
+            },
           },
         },
       });
@@ -622,13 +669,22 @@ describe('Tool Handlers', () => {
       expect(result.loadedTools).toEqual([{ name: normalizedKey }]);
       expect(mockGetServerConfig).toHaveBeenCalledWith(
         rawServerName,
+        fakeUser._id.toString(),
         expect.anything(),
-        expect.anything(),
+        'USER',
+        { idOnTheSource: null },
       );
       expect(mockCreateMCPTool).toHaveBeenCalledWith(
         expect.objectContaining({
           toolKey: normalizedKey,
           serverName: rawServerName,
+          mcpApps: expect.objectContaining({
+            enabled: true,
+            legacyHtmlEnabled: true,
+            maxPersistedAppBytes: 2048,
+            maxAdmissionRequestsPerMinute: 12,
+            sandboxUrl: 'https://sandbox.example.com',
+          }),
         }),
       );
     });
@@ -855,6 +911,8 @@ describe('Tool Handlers', () => {
         rawServerName,
         expect.anything(),
         expect.anything(),
+        expect.anything(),
+        expect.anything(),
       );
       expect(mockCreateMCPTool).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -898,6 +956,8 @@ describe('Tool Handlers', () => {
       expect(result.loadedTools).toEqual([{ name: 'loaded-mcp-tool' }]);
       expect(mockGetServerConfig).toHaveBeenCalledWith(
         serverName,
+        expect.anything(),
+        expect.anything(),
         expect.anything(),
         expect.anything(),
       );
@@ -1021,6 +1081,56 @@ describe('Tool Handlers', () => {
     });
   });
 
+  describe('image_gen_oai toolkit', () => {
+    const createOpenAIImageTools = require('../structured/OpenAIImageTools');
+
+    beforeEach(() => {
+      process.env.IMAGE_GEN_OAI_API_KEY = 'test-key';
+      createOpenAIImageTools.mockClear();
+    });
+
+    afterEach(() => {
+      delete process.env.IMAGE_GEN_OAI_API_KEY;
+    });
+
+    it('exposes only image_edit_oai for an edit-only agent', async () => {
+      const { loadedTools } = await loadTools({
+        user: fakeUser._id,
+        tools: ['image_edit_oai'],
+        options: { tool_resources: {}, req: { body: {} } },
+      });
+
+      expect(loadedTools.map((tool) => tool.name)).toEqual(['image_edit_oai']);
+    });
+
+    it('keeps both tools when the toolkit is selected', async () => {
+      const { loadedTools } = await loadTools({
+        user: fakeUser._id,
+        tools: ['image_gen_oai'],
+        options: { tool_resources: {}, req: { body: {} } },
+      });
+
+      expect(loadedTools.map((tool) => tool.name).sort()).toEqual([
+        'image_edit_oai',
+        'image_gen_oai',
+      ]);
+    });
+
+    it('deduplicates tools when both toolkit and child are selected', async () => {
+      const { loadedTools } = await loadTools({
+        user: fakeUser._id,
+        tools: ['image_gen_oai', 'image_edit_oai'],
+        options: { tool_resources: {}, req: { body: {} } },
+      });
+
+      expect(createOpenAIImageTools).toHaveBeenCalledTimes(1);
+      expect(loadedTools.map((tool) => tool.name).sort()).toEqual([
+        'image_edit_oai',
+        'image_gen_oai',
+      ]);
+    });
+  });
+
   describe('web_search SSRF-safe agent wiring', () => {
     const buildReq = () => ({
       user: { id: fakeUser._id.toString(), role: 'USER' },
@@ -1088,6 +1198,24 @@ describe('Tool Handlers', () => {
 
       expect(toolMap[Tools.web_search]).toBeUndefined();
       expect(mockCreateSearchTool).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('agent builder resolver', () => {
+    it('loads agents with string ids, as the panel update loader does', async () => {
+      const id = `agent_${new mongoose.Types.ObjectId().toString()}`;
+      const stored = await Agent.create({
+        id,
+        name: 'Agent',
+        provider: 'openai',
+        model: 'gpt-4o',
+        author: fakeUser._id,
+      });
+
+      const agent = await mockAgentBuilderDeps.getAgent({ id });
+
+      expect(agent).toMatchObject({ id, _id: stored._id.toString() });
+      expect(agent.author).toBe(fakeUser._id.toString());
     });
   });
 });

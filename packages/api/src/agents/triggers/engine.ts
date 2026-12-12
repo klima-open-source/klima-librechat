@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { logger, runAsSystem } from '@librechat/data-schemas';
 import type { AgentTriggerExecutionResult } from './host';
+import { withDetachedTelemetry } from '~/protection/detached';
 import { createAgentTriggerBatchEnvelope } from './batch';
 import { AgentTriggerDispatchError } from './dispatch';
 import { AgentTriggerExecutionError } from './host';
@@ -37,6 +38,7 @@ function startedHandling(
     !('bindingId' in envelope.target) ||
     result.mode !== 'continue' ||
     result.status === 'settled' ||
+    result.status === 'skipped_balance' ||
     result.streamId == null ||
     result.generationCreatedAt == null
   ) {
@@ -65,6 +67,8 @@ export class AgentTriggerDeliveryDeferredError extends Error {
 export type AgentTriggerDeliveryStatus =
   | 'staging'
   | 'capability_staging'
+  /** A join-only delivery being published: staging, kept apart from older publishers. */
+  | 'joining'
   | 'batched'
   | 'pending'
   | 'capability_pending'
@@ -92,15 +96,17 @@ export interface AgentTriggerDeliveryRecord {
   orderingKey: string;
   laneSequence: number;
   envelope: unknown;
+  completionSettleUntil?: Date;
+  requiredWorkerCapability?: string;
   status: AgentTriggerDeliveryStatus;
   attempts: number;
+  requeueCount?: number;
   availableAt: Date;
   createdAt: Date;
   envelopeBytes?: number;
   coalesceKey?: string;
   coalesceFrom?: Date;
   coalesceUntil?: Date;
-  batchSize?: number;
   batchBytes?: number;
   batchMemberIds?: Array<{ toString(): string } | string>;
   batchRootId?: { toString(): string } | string;
@@ -158,6 +164,7 @@ export interface AgentTriggerDeliveryStore {
     claimToken: string;
     attempt: number;
     availableAt: Date;
+    completionSettleUntil?: Date;
   }) => Promise<boolean | 'expedited'>;
   complete: (input: {
     id: string;
@@ -184,6 +191,7 @@ export interface AgentTriggerDeliveryStore {
     attempt: number;
     error: AgentTriggerDeliveryFailure;
     settledAt: Date;
+    expiresAt?: Date;
     receiptRetryAt?: Date;
   }) => Promise<boolean>;
 }
@@ -198,13 +206,22 @@ export interface AgentTriggerDeliveryEngineOptions {
   /** Ceiling for the poll interval while the queue stays empty; any wake or claimed
    *  delivery snaps polling back to `tickMs`, so only true idleness ever waits this long. */
   maxIdleTickMs?: number;
+  /** How long a dead-lettered delivery is kept for review before it expires; unset keeps it until an operator acts. */
+  deadLetterRetentionMs?: number;
 }
 
 export interface AgentTriggerDeliveryEngineDeps {
   store: AgentTriggerDeliveryStore;
   dispatch: (
     envelope: unknown,
-    options?: { signal?: AbortSignal; attempt?: number; maxAttempts?: number },
+    options?: {
+      signal?: AbortSignal;
+      attempt?: number;
+      maxAttempts?: number;
+      deliveryClaimToken?: string;
+      completionSettleUntil?: Date;
+      requiredWorkerCapability?: string;
+    },
   ) => Promise<AgentTriggerExecutionResult>;
   /** Source-owned terminalization must commit before its delivery can become
    * dead, including recovery after a crash that exhausted the attempt budget. */
@@ -347,6 +364,10 @@ export function createAgentTriggerDeliveryEngine(
   const retryBaseMs = positiveInteger(options.retryBaseMs, DEFAULT_RETRY_BASE_MS, 'retryBaseMs');
   const retryCapMs = positiveInteger(options.retryCapMs, DEFAULT_RETRY_CAP_MS, 'retryCapMs');
   const tickMs = positiveInteger(options.tickMs, DEFAULT_TICK_MS, 'tickMs');
+  const deadLetterRetentionMs =
+    options.deadLetterRetentionMs == null
+      ? undefined
+      : positiveInteger(options.deadLetterRetentionMs, 1, 'deadLetterRetentionMs');
   const maxIdleTickMs = Math.max(
     tickMs,
     positiveInteger(options.maxIdleTickMs, DEFAULT_MAX_IDLE_TICK_MS, 'maxIdleTickMs'),
@@ -428,6 +449,9 @@ export function createAgentTriggerDeliveryEngine(
         attempt: delivery.attempts,
         error: recorded,
         settledAt: now(),
+        ...(deadLetterRetentionMs != null && {
+          expiresAt: new Date(now().getTime() + deadLetterRetentionMs),
+        }),
         ...(recorded.retryable && {
           receiptRetryAt: new Date(now().getTime() + retryCapMs),
         }),
@@ -488,7 +512,15 @@ export function createAgentTriggerDeliveryEngine(
         result = await deps.dispatch(dispatchEnvelope, {
           signal: controller.signal,
           attempt,
+          ...((delivery.requeueCount ?? 0) > 0 && { requeued: true }),
           maxAttempts,
+          deliveryClaimToken: delivery.claimToken,
+          ...(delivery.completionSettleUntil != null && {
+            completionSettleUntil: delivery.completionSettleUntil,
+          }),
+          ...(delivery.requiredWorkerCapability != null && {
+            requiredWorkerCapability: delivery.requiredWorkerCapability,
+          }),
         });
       } catch (error) {
         const attemptedAt = now();
@@ -507,7 +539,9 @@ export function createAgentTriggerDeliveryEngine(
           } else if (runtimeNotReady) {
             delayMs = readinessDeferMs(error, attemptedAt);
           }
-          const availableAt = new Date(attemptedAt.getTime() + delayMs);
+          const availableAt =
+            (error instanceof AgentTriggerExecutionError && error.deferUntil) ||
+            new Date(attemptedAt.getTime() + delayMs);
           noteEligibleAt(availableAt);
           const deferred = await deps.store.defer({
             id: delivery.id,
@@ -515,6 +549,10 @@ export function createAgentTriggerDeliveryEngine(
             claimToken: delivery.claimToken,
             attempt,
             availableAt,
+            ...(error instanceof AgentTriggerExecutionError &&
+              error.deferUntil != null && {
+                completionSettleUntil: error.deferUntil,
+              }),
           });
           if (deferred) {
             let reason = 'pre_dispatch';
@@ -526,6 +564,8 @@ export function createAgentTriggerDeliveryEngine(
             logger.info('[agent-triggers] delivery deferred without consuming an attempt', {
               deliveryKey: delivery.deliveryKey,
               reason,
+              ...(error instanceof AgentTriggerExecutionError &&
+                error.code != null && { code: error.code }),
               availableAt: availableAt.toISOString(),
             });
           }
@@ -558,6 +598,9 @@ export function createAgentTriggerDeliveryEngine(
             attempt,
             error: recorded,
             settledAt: attemptedAt,
+            ...(deadLetterRetentionMs != null && {
+              expiresAt: new Date(attemptedAt.getTime() + deadLetterRetentionMs),
+            }),
             ...(recorded.retryable && {
               receiptRetryAt: new Date(attemptedAt.getTime() + retryCapMs),
             }),
@@ -688,7 +731,7 @@ export function createAgentTriggerDeliveryEngine(
     const batch: Promise<void>[] = [];
     for (const delivery of deliveries) {
       const userId = String(delivery.user);
-      const task = runAsSystem(() => processDelivery(delivery)).catch((error) => {
+      const task = processDelivery(delivery).catch((error) => {
         logger.error('[agent-triggers] delivery processing failed:', error);
       });
       const tracked = task.finally(() => {
@@ -711,16 +754,15 @@ export function createAgentTriggerDeliveryEngine(
     return { count: deliveries.length, processing: batch };
   };
 
-  const claimAvailable = (): Promise<ClaimPassResult> => {
+  const claimAvailable = withDetachedTelemetry((): Promise<ClaimPassResult> => {
     if (activeClaim != null) {
       return activeClaim;
     }
-    /** Claim passes are started from timers and from `wake()` calls made inside
-     * request handlers. Run them under the root context so a pass never joins
-     * whichever request happened to wake the engine — otherwise every later tick
-     * inherits that request's trace for the life of the timer chain. */
-    activeClaim = context
-      .with(ROOT_CONTEXT, () => runAsSystem(runClaimPass))
+    activeClaim = runAsSystem(runClaimPass)
+      .catch((error) => {
+        logger.error('[agent-triggers] delivery claim pass failed:', error);
+        return { count: 0, processing: [], claimFailed: true };
+      })
       .then((result) => {
         /** Only a pass that confirmed an empty queue may advance the idle backoff: work
          *  resets it, and a failed claim proves nothing, so it polls on at the base
@@ -736,7 +778,7 @@ export function createAgentTriggerDeliveryEngine(
         }
       });
     return activeClaim;
-  };
+  }, 'trigger');
 
   const runTick = async (): Promise<number> => {
     const batch = await claimAvailable();
@@ -749,9 +791,7 @@ export function createAgentTriggerDeliveryEngine(
       repumpRequested = true;
       return;
     }
-    void claimAvailable().catch((error) =>
-      logger.error('[agent-triggers] delivery claim pass failed:', error),
-    );
+    void claimAvailable();
   };
 
   function noteEligibleAt(at: Date): void {
@@ -811,9 +851,7 @@ export function createAgentTriggerDeliveryEngine(
         while (eligibleDeadlinesMs.length > 0 && eligibleDeadlinesMs[0] <= nowMs) {
           eligibleDeadlinesMs.shift();
         }
-        await claimAvailable().catch((error) =>
-          logger.error('[agent-triggers] delivery claim pass failed:', error),
-        );
+        await claimAvailable();
         schedule();
       }, delay),
     );

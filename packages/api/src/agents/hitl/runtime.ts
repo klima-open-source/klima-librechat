@@ -7,6 +7,7 @@ import type { TToolApprovalPolicy } from 'librechat-data-provider';
 import type { HookCallback } from '@librechat/agents';
 import type { ResolvedToolApprovalHook, ToolApprovalHookContext } from './hooks';
 import type { MCPToolAlias } from '~/tools/classification';
+import { SEND_MESSAGE, START_SESSION } from '../sessions/contract';
 import { isHITLEnabled, mapToolApprovalPolicy } from './policy';
 import { buildToolApprovalHooks } from './hooks';
 import { EDIT_FILE_TOOL_NAME } from '../tools';
@@ -62,6 +63,7 @@ export function buildHITLRunWiring(
   mcpToolAliases: readonly MCPToolAlias[] = [],
   resolvedProgrammaticHooks?: readonly ResolvedToolApprovalHook[],
   nativeEditFileAgentIds: ReadonlySet<string> = new Set(),
+  sessionReview?: HookCallback<'PreToolUse'>,
 ): HITLRunWiring | undefined {
   if (!isHITLEnabled(policy)) {
     return undefined;
@@ -106,11 +108,24 @@ export function buildHITLRunWiring(
   const registeredAliases = new Set(
     aliases.map(({ name, aliasName }) => `${name}\u0000${aliasName}`),
   );
+  if (sessionReview) {
+    registry.register('PreToolUse', {
+      hooks: [
+        (input, signal) =>
+          input.toolName === SEND_MESSAGE || input.toolName === START_SESSION
+            ? sessionReview(input, signal)
+            : {},
+      ],
+    });
+  }
   // Static config-driven policy (mode/allow/deny/ask) — the baseline.
   registry.register('PreToolUse', {
     hooks: [
       withNormalizedEdits(async (input, signal) =>
-        createToolPolicyHook(mapToolApprovalPolicy(activePolicy) ?? {})(input, signal),
+        createToolPolicyHook(mapToolApprovalPolicy(activePolicy, input.toolName) ?? {})(
+          input,
+          signal,
+        ),
       ),
     ],
   });
@@ -122,25 +137,27 @@ export function buildHITLRunWiring(
       registry.register('PreToolUse', { hooks: [withNormalizedEdits(hook)] });
       continue;
     }
+    let regex: RegExp | null = null;
+    try {
+      regex = new RegExp(matcher);
+    } catch {
+      regex = null;
+    }
+    const compiled = regex;
     registry.register('PreToolUse', {
       hooks: [
         withNormalizedEdits(async (input, signal) => {
-          let regex: RegExp;
-          try {
-            regex = new RegExp(matcher);
-          } catch {
+          if (compiled == null) {
             return {};
           }
-          regex.lastIndex = 0;
-          if (regex.test(input.toolName)) {
+          if (compiled.test(input.toolName)) {
             return hook(input, signal);
           }
           for (const { name, aliasName } of aliases) {
             if (name !== input.toolName) {
               continue;
             }
-            regex.lastIndex = 0;
-            if (regex.test(aliasName)) {
+            if (compiled.test(aliasName)) {
               return hook(input, signal);
             }
           }

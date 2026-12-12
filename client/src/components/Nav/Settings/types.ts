@@ -1,5 +1,5 @@
 import { createElement } from 'react';
-import { MessageSquare, Info } from 'lucide-react';
+import { MessageSquare, Info, Brain } from 'lucide-react';
 import { SettingsTabValues } from 'librechat-data-provider';
 import { GearIcon, DataIcon, UserIcon, SpeechIcon } from '@librechat/client';
 import type { ComponentType, ReactNode } from 'react';
@@ -11,12 +11,14 @@ export type SettingsTab =
   | SettingsTabValues.SPEECH
   | SettingsTabValues.LANGFUSE
   | SettingsTabValues.DATA
+  | SettingsTabValues.MEMORIES
   | SettingsTabValues.ACCOUNT
   | SettingsTabValues.ABOUT;
 
 export type SectionId =
   | 'appearance'
   | 'layout'
+  | 'notifications'
   | 'accessibility'
   | 'admin'
   | 'sending'
@@ -27,6 +29,7 @@ export type SectionId =
   | 'stt'
   | 'tts'
   | 'memory'
+  | 'saved'
   | 'codeExecution'
   | 'data'
   | 'apiKeys'
@@ -34,25 +37,45 @@ export type SectionId =
   | 'danger'
   | 'profile'
   | 'security'
+  | 'connections'
   | 'billing'
   | 'about';
 
 export interface SettingsContextValue {
+  discordManagement?: boolean;
   balanceEnabled: boolean;
   hasAnyPersonalizationFeature: boolean;
   hasMemoryOptOut: boolean;
+  /** Memories can be used and read, the permissions the sidebar entry was gated on. */
+  hasMemoryAccess: boolean;
   hasStatefulCodeSessions: boolean;
   hasRemoteAgents: boolean;
   hasUserProvidedEndpoints: boolean;
   hasMultiConvo: boolean;
   hasPrompts: boolean;
   isLocalProvider: boolean;
+  emailEnabled: boolean;
+  allowNameChange: boolean;
+  allowEmailChange: boolean;
+  passkeyLoginEnabled: boolean;
+  hasEventConnections: boolean;
+  hasPullRequestConnect: boolean;
+  isTwoFactorPolicyProvider: boolean;
   twoFactorEnabled: boolean;
   allowAccountDeletion: boolean;
   aboutEnabled: boolean;
+  mascotAllowed: boolean;
+  /** The deployment has the session rail and lets it show itself. */
+  sessionRailAutoOpenAllowed: boolean;
+  engineSTT: string;
   engineTTS: string;
   langfuseConnectionAccess: boolean;
+  langfusePromptSyncAccess?: boolean;
   adminPanelURL: string;
+  replyTabBadgeAllowed: boolean;
+  replyNotificationsAllowed: boolean;
+  replyNotificationSoundAllowed: boolean;
+  analyticsConfigured: boolean;
 }
 
 export interface SettingEntry {
@@ -99,6 +122,7 @@ export const TABS: TabMeta[] = [
     sections: [
       { id: 'appearance', labelKey: 'com_ui_settings_section_appearance' },
       { id: 'layout', labelKey: 'com_ui_settings_section_layout' },
+      { id: 'notifications', labelKey: 'com_ui_settings_section_notifications' },
       { id: 'accessibility', labelKey: 'com_ui_settings_section_accessibility' },
       { id: 'admin', labelKey: 'com_ui_settings_section_admin' },
     ],
@@ -135,19 +159,28 @@ export const TABS: TabMeta[] = [
         icon: createLangfuseIcon('h-3.5 w-3.5'),
       },
     ],
-    show: (ctx) => ctx.langfuseConnectionAccess,
+    show: (ctx) => ctx.langfuseConnectionAccess || ctx.langfusePromptSyncAccess === true,
   },
   {
     id: SettingsTabValues.DATA,
     labelKey: 'com_ui_settings_tab_data',
     icon: createElement(DataIcon),
     sections: [
-      { id: 'memory', labelKey: 'com_ui_settings_section_memory' },
       { id: 'codeExecution', labelKey: 'com_ui_settings_section_code_execution' },
       { id: 'data', labelKey: 'com_ui_settings_section_data' },
       { id: 'apiKeys', labelKey: 'com_ui_settings_section_api_keys' },
       { id: 'danger', labelKey: 'com_ui_settings_section_danger_zone', danger: true },
     ],
+  },
+  {
+    id: SettingsTabValues.MEMORIES,
+    labelKey: 'com_ui_memories',
+    icon: createElement(Brain, { className: 'icon-sm', 'aria-hidden': true }),
+    sections: [
+      { id: 'memory', labelKey: 'com_ui_settings_section_memory' },
+      { id: 'saved', labelKey: 'com_ui_memories_all' },
+    ],
+    show: (ctx) => ctx.hasMemoryAccess || ctx.hasMemoryOptOut,
   },
   {
     id: SettingsTabValues.ACCOUNT,
@@ -156,6 +189,7 @@ export const TABS: TabMeta[] = [
     sections: [
       { id: 'profile', labelKey: 'com_ui_settings_section_profile' },
       { id: 'security', labelKey: 'com_ui_settings_section_security' },
+      { id: 'connections', labelKey: 'com_ui_settings_section_connections' },
       { id: 'billing', labelKey: 'com_ui_settings_section_billing' },
       { id: 'danger', labelKey: 'com_ui_settings_section_danger_zone', danger: true },
     ],

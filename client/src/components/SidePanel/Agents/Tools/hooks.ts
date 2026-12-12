@@ -175,10 +175,16 @@ export function useAgentItems({
     permissionType: PermissionTypes.FILE_SEARCH,
     permission: Permissions.USE,
   });
+  const hasAgentCreateAccess = useHasAccess({
+    permissionType: PermissionTypes.AGENTS,
+    permission: Permissions.CREATE,
+  });
   const showMemory = useShowMemory();
   const webSearchUserProvided = useWebSearchUserProvided();
   const builtinAuthMap = useBuiltinAuthMap();
 
+  const subagents = useWatch({ control, name: 'subagents' });
+  const edges = useWatch({ control, name: 'edges' });
   const toolsField = useWatch({ control, name: 'tools' });
   const skillsWatch = useWatch({ control, name: 'skills' });
   const tools = useMemo(() => (toolsField ?? []) as string[], [toolsField]);
@@ -209,6 +215,7 @@ export function useAgentItems({
           webSearch: hasWebSearchAccess,
           runCode: hasRunCodeAccess,
           fileSearch: hasFileSearchAccess,
+          agentBuilder: hasAgentCreateAccess,
         },
         showMemory,
         webSearchUserProvided,
@@ -224,6 +231,7 @@ export function useAgentItems({
       hasWebSearchAccess,
       hasRunCodeAccess,
       hasFileSearchAccess,
+      hasAgentCreateAccess,
       skillsPermission,
       showMemory,
       webSearchUserProvided,
@@ -235,6 +243,8 @@ export function useAgentItems({
     () =>
       deriveSelectedItems(
         {
+          subagents,
+          edges,
           execute_code: executeCode,
           web_search: webSearch,
           file_search: fileSearch,
@@ -248,8 +258,11 @@ export function useAgentItems({
         },
         catalog,
         agentActions,
+        agentsConfig?.capabilities ?? [],
       ),
     [
+      subagents,
+      edges,
       executeCode,
       webSearch,
       fileSearch,
@@ -262,6 +275,7 @@ export function useAgentItems({
       codeFiles,
       catalog,
       agentActions,
+      agentsConfig?.capabilities,
     ],
   );
 

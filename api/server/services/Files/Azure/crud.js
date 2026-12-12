@@ -5,9 +5,13 @@ const fetch = require('node-fetch');
 const { logger } = require('@librechat/data-schemas');
 const {
   deleteRagFile,
+  dispatchFileDeletion,
+  createOwnedBlobFileDeleter,
+  extractAzureBlobPath,
   assertRemoteFileURL,
   getSafeErrorMetadata,
   getAzureContainerClient,
+  stripAzureBlobURL,
   getRemoteFileFetchMaxBytes,
   getRemoteFileFetchTimeoutMs,
   assertRemoteFileContentLength,
@@ -44,7 +48,7 @@ async function saveBufferToAzure({
     const blobPath = `${basePath}/${userId}/${fileName}`;
     const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
     await blockBlobClient.uploadData(buffer);
-    return blockBlobClient.url;
+    return stripAzureBlobURL(blockBlobClient.url);
   } catch (error) {
     logger.error('[saveBufferToAzure] Error uploading buffer:', error);
     throw error;
@@ -106,7 +110,7 @@ async function getAzureURL({ fileName, basePath = defaultBasePath, userId, conta
     const containerClient = await getAzureContainerClient(containerName);
     const blobPath = userId ? `${basePath}/${userId}/${fileName}` : `${basePath}/${fileName}`;
     const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
-    return blockBlobClient.url;
+    return stripAzureBlobURL(blockBlobClient.url);
   } catch (error) {
     logger.error('[getAzureURL] Error retrieving blob URL:', error);
     throw error;
@@ -120,26 +124,18 @@ async function getAzureURL({ fileName, basePath = defaultBasePath, userId, conta
  * @param {ServerRequest} params.req - The Express request object.
  * @param {MongoFile} params.file - The file object.
  */
-async function deleteFileFromAzure(req, file) {
-  await deleteRagFile({ userId: req.user.id, file });
-
-  try {
-    const containerClient = await getAzureContainerClient(AZURE_CONTAINER_NAME);
-    const blobPath = file.filepath.split(`${AZURE_CONTAINER_NAME}/`)[1];
-    if (!blobPath.includes(req.user.id)) {
-      throw new Error('User ID not found in blob path');
-    }
-    const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
-    await blockBlobClient.delete();
-    logger.debug('[deleteFileFromAzure] Blob deleted successfully from Azure Blob Storage');
-  } catch (error) {
-    logger.error('[deleteFileFromAzure] Error deleting blob:', error);
-    if (error.statusCode === 404) {
-      return;
-    }
-    throw error;
-  }
-}
+const deleteFileFromAzure = (req, file, _client, onDelete) =>
+  createOwnedBlobFileDeleter({
+    extractPath: (filepath) => extractAzureBlobPath(filepath, AZURE_CONTAINER_NAME),
+    deleteBlob: async (blobPath) => {
+      const containerClient = await getAzureContainerClient(AZURE_CONTAINER_NAME);
+      const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
+      await dispatchFileDeletion(onDelete, () => blockBlobClient.delete());
+      logger.debug('[deleteFileFromAzure] Blob deleted successfully from Azure Blob Storage');
+    },
+    isMissing: (error) => error?.statusCode === 404,
+    deleteRagFile,
+  })(req, file);
 
 /**
  * Streams a file from disk directly to Azure Blob Storage without loading
@@ -193,7 +189,7 @@ async function streamFileToAzure({
       },
     );
 
-    return blockBlobClient.url;
+    return stripAzureBlobURL(blockBlobClient.url);
   } catch (error) {
     logger.error('[streamFileToAzure] Error streaming file:', error);
     throw error;

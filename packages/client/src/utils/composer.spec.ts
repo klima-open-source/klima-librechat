@@ -10,16 +10,20 @@ describe('composerSurfaceClasses', () => {
     const classes = composerSurfaceClasses();
 
     expect(classes).toContain('border-border-light');
-    expect(classes).toContain('bg-surface-chat');
+    expect(classes).toContain('bg-surface-composer');
     expect(classes).toContain('text-text-primary');
+    expect(classes).not.toContain('transition-all');
+    expect(classes).toContain('motion-reduce:transition-none');
   });
 });
 
 describe('composerSurfaceShadow', () => {
-  it('draws the focused border from the focus role', () => {
-    expect(composerSurfaceShadow.focused).toContain('border-border-focus');
-    expect(composerSurfaceShadow.within).toContain('focus-within:border-border-focus');
-    expect(composerSurfaceShadow.blurred).not.toContain('border-border-focus');
+  it('draws the focused border from the field focus role under a border focus style', () => {
+    expect(composerSurfaceShadow.focused).toContain('theme-field-border:border-border-field-focus');
+    expect(composerSurfaceShadow.within).toContain(
+      'theme-field-border:focus-within:border-border-field-focus',
+    );
+    expect(composerSurfaceShadow.blurred).not.toContain('border-field-focus');
   });
 });
 
@@ -28,7 +32,7 @@ describe('composerSubmitClasses', () => {
     const classes = composerSubmitClasses();
 
     expect(classes).toContain('size-theme-control');
-    expect(classes).toContain('rounded-theme-control-round');
+    expect(classes).toContain('rounded-theme-composer-action');
     expect(classes).toContain('p-theme-compact');
   });
 
@@ -43,35 +47,25 @@ describe('composerSubmitClasses', () => {
   it('draws its fill and disabled state from semantic roles', () => {
     const classes = composerSubmitClasses();
 
-    expect(classes).toContain('bg-composer-submit');
-    expect(classes).toContain('text-text-on-accent');
-    /** Disabled falls back to the neutral fill it always had, so a brand theme
-     *  reads "not ready" in grey rather than as a faded accent. */
-    expect(classes).toContain('disabled:bg-text-primary');
+    expect(classes).toContain('bg-surface-inverted');
+    expect(classes).toContain('text-text-inverted');
+    expect(classes).not.toContain('bg-text-primary');
     expect(classes).toContain('disabled:text-text-secondary');
-    /* The icon carries its own on-accent colour, which matches the light
-       disabled fill in dark mode; it must invert like the pre-accent icon did. */
-    expect(classes).toContain('[&:disabled_svg]:text-text-inverted');
-    expect(classes).not.toMatch(/(?:^|\s)bg-text-primary\b/);
+    expect(classes).not.toContain('transition-all');
+    expect(classes).toContain('motion-reduce:transition-none');
     expect(classes).not.toMatch(/#[0-9a-f]{3,6}|rgb\(|hsl\(/i);
   });
 });
 
 describe('composerControlClasses', () => {
-  it('owns the geometry every labeled composer control shares', () => {
-    const classes = composerControlClasses();
-
-    expect(classes).toContain('h-theme-control');
-    expect(classes).toContain('rounded-theme-control-round');
-    expect(classes).toContain('gap-theme-compact');
-  });
-
   it('draws its border and fills from semantic roles', () => {
     const classes = composerControlClasses();
 
     expect(classes).toContain('border-border-medium');
     expect(classes).toContain('text-text-primary');
     expect(classes).toContain('hover:bg-surface-hover');
+    expect(classes).not.toContain('transition-all');
+    expect(classes).toContain('motion-reduce:transition-none');
     expect(classes).not.toMatch(/#[0-9a-f]{3,6}|rgb\(|hsl\(/i);
   });
 });

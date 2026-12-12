@@ -10,7 +10,6 @@ jest.mock('@librechat/api', () => ({
 jest.mock('~/models', () => ({
   findSession: jest.fn(),
   getAgent: jest.fn(),
-  getAssistant: jest.fn(),
   getUserById: jest.fn(),
   getUserPrincipals: jest.fn(),
   hasCapabilityForPrincipals: jest.fn(),
@@ -24,7 +23,6 @@ const { isEnabled } = require('@librechat/api');
 const {
   findSession,
   getAgent,
-  getAssistant,
   getUserById,
   getUserPrincipals,
   hasCapabilityForPrincipals,
@@ -55,7 +53,6 @@ describe('validateImageRequest middleware', () => {
     // Default: OpenID token reuse disabled
     isEnabled.mockReturnValue(false);
     getAgent.mockResolvedValue(null);
-    getAssistant.mockResolvedValue(null);
     getAppConfig.mockResolvedValue({ endpoints: {} });
     getUserById.mockResolvedValue({ role: 'USER', tenantId: 'tenant-a', idOnTheSource: null });
     findSession.mockResolvedValue({ _id: 'session' });
@@ -70,7 +67,7 @@ describe('validateImageRequest middleware', () => {
 
   describe('Factory function', () => {
     test('should return a pass-through middleware if secureImageLinks is false', async () => {
-      const middleware = createValidateImageRequest(false);
+      const middleware = createValidateImageRequest({ secureImageLinks: false });
       await middleware(req, res, next);
       expect(next).toHaveBeenCalled();
       expect(res.status).not.toHaveBeenCalled();
@@ -142,7 +139,7 @@ describe('validateImageRequest middleware', () => {
 
   describe('Standard LibreChat token flow', () => {
     beforeEach(() => {
-      validateImageRequest = createValidateImageRequest(true);
+      validateImageRequest = createValidateImageRequest({ secureImageLinks: true });
     });
 
     test('should return 401 if refresh token is not provided', async () => {
@@ -287,40 +284,6 @@ describe('validateImageRequest middleware', () => {
       );
     });
 
-    test('should allow a shared assistant avatar for a different authenticated user', async () => {
-      validateImageRequest = createValidateImageRequest({
-        secureImageLinks: true,
-      });
-      getAppConfig.mockResolvedValue({
-        endpoints: { assistants: { privateAssistants: false } },
-      });
-      const validToken = jwt.sign(
-        { id: validObjectId, exp: Math.floor(Date.now() / 1000) + 3600 },
-        process.env.JWT_REFRESH_SECRET,
-      );
-      req.headers.cookie = `refreshToken=${validToken}`;
-      req.originalUrl = '/images/65cfb246f7ecadb8b1e8036c/assistant-avatar.png';
-      getAssistant.mockResolvedValue({
-        _id: '65cfb246f7ecadb8b1e8036d',
-        assistant_id: 'asst_shared',
-        endpoint: 'assistants',
-      });
-
-      await validateImageRequest(req, res, next);
-
-      expect(next).toHaveBeenCalled();
-      expect(getAssistant).toHaveBeenCalledWith(
-        {
-          avatarFilepath: [
-            '/images/65cfb246f7ecadb8b1e8036c/assistant-avatar.png',
-            '/images/65cfb246f7ecadb8b1e8036c/assistant-avatar.png?manual=false',
-            '/images/65cfb246f7ecadb8b1e8036c/assistant-avatar.png?manual=true',
-          ],
-        },
-        { _id: 1, assistant_id: 1, endpoint: 1 },
-      );
-    });
-
     test('should prevent file traversal attempts', async () => {
       const validToken = jwt.sign(
         { id: validObjectId, exp: Math.floor(Date.now() / 1000) + 3600 },
@@ -361,7 +324,7 @@ describe('validateImageRequest middleware', () => {
 
   describe('OpenID token flow', () => {
     beforeEach(() => {
-      validateImageRequest = createValidateImageRequest(true);
+      validateImageRequest = createValidateImageRequest({ secureImageLinks: true });
       // Enable OpenID token reuse
       isEnabled.mockReturnValue(true);
       process.env.OPENID_REUSE_TOKENS = 'true';
@@ -459,7 +422,7 @@ describe('validateImageRequest middleware', () => {
     let validToken;
 
     beforeEach(() => {
-      validateImageRequest = createValidateImageRequest(true);
+      validateImageRequest = createValidateImageRequest({ secureImageLinks: true });
       validToken = jwt.sign(
         { id: validObjectId, exp: Math.floor(Date.now() / 1000) + 3600 },
         process.env.JWT_REFRESH_SECRET,

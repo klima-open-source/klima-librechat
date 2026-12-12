@@ -13,6 +13,10 @@ export interface ITransaction extends Document {
   tokenValue?: number;
   inputTokens?: number;
   writeTokens?: number;
+  /** Subset of `writeTokens` written to the 1-hour cache */
+  write1hTokens?: number;
+  /** Subset of `writeTokens` written to the 12-hour cache */
+  write12hTokens?: number;
   readTokens?: number;
   messageId?: string;
   createdAt?: Date;
@@ -53,6 +57,8 @@ const transactionSchema: Schema<ITransaction> = new Schema(
     tokenValue: Number,
     inputTokens: { type: Number },
     writeTokens: { type: Number },
+    write1hTokens: { type: Number },
+    write12hTokens: { type: Number },
     readTokens: { type: Number },
     messageId: { type: String },
     tenantId: {
@@ -65,8 +71,11 @@ const transactionSchema: Schema<ITransaction> = new Schema(
   },
 );
 
-/** Admin usage rollups scan a user's ledger, or a tenant's, newest-first over a date range. */
+/** Admin usage rollups scan a user's ledger newest-first over a date range. */
 transactionSchema.index({ user: 1, createdAt: -1 });
+// Bounded candidate pages for owner-scoped session inspection.
+transactionSchema.index({ user: 1, tenantId: 1, conversationId: 1, _id: -1 });
+/** Insights and admin usage rollups read a deployment's spend over a time window. */
 transactionSchema.index({ tenantId: 1, createdAt: -1 });
 
 export default transactionSchema;

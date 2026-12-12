@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { ObjectId } from 'mongodb';
 import { expect, test } from '@playwright/test';
+import { FileContext } from 'librechat-data-provider';
 import type { Document, Filter } from 'mongodb';
 import type { FiltersConfig } from 'librechat-data-provider';
 import { withMongo } from './db';
@@ -101,6 +102,25 @@ async function captureMongoSnapshot(selectors: MongoSnapshotSelector[]): Promise
     );
     return Object.fromEntries(entries) as MongoSnapshot;
   });
+}
+
+/** The visible seed reply can precede the browser's deferred read-receipt write. */
+async function waitForSeedRead(conversationId: string): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        withMongo((db) =>
+          db.collection('conversations').countDocuments({
+            conversationId,
+            lastResponseAt: { $type: 'date' },
+            lastSeenAt: { $type: 'date' },
+            isMarkedUnread: { $ne: true },
+            $expr: { $gte: ['$lastSeenAt', '$lastResponseAt'] },
+          }),
+        ),
+      { message: 'Seed read receipt must settle before snapshot assertions', timeout: 30000 },
+    )
+    .toBe(1);
 }
 
 async function expectNoMongoSideEffects<T>(
@@ -552,6 +572,7 @@ test.describe('persisted source-aware content filters', () => {
           'persisted message conversation id',
         );
         fixtures.conversationIds.push(fixtures.messageConversationId);
+        await waitForSeedRead(fixtures.messageConversationId);
 
         const cloneSafeConversation = async (label: string): Promise<string> => {
           const cloned = await duplicateConversation(
@@ -1887,6 +1908,7 @@ test.describe('persisted source-aware content filters', () => {
         'granular first conversation id',
       );
       fixtures.conversationIds.push(firstConversationId);
+      await waitForSeedRead(firstConversationId);
 
       const secondConversation = await duplicateConversation(request, token, firstConversationId);
       expectSuccess(secondConversation, 201);
@@ -2028,6 +2050,7 @@ test.describe('persisted source-aware content filters', () => {
         'legacy persisted conversation id',
       );
       fixtures.conversationIds.push(fixtures.messageConversationId);
+      await waitForSeedRead(fixtures.messageConversationId);
 
       const storedMessage = await createStoredMessage(
         request,
@@ -2214,230 +2237,223 @@ test.describe('persisted source-aware content filters', () => {
     }
   });
 
-  test('rechecks a provider-backed Assistant created before policy activation', async ({
+  test('rejects filtered and deleted Projects before creating an Agent turn', async ({
     request,
   }) => {
-    test.setTimeout(240000);
-
     const token = await loginAdmin(request);
-    const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
-    const marker = `E2E-PERSISTED-ASSISTANT-INSTRUCTION-${suffix}`;
-    const blockedChatText = `Safe existing Assistant invocation ${suffix}`;
-    const assistantProviderURL = `http://127.0.0.1:${process.env.E2E_ASSISTANTS_PORT || '8890'}`;
-    const conversationIds = new Set<string>();
-    let assistantId: string | undefined;
-    let filtersAttempted = false;
-    let filtersActive = false;
-
-    const filters = {
-      agentInstructions: {
-        pii: {
-          fields: ['instructions'],
-          starterPatterns: [],
-          customPatterns: [
-            {
-              id: `e2e-persisted-assistant-${suffix}`,
-              label: 'E2E persisted Assistant instruction',
-              regex: `^${marker}$`,
-            },
-          ],
+    const suffix = randomUUID();
+    const marker = `E2E-PROJECT-GUIDANCE-${suffix}`;
+    const fixtures: StoredFixtures = { conversationIds: [], agentIds: [] };
+    let projectId: string | undefined;
+    try {
+      await restoreRuntimeFilters(request, token);
+      const agent = await createAgent(request, token, fixtures, suffix);
+      const agentId = requireString(agent.id, 'Project Agent id');
+      const created = await requestResult(request, {
+        path: '/api/projects',
+        token,
+        method: 'POST',
+        data: { name: `Project admission ${suffix}`, instructions: marker },
+      });
+      expectSuccess(created, 201);
+      projectId = requireString(asObject(created.body)._id, 'Project id');
+      await setRuntimeFilters(request, token, {
+        agentInstructions: {
+          pii: {
+            fields: ['instructions'],
+            starterPatterns: [],
+            customPatterns: [
+              { id: `project-guidance-${suffix}`, label: 'Project guidance', regex: marker },
+            ],
+          },
         },
-      },
-    } as FiltersConfig;
-    const assistantChat = async (text: string): Promise<RequestResult> => {
+      } as FiltersConfig);
       const messageId = randomUUID();
-      return requestResult(request, {
-        path: '/api/assistants/v2/chat',
+      const sendProjectTurn = () =>
+        requestResult(request, {
+          path: '/api/agents/chat/agents',
+          token,
+          method: 'POST',
+          data: {
+            text: 'Apply the Project instructions.',
+            sender: 'User',
+            clientTimestamp: new Date().toISOString(),
+            isCreatedByUser: true,
+            parentMessageId: NO_PARENT,
+            conversationId: 'new',
+            clientRequestId: suffix,
+            messageId,
+            responseMessageId: `${messageId}_response`,
+            endpoint: 'agents',
+            endpointType: 'agents',
+            agent_id: agentId,
+            chatProjectId: projectId,
+            files: [],
+            isTemporary: false,
+            isRegenerate: false,
+            error: false,
+          },
+        });
+
+      const blocked = await expectNoMongoSideEffects(
+        ['conversations', 'messages'],
+        sendProjectTurn,
+      );
+      expectContentFilterBlock(blocked, {
+        source: 'agent_instruction',
+        field: 'instructions',
+        marker,
+      });
+
+      const deleted = await requestResult(request, {
+        path: `/api/projects/${projectId}`,
+        token,
+        method: 'DELETE',
+      });
+      expectSuccess(deleted, 200);
+      const missing = await expectNoMongoSideEffects(
+        ['conversations', 'messages'],
+        sendProjectTurn,
+      );
+      expect(missing.status, missing.text).toBe(404);
+      expect(missing.body).not.toHaveProperty('streamId');
+    } finally {
+      await restoreRuntimeFilters(request, token);
+      if (projectId) {
+        await requestResult(request, {
+          path: `/api/projects/${projectId}`,
+          token,
+          method: 'DELETE',
+        });
+      }
+      await cleanupFixtures(request, token, fixtures);
+    }
+  });
+
+  test('rechecks canonical Project file text after policy activation', async ({ request }) => {
+    const token = await loginAdmin(request);
+    const suffix = randomUUID();
+    const marker = `E2E-PROJECT-CANONICAL-CONTENT-${suffix}`;
+    const label = 'E2E Project canonical file';
+    const fixtures: StoredFixtures = { conversationIds: [], agentIds: [] };
+    let projectId: string | undefined;
+    try {
+      await restoreRuntimeFilters(request, token);
+      const agent = await createAgent(request, token, fixtures, suffix, {
+        tools: ['file_search'],
+      });
+      const agentId = requireString(agent.id, 'Project file-search Agent id');
+      const uploaded = await requestResult(request, {
+        path: '/api/files',
+        token,
+        method: 'POST',
+        multipart: {
+          endpoint: MOCK_ENDPOINTS[0].label,
+          endpointType: 'custom',
+          message_file: 'true',
+          tool_resource: 'context',
+          file_id: randomUUID(),
+          file: {
+            name: `project-reference-${suffix}.txt`,
+            mimeType: 'text/plain',
+            buffer: Buffer.from(marker),
+          },
+        },
+      });
+      expectSuccess(uploaded, 200);
+      const file = asObject(uploaded.body);
+      fixtures.file = {
+        file_id: requireString(file.file_id, 'Project reference file id'),
+        filepath: requireString(file.filepath, 'Project reference file path'),
+      };
+      /** The external RAG index is not needed to test pre-search admission. */
+      await withMongo(async (db) => {
+        await db
+          .collection('files')
+          .updateOne(
+            { file_id: fixtures.file!.file_id },
+            { $set: { embedded: true, context: FileContext.message_attachment } },
+          );
+      });
+      const created = await requestResult(request, {
+        path: '/api/projects',
+        token,
+        method: 'POST',
+        data: { name: `Project content policy ${suffix}` },
+      });
+      expectSuccess(created, 201);
+      projectId = requireString(asObject(created.body)._id, 'Project id');
+      const attached = await requestResult(request, {
+        path: `/api/projects/${projectId}/files`,
+        token,
+        method: 'POST',
+        data: { file_id: fixtures.file.file_id },
+      });
+      expectSuccess(attached, 200);
+      const selectors: MongoSnapshotSelector[] = [
+        { key: 'file', collection: 'files', filter: { file_id: fixtures.file.file_id } },
+      ];
+      const before = await captureMongoSnapshot(selectors);
+      await setRuntimeFilters(request, token, {
+        files: {
+          pii: {
+            fields: ['extracted_text'],
+            starterPatterns: [],
+            customPatterns: [{ id: `project-file-${suffix}`, label, regex: marker }],
+            uninspectable: 'block',
+          },
+        },
+      } as FiltersConfig);
+      const preview = await requestResult(request, {
+        path: `/api/files/${fixtures.file.file_id}/preview`,
+        token,
+      });
+      expectStoredMarker(preview, marker);
+      const messageId = randomUUID();
+      const started = await requestResult(request, {
+        path: '/api/agents/chat/agents',
         token,
         method: 'POST',
         data: {
-          text,
+          text: 'Use the Project references for this response.',
           sender: 'User',
           clientTimestamp: new Date().toISOString(),
           isCreatedByUser: true,
           parentMessageId: NO_PARENT,
-          conversationId: null,
+          conversationId: 'new',
           messageId,
           responseMessageId: `${messageId}_response`,
-          endpoint: 'assistants',
-          endpointType: 'assistants',
-          model: 'gpt-4o-mini',
-          assistant_id: assistantId,
+          endpoint: 'agents',
+          endpointType: 'agents',
+          agent_id: agentId,
+          chatProjectId: projectId,
           files: [],
           isTemporary: false,
           isRegenerate: false,
           error: false,
         },
       });
-    };
-    const expectAssistantChatCompleted = (
-      result: RequestResult,
-      expectedReply: string,
-      label: string,
-    ): void => {
-      expectSuccess(result, 200);
-      expect(result.text).toContain(expectedReply);
-      expect(result.text).not.toContain('event: error');
-      const conversationId = result.text.match(/"conversationId":"([^"]+)"/)?.[1];
-      conversationIds.add(requireString(conversationId, label));
-    };
-
-    try {
-      await restoreRuntimeFilters(request, token);
-      const resetProvider = await requestResult(request, {
-        path: `${assistantProviderURL}/__e2e/reset`,
-        method: 'POST',
-      });
-      expectSuccess(resetProvider, 200);
-
-      const created = await requestResult(request, {
-        path: '/api/assistants/v2',
-        token,
-        method: 'POST',
-        data: {
-          endpoint: 'assistants',
-          model: 'gpt-4o-mini',
-          name: `E2E persisted Assistant ${suffix}`,
-          description: 'Created before persisted-content policy activation.',
-          instructions: marker,
-          tools: [],
-          conversation_starters: ['Ask a safe question'],
-        },
-      });
-      expectSuccess(created, 201);
-      assistantId = requireString(asObject(created.body).id, 'persisted Assistant id');
-
-      const preActivationRead = await requestResult(request, {
-        path: `/api/assistants/v2/${encodeURIComponent(assistantId)}?endpoint=assistants`,
-        token,
-      });
-      expectStoredMarker(preActivationRead, marker);
-      expect(asObject(preActivationRead.body)).toEqual(
-        expect.objectContaining({
-          id: assistantId,
-          instructions: marker,
-          model: 'gpt-4o-mini',
-        }),
+      fixtures.conversationIds.push(
+        await expectAsyncFilterStreamError(request, token, started, label, marker),
       );
-
-      filtersAttempted = true;
-      await setRuntimeFilters(request, token, filters);
-      filtersActive = true;
-
-      const safePartialEdit = await requestResult(request, {
-        path: `/api/assistants/v2/${encodeURIComponent(assistantId)}`,
-        token,
-        method: 'PATCH',
-        data: {
-          endpoint: 'assistants',
-          description: 'Safe remediation metadata edit while policy is active.',
-        },
-      });
-      expectSuccess(safePartialEdit, 200);
-      expect(asObject(safePartialEdit.body)).toEqual(
-        expect.objectContaining({
-          id: assistantId,
-          description: 'Safe remediation metadata edit while policy is active.',
-          instructions: marker,
-        }),
-      );
-
-      const activePolicyRead = await requestResult(request, {
-        path: `/api/assistants/v2/${encodeURIComponent(assistantId)}?endpoint=assistants`,
-        token,
-      });
-      expectStoredMarker(activePolicyRead, marker);
-
-      const blockedInvocation = await assistantChat(blockedChatText);
-      expectContentFilterBlock(blockedInvocation, {
-        source: 'agent_instruction',
-        field: 'instructions',
-        marker,
-      });
-
-      await withMongo(async (db) => {
-        expect(await db.collection('messages').countDocuments({ text: blockedChatText })).toBe(0);
-      });
-      const blockedProviderRequests = await requestResult(request, {
-        path: `${assistantProviderURL}/__e2e/requests`,
-      });
-      expectSuccess(blockedProviderRequests, 200);
-      const blockedProviderRequestItems = Array.isArray(
-        asObject(blockedProviderRequests.body).requests,
-      )
-        ? (asObject(blockedProviderRequests.body).requests as unknown[]).map(asObject)
-        : [];
-      expect(
-        blockedProviderRequestItems.some((item) =>
-          String(item.path).match(/^\/v1\/threads(?:\/|$)/),
-        ),
-      ).toBe(false);
-
-      await restoreRuntimeFilters(request, token);
-      filtersActive = false;
-
-      const rollbackRead = await requestResult(request, {
-        path: `/api/assistants/v2/${encodeURIComponent(assistantId)}?endpoint=assistants`,
-        token,
-      });
-      expectStoredMarker(rollbackRead, marker);
-      expectAssistantChatCompleted(
-        await assistantChat('E2E_REPLY:rollback'),
-        'E2E assistant reply rollback',
-        'post-deactivation Assistant conversation id',
-      );
-
-      await setRuntimeFilters(request, token, filters);
-      filtersActive = true;
-      const remediated = await requestResult(request, {
-        path: `/api/assistants/v2/${encodeURIComponent(assistantId)}`,
-        token,
-        method: 'PATCH',
-        data: {
-          endpoint: 'assistants',
-          instructions: 'Safe recovered Assistant instructions.',
-        },
-      });
-      expectSuccess(remediated, 200);
-      expect(asObject(remediated.body)).toEqual(
-        expect.objectContaining({
-          id: assistantId,
-          instructions: 'Safe recovered Assistant instructions.',
-        }),
-      );
-      expectAssistantChatCompleted(
-        await assistantChat('E2E_REPLY:remediation'),
-        'E2E assistant reply remediation',
-        'post-remediation Assistant conversation id',
-      );
+      expect(await captureMongoSnapshot(selectors)).toEqual(before);
     } finally {
-      try {
-        if (filtersAttempted || filtersActive) {
-          await restoreRuntimeFilters(request, token);
-          filtersActive = false;
-        }
-      } finally {
-        if (assistantId) {
-          const deleted = await requestResult(request, {
-            path: `/api/assistants/v2/${encodeURIComponent(
-              assistantId,
-            )}?endpoint=assistants&model=gpt-4o-mini`,
-            token,
-            method: 'DELETE',
-            data: { endpoint: 'assistants' },
-          });
-          expectSuccess(deleted, 200);
-          expect(deleted.body).toEqual(expect.objectContaining({ id: assistantId, deleted: true }));
-        }
-        for (const conversationId of conversationIds) {
-          await requestResult(request, {
-            path: '/api/convos',
-            token,
-            method: 'DELETE',
-            data: { arg: { conversationId } },
-          });
-        }
+      await restoreRuntimeFilters(request, token);
+      if (projectId) {
+        await requestResult(request, {
+          path: `/api/projects/${projectId}`,
+          token,
+          method: 'DELETE',
+        });
       }
+      if (fixtures.file) {
+        await withMongo(async (db) => {
+          await db
+            .collection('files')
+            .updateOne({ file_id: fixtures.file!.file_id }, { $unset: { embedded: '' } });
+        });
+      }
+      await cleanupFixtures(request, token, fixtures);
     }
   });
 

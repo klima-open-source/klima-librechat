@@ -457,6 +457,72 @@ describe('createToolExecuteHandler — background tool calls', () => {
     expect(retire).toHaveBeenCalledWith('background tool result was not persisted', undefined);
   });
 
+  it('copies a manual claim into the final projection without moving settlement', async () => {
+    let finishPersistence: (persisted: boolean) => void = () => undefined;
+    let resolveProjection:
+      | (() => { settledAt: Date; resultClaim?: { receiptReconciled?: true } })
+      | undefined;
+    const persistResult = jest.fn(async () => true);
+    const tool = makeSearchTool({ calls: 0 });
+    const handler = createToolExecuteHandler({
+      loadTools: async () => ({ loadedTools: [tool] }),
+      backgroundToolCompletion: {
+        preregister: async () => ({
+          renew: async () => true,
+          retire: async () => true,
+          persistResult,
+        }),
+        claim: async () => ({ status: 'not_ready' }),
+        persist: (params) => {
+          resolveProjection = params.resolveBackgroundTask;
+          return new Promise<boolean>((resolve) => {
+            finishPersistence = resolve;
+          });
+        },
+      },
+    });
+    const [dispatch] = await runBatch(handler, {
+      toolCalls: [
+        {
+          id: 'manual-marker-dispatch',
+          stepId: 'manual-marker-step',
+          name: tool.name,
+          args: { q: 'marker', run_in_background: true },
+        },
+      ],
+      agentId: 'agent_parent_1',
+      configurable: buildConfig([tool.name]),
+      metadata: { thread_id: 'manual-marker-convo', run_id: 'manual-marker-parent' },
+    });
+    await flushMicrotasks();
+    const taskId = JSON.parse(dispatch.content).background_task_id as string;
+    const task = backgroundTaskRegistry.get('exec_user', 'manual-marker-convo', taskId);
+    const now = jest.spyOn(Date, 'now');
+    try {
+      const settledAt = resolveProjection?.().settledAt;
+      expect(settledAt?.getTime()).toBe(task?.settledAt);
+      expect(persistResult).toHaveBeenCalledWith(expect.objectContaining({ settledAt }));
+      expect(resolveProjection?.().resultClaim).toBeUndefined();
+      now.mockReturnValue(Date.now() + 60_000);
+      expect(
+        backgroundTaskRegistry.claimResult('exec_user', 'manual-marker-convo', taskId, {
+          kind: 'manual',
+          claimId: 'manual-marker-poll',
+          receiptReconciled: true,
+          generationId: 'manual-marker-generation',
+        }),
+      ).toBe('acquired');
+      expect(resolveProjection?.()).toMatchObject({
+        settledAt,
+        resultClaim: { receiptReconciled: true },
+      });
+    } finally {
+      now.mockRestore();
+      finishPersistence(true);
+      await flushMicrotasks();
+    }
+  });
+
   it('falls back to the settled local result when a poll retired delivery before persistence failed', async () => {
     let finishPersistence: ((persisted: boolean) => void) | undefined;
     const persist = jest.fn(

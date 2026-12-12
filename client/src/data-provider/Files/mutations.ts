@@ -1,21 +1,15 @@
 import { useToastContext } from '@librechat/client';
-import { EToolResources } from 'librechat-data-provider';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import {
-  QueryKeys,
-  dataService,
-  MutationKeys,
-  defaultOrderQuery,
-  isAssistantsEndpoint,
-} from 'librechat-data-provider';
+import { QueryKeys, dataService, MutationKeys } from 'librechat-data-provider';
 import type { UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
+import { invalidateRecentFiles } from '~/utils/files';
 import { useGetStartupConfig } from '../Endpoints';
 import { useLocalize } from '~/hooks';
 
 export const useUploadFileMutation = (
   _options?: t.UploadMutationOptions,
-  signal?: AbortSignal | null,
+  signal?: AbortSignal | null | ((body: FormData) => AbortSignal | undefined),
 ): UseMutationResult<
   t.TFileUpload, // response data
   unknown, // error
@@ -28,19 +22,14 @@ export const useUploadFileMutation = (
   const { onSuccess, ...options } = _options || {};
   return useMutation([MutationKeys.fileUpload], {
     mutationFn: (body: FormData) => {
+      const uploadSignal = typeof signal === 'function' ? signal(body) : signal;
       const width = body.get('width') ?? '';
       const height = body.get('height') ?? '';
-      const version = body.get('version') ?? '';
-      const endpoint = (body.get('endpoint') ?? '') as string;
-      if (isAssistantsEndpoint(endpoint) && version === '2') {
-        return dataService.uploadFile(body, signal, sseEnabled);
-      }
-
       if (width !== '' && height !== '') {
-        return dataService.uploadImage(body, signal, sseEnabled);
+        return dataService.uploadImage(body, uploadSignal, sseEnabled);
       }
 
-      return dataService.uploadFile(body, signal, sseEnabled);
+      return dataService.uploadFile(body, uploadSignal, sseEnabled);
     },
     ...options,
     onSuccess: (data, formData, context) => {
@@ -58,11 +47,10 @@ export const useUploadFileMutation = (
         file,
         ...(_files ?? []),
       ]);
+      invalidateRecentFiles(queryClient);
 
-      const endpoint = formData.get('endpoint');
       const message_file = formData.get('message_file');
       const agent_id = (formData.get('agent_id') as string | undefined) ?? '';
-      const assistant_id = (formData.get('assistant_id') as string | undefined) ?? '';
       const tool_resource = (formData.get('tool_resource') as string | undefined) ?? '';
 
       if (message_file === 'true') {
@@ -101,51 +89,6 @@ export const useUploadFileMutation = (
         });
       }
 
-      if (!assistant_id) {
-        onSuccess?.(file, formData, context);
-        return;
-      }
-
-      queryClient.setQueryData<t.AssistantListResponse>(
-        [QueryKeys.assistants, endpoint, defaultOrderQuery],
-        (prev) => {
-          if (!prev) {
-            return prev;
-          }
-
-          return {
-            ...prev,
-            data: prev.data.map((assistant) => {
-              if (assistant.id !== assistant_id) {
-                return assistant;
-              }
-
-              const update = {};
-              if (!tool_resource) {
-                update['file_ids'] = [...(assistant.file_ids ?? []), data.file_id];
-              }
-              if (tool_resource === EToolResources.code_interpreter) {
-                const prevResources = assistant.tool_resources ?? {};
-                const prevResource = assistant.tool_resources?.[tool_resource] ?? {
-                  file_ids: [],
-                };
-                if (!prevResource.file_ids) {
-                  prevResource.file_ids = [];
-                }
-                prevResource.file_ids.push(data.file_id);
-                update['tool_resources'] = {
-                  ...prevResources,
-                  [tool_resource]: prevResource,
-                };
-              }
-              return {
-                ...assistant,
-                ...update,
-              };
-            }),
-          };
-        },
-      );
       onSuccess?.(file, formData, context);
     },
   });
@@ -211,6 +154,7 @@ export const useDeleteFilesMutation = (
           (file) => !requested.has(file.file_id) || failed.has(file.file_id),
         );
       });
+      invalidateRecentFiles(queryClient);
 
       /** A storage failure still answers 200, so reporting success off the status alone would
        * tell the user a file is gone while it is sitting on disk and back in their list. */

@@ -1,21 +1,34 @@
 const fs = require('fs');
 const path = require('path');
 const passport = require('passport');
-const { ErrorTypes } = require('librechat-data-provider');
+const { CacheKeys, DEFAULT_OAUTH_STATE_TTL_MS, ErrorTypes } = require('librechat-data-provider');
 const { hashToken, logger } = require('@librechat/data-schemas');
 const { Strategy: SamlStrategy } = require('@node-saml/passport-saml');
 const {
+  findSamlUser,
   getBalanceConfig,
+  provisionSamlUser,
   isEmailDomainAllowed,
   getAvatarFileStrategy,
   getAvatarSaveParams,
   resolveAppConfigForUser,
+  resolvePreAuthAppConfig,
   resolveSamlSubject,
+  createSamlRequestStore,
+  createSamlRelayBinding,
+  withSamlRequestCorrelation,
   TRANSIENT_SAML_NAME_ID_FORMAT,
 } = require('@librechat/api');
+const getLogStores = require('~/cache/getLogStores');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { resizeAvatar } = require('~/server/services/Files/images/avatar');
-const { findUser, createUser, updateUser, claimSamlIdentity } = require('~/models');
+const {
+  findUser,
+  updateProviderUser: updateUser,
+  findBalanceByUser,
+  claimSamlIdentity,
+  createUserIfAbsent,
+} = require('~/models');
 const { getAppConfig } = require('~/server/services/Config');
 const paths = require('~/config/paths');
 
@@ -192,7 +205,7 @@ function createSamlCallback(existingUsersOnly = false) {
 
       const userEmail = getEmail(profile) || '';
 
-      const baseConfig = await getAppConfig({ baseOnly: true });
+      const baseConfig = await resolvePreAuthAppConfig(getAppConfig);
       if (!isEmailDomainAllowed(userEmail, baseConfig?.registration?.allowedDomains)) {
         logger.error(
           '[samlStrategy] Authentication blocked because the email domain is not allowed',
@@ -200,34 +213,16 @@ function createSamlCallback(existingUsersOnly = false) {
         return done(null, false, { message: 'Email domain not allowed' });
       }
 
-      let user = await findUser({ samlId: nameID });
-      logger.info(`[samlStrategy] User ${user ? 'found' : 'not found'} by SAML identity`);
-
-      if (!user) {
-        user = await findUser({ email: userEmail });
-        logger.info(`[samlStrategy] User ${user ? 'found' : 'not found'} by SAML email claim`);
+      const found = await findSamlUser({ findUser, nameID, email: userEmail });
+      if (found.error) {
+        return done(null, false, { message: ErrorTypes.AUTH_FAILED });
       }
+      let user = found.user;
 
-      if (user && user.provider !== 'saml') {
-        logger.info(`[samlStrategy] SAML login conflicts with existing provider: ${user.provider}`);
-        return done(null, false, {
-          message: ErrorTypes.AUTH_FAILED,
-        });
-      }
-
-      if (user?.samlId && user.samlId !== nameID) {
-        logger.warn('[samlStrategy] Refused SAML login with a different NameID');
-        return done(null, false, {
-          message: ErrorTypes.AUTH_FAILED,
-        });
-      }
-
-      const appConfig = user?.tenantId
-        ? await resolveAppConfigForUser(getAppConfig, user)
-        : baseConfig;
+      let appConfig = user ? await resolveAppConfigForUser(getAppConfig, user) : baseConfig;
 
       if (!isEmailDomainAllowed(userEmail, appConfig?.registration?.allowedDomains)) {
-        logger.error('[samlStrategy] Authentication blocked by the tenant email-domain policy');
+        logger.error("[samlStrategy] Authentication blocked by the account's email-domain policy");
         return done(null, false, { message: 'Email domain not allowed' });
       }
 
@@ -237,32 +232,29 @@ function createSamlCallback(existingUsersOnly = false) {
         getUserName(profile) || getGivenName(profile) || getEmail(profile),
       );
 
-      if (!user) {
-        if (existingUsersOnly) {
-          logger.error('[samlStrategy] Admin auth blocked because the user does not exist');
-          return done(null, false, { message: 'User does not exist' });
-        }
-
-        user = {
-          provider: 'saml',
-          samlId: nameID,
-          username,
-          email: userEmail,
-          emailVerified: true,
-          name: fullName,
-        };
-        const balanceConfig = getBalanceConfig(appConfig);
-        user = await createUser(user, balanceConfig, true, true);
-      } else {
-        user = await claimSamlIdentity(user._id, nameID, {
-          username,
-          name: fullName,
-        });
-        if (!user) {
-          logger.warn('[samlStrategy] Refused a concurrent SAML identity binding');
-          return done(null, false, { message: ErrorTypes.AUTH_FAILED });
-        }
+      if (!user && existingUsersOnly) {
+        logger.error('[samlStrategy] Admin auth blocked because the user does not exist');
+        return done(null, false, { message: 'User does not exist' });
       }
+
+      const provisioned = await provisionSamlUser({
+        user,
+        nameID,
+        email: userEmail,
+        username,
+        name: fullName,
+        appConfig,
+        getBalanceConfig,
+        getAppConfig,
+        findUser,
+        createUserIfAbsent,
+        findBalanceByUser,
+        claimSamlIdentity,
+      });
+      if (provisioned.error) {
+        return done(null, false, { message: provisioned.error });
+      }
+      ({ user, appConfig } = provisioned);
 
       const picture = getPicture(profile);
       if (picture && !user.avatar?.includes('manual=true')) {
@@ -313,6 +305,8 @@ function getBaseSamlConfig() {
   return {
     entryPoint: process.env.SAML_ENTRY_POINT,
     issuer: process.env.SAML_ISSUER,
+    validateInResponseTo: 'always',
+    requestIdExpirationPeriodMs: DEFAULT_OAUTH_STATE_TTL_MS,
     idpCert: getCertificateContent(process.env.SAML_CERT),
     wantAssertionsSigned: process.env.SAML_USE_AUTHN_RESPONSE_SIGNED === 'true' ? false : true,
     wantAuthnResponseSigned: process.env.SAML_USE_AUTHN_RESPONSE_SIGNED === 'true' ? true : false,
@@ -320,16 +314,25 @@ function getBaseSamlConfig() {
   };
 }
 
-async function setupSaml() {
+async function setupSaml(maxLocalRequests) {
   try {
     const baseConfig = getBaseSamlConfig();
+    const store = createSamlRequestStore(
+      getLogStores(CacheKeys.SAML_REQUEST),
+      'saml',
+      maxLocalRequests,
+    );
     const samlConfig = {
+      cacheProvider: store.cacheProvider,
       ...baseConfig,
       callbackUrl: process.env.SAML_CALLBACK_URL,
     };
 
-    passport.use('saml', new SamlStrategy(samlConfig, createSamlCallback(false)));
-    setupSamlAdmin(baseConfig);
+    passport.use(
+      'saml',
+      new SamlStrategy(samlConfig, withSamlRequestCorrelation(store, createSamlCallback())),
+    );
+    setupSamlAdmin(baseConfig, maxLocalRequests);
   } catch (err) {
     logger.error('[samlStrategy]', err);
   }
@@ -340,18 +343,38 @@ async function setupSaml() {
  * Rejects users that don't already exist.
  * @param {object} [baseConfig] - Pre-parsed base SAML config to avoid redundant cert parsing.
  */
-function setupSamlAdmin(baseConfig) {
+function setupSamlAdmin(baseConfig, maxLocalRequests) {
   try {
+    const store = createSamlRequestStore(
+      getLogStores(CacheKeys.SAML_REQUEST),
+      'samlAdmin',
+      maxLocalRequests,
+    );
     const samlAdminConfig = {
+      cacheProvider: store.cacheProvider,
       ...(baseConfig ?? getBaseSamlConfig()),
       callbackUrl: `${process.env.DOMAIN_SERVER}/api/admin/oauth/saml/callback`,
     };
 
-    passport.use('samlAdmin', new SamlStrategy(samlAdminConfig, createSamlCallback(true)));
+    passport.use(
+      'samlAdmin',
+      new SamlStrategy(
+        samlAdminConfig,
+        withSamlRequestCorrelation(store, createSamlCallback(true)),
+      ),
+    );
     logger.info('[samlStrategy] Admin SAML strategy registered.');
   } catch (err) {
     logger.error('[samlStrategy] setupSamlAdmin', err);
   }
 }
 
-module.exports = { setupSaml, getCertificateContent };
+const getRelayOptions = () => ({
+  secret: process.env.SAML_SESSION_SECRET,
+  secureCookie: /^https:\/\//i.test(process.env.DOMAIN_SERVER ?? ''),
+});
+
+const samlRelay = createSamlRelayBinding('saml', getRelayOptions);
+const adminSamlRelay = createSamlRelayBinding('samlAdmin', getRelayOptions);
+
+module.exports = { setupSaml, getCertificateContent, samlRelay, adminSamlRelay };

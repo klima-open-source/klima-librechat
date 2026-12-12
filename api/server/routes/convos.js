@@ -1,42 +1,64 @@
 const multer = require('multer');
 const express = require('express');
-const { sleep } = require('@librechat/agents');
 const {
   reportLocatorTraversalFailure,
   isEnabled,
   normalizeLimit,
   normalizeSortDirection,
   normalizeSortField,
+  resolveConversationListFilters,
   CONVERSATION_SORT_FIELDS,
   openCheckpointDeletion,
   waitForGenerationPersistence,
   createArchiveAllHandler,
+  createArchiveHandler,
   createSubagentActivityStreamHandler,
+  createSubagentTaskContentHandler,
+  createChildThreadMessagesHandler,
+  createChildThreadToolCallPartHandler,
+  prepareToolCallPreviews,
   createSubagentControlHandler,
+  createSubagentControlReceiptHandler,
   isValidSubagentControlRequest,
   exemptAgentTriggerFromIpLimiter,
   createParentSubagentIndexHandler,
   createBackgroundTaskIndexHandler,
   createBackgroundTaskCancelHandler,
   createBackgroundTaskPolicyMiddleware,
+  createConversationPullRequestHandler,
+  createPullRequestSource,
+  createProxyAwareFetch,
+  createPullRequestLookup,
+  createPullRequestLookupStore,
+  keyvRedisClient,
+  cacheConfig,
+  createPullRequestUserTokenFromEnv,
+  createConversationPullRequestsHandler,
   backgroundTaskRegistry,
   createSubagentThreadViewHandler,
+  createGeneratedTitleHandler,
+  createRenameConversationHandler,
+  createMarkConvoSeenHandler,
+  createMarkConvoUnreadHandler,
+  createFileExclusionHandler,
+  createCodeApprovalModeHandler,
+  createFileExclusionReadHandler,
+  createGetConversationHandler,
+  createSavedSpecTargetResolver,
   resolveImportMaxFileSize,
   restoreTenantContextFromReq,
   deleteAllSharedLinksWithCleanup,
   deleteConvoSharedLinksWithCleanup,
-  inspectContent,
   createContentFilter,
   isContentFilterError,
   isConversationImportError,
-  contentFilterBlockResponse,
   extractConversationTitleContent,
   extractStoredMessageContent,
   GenerationJobManager,
   isStopConfirmed,
+  withToolCallPreviews,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
-const { getAppConfig } = require('~/server/services/Config/app');
 const { CacheKeys, EModelEndpoint } = require('librechat-data-provider');
 const {
   createImportLimiters,
@@ -51,24 +73,37 @@ const { forkConversation, duplicateConversation } = require('~/server/utils/impo
 const { storage, importFileFilter } = require('~/server/routes/files/multer');
 const requireJwtAuth = require('~/server/middleware/requireJwtAuth');
 const { importConversations } = require('~/server/utils/import');
+const { getAppConfig, getEndpointsConfig } = require('~/server/services/Config');
+const { getEndpointModelsConfig } = require('~/server/controllers/ModelController');
 const subagentThreadTaskStore = require('~/server/services/Endpoints/agents/subagentThreadStore');
+const { titleTasks, titleStreamHandler } = require('~/server/services/Endpoints/agents/titles');
 const {
   pendingBackgroundToolCompletions,
 } = require('~/server/services/Endpoints/agents/backgroundCompletion');
 const getLogStores = require('~/cache/getLogStores');
 const db = require('~/models');
 
-const assistantClients = {
-  [EModelEndpoint.azureAssistants]: require('~/server/services/Endpoints/azureAssistants'),
-  [EModelEndpoint.assistants]: require('~/server/services/Endpoints/assistants'),
-};
-
 const router = express.Router();
 const archiveAllHandler = createArchiveAllHandler({ archiveAllConvos: db.archiveAllConvos });
+const archiveHandler = createArchiveHandler({
+  saveConvo: db.saveConvo,
+  getConvoRetention: db.getConvoRetention,
+});
 const subagentThreadViewHandler = createSubagentThreadViewHandler({
   getConvoOwnership: db.getConvoOwnership,
   getSubagentThreadForParent: db.getSubagentThreadForParent,
   getMessagesForSubagentThreadView: db.getMessagesForSubagentThreadView,
+});
+const childThreadMessagesHandler = createChildThreadMessagesHandler({
+  getConvoOwnership: db.getConvoOwnership,
+  getSubagentThreadForParent: db.getSubagentThreadForParent,
+  getMessagesByCursor: db.getMessagesByCursor,
+  previewToolCalls: (req) => prepareToolCallPreviews(req, { getAppConfig }),
+});
+const childThreadToolCallPartHandler = createChildThreadToolCallPartHandler({
+  getConvoOwnership: db.getConvoOwnership,
+  getSubagentThreadForParent: db.getSubagentThreadForParent,
+  getMessages: db.getMessages,
 });
 const parentSubagentIndexHandler = createParentSubagentIndexHandler({
   getConvoOwnership: db.getConvoOwnership,
@@ -145,12 +180,41 @@ const subagentActivityStreamHandler = createSubagentActivityStreamHandler(
     subscribe: subagentThreadTaskStore.subscribeActivity.bind(subagentThreadTaskStore),
   },
 );
+const subagentTaskContentHandler = createSubagentTaskContentHandler(
+  {
+    getConvoOwnership: db.getConvoOwnership,
+    getSubagentThreadForParent: db.getSubagentThreadForParent,
+    getMessages: db.getMessages,
+    getSubagentContentHead: db.getSubagentContentHead,
+    streamSubagentContentBatches: db.streamSubagentContentBatches,
+  },
+  () => subagentThreadTaskStore.contentPageBytes,
+  () => subagentThreadTaskStore.contentRecoveryGraceMs,
+);
+const subagentControlReceiptHandler = createSubagentControlReceiptHandler({
+  getConvoOwnership: db.getConvoOwnership,
+  getSubagentThreadForParent: db.getSubagentThreadForParent,
+  getSubagentTaskControlReceipt: db.getSubagentTaskControlReceipt,
+});
 const subagentControlHandler = createSubagentControlHandler({
   getConvoOwnership: db.getConvoOwnership,
   getSubagentThreadForParent: db.getSubagentThreadForParent,
   getMessages: db.getMessages,
   getSubagentTaskControlReceipt: db.getSubagentTaskControlReceipt,
   store: subagentThreadTaskStore,
+});
+const markConvoSeenHandler = createMarkConvoSeenHandler({ markConvoSeen: db.markConvoSeen });
+const markConvoUnreadHandler = createMarkConvoUnreadHandler({
+  markConvoUnread: db.markConvoUnread,
+});
+const fileExclusionHandler = createFileExclusionHandler({
+  setConvoFileExclusion: db.setConvoFileExclusion,
+});
+const fileExclusionReadHandler = createFileExclusionReadHandler({
+  getConvoExcludedFiles: db.getConvoExcludedFiles,
+});
+const codeApprovalModeHandler = createCodeApprovalModeHandler({
+  changeConvoCodeApprovalMode: db.changeConvoCodeApprovalMode,
 });
 const backgroundTaskPolicy = createBackgroundTaskPolicyMiddleware({ getAppConfig });
 const backgroundTaskIndexHandler = createBackgroundTaskIndexHandler({
@@ -159,6 +223,30 @@ const backgroundTaskIndexHandler = createBackgroundTaskIndexHandler({
 });
 const backgroundTaskCancelHandler = createBackgroundTaskCancelHandler({
   registry: backgroundTaskRegistry,
+});
+/** One lookup, so the header's single route and the sidebar's batch route share its cache. */
+const pullRequestLookup = createPullRequestLookup({
+  source: createPullRequestSource({ fetchFn: createProxyAwareFetch() }),
+  store: createPullRequestLookupStore({ client: keyvRedisClient, config: cacheConfig }),
+});
+const pullRequestUserToken = createPullRequestUserTokenFromEnv({
+  store: db,
+  fetchFn: createProxyAwareFetch(),
+  env: process.env,
+});
+const conversationPullRequestHandler = createConversationPullRequestHandler({
+  getConvoLaneGit: db.getConvoLaneGit,
+  getAppConfig,
+  lookup: pullRequestLookup,
+  env: process.env,
+  userToken: pullRequestUserToken,
+});
+const conversationPullRequestsHandler = createConversationPullRequestsHandler({
+  getConvosLaneGit: db.getConvosLaneGit,
+  getAppConfig,
+  lookup: pullRequestLookup,
+  env: process.env,
+  userToken: pullRequestUserToken,
 });
 router.use(requireJwtAuth);
 
@@ -191,6 +279,14 @@ router.get('/', async (req, res) => {
   }
 
   try {
+    const { filters, error: filterError } = await resolveConversationListFilters(
+      req.query,
+      getAppConfig,
+    );
+    if (filterError) {
+      return res.status(400).json({ error: filterError });
+    }
+
     const result = await db.getConvosByCursor(req.user.id, {
       cursor,
       limit,
@@ -201,6 +297,7 @@ router.get('/', async (req, res) => {
       sortBy,
       sortDirection,
       projectId,
+      ...filters,
     });
     res.status(200).json(result);
   } catch (error) {
@@ -210,8 +307,16 @@ router.get('/', async (req, res) => {
 });
 
 router.get(
+  '/:parentConversationId/subagents/:threadId/tasks/:taskId/content',
+  subagentTaskContentHandler,
+);
+router.get(
   '/:parentConversationId/subagents/:threadId/tasks/:taskId/activity',
   subagentActivityStreamHandler,
+);
+router.get(
+  '/:parentConversationId/subagents/:threadId/tasks/:taskId/controls/:invocationId',
+  subagentControlReceiptHandler,
 );
 router.post(
   '/:parentConversationId/subagents/:threadId/control',
@@ -223,52 +328,48 @@ router.post(
   subagentControlHandler,
 );
 router.get('/:parentConversationId/subagents', parentSubagentIndexHandler);
+router.post('/pull-requests', conversationPullRequestsHandler);
+router.get('/:conversationId/pull-request', conversationPullRequestHandler);
+router.get('/:conversationId/files/exclusion', fileExclusionReadHandler);
+router.post('/:conversationId/files/exclusion', fileExclusionHandler);
+router.post('/:conversationId/code-approval-mode', codeApprovalModeHandler);
 router.get('/:conversationId/background-tasks', backgroundTaskPolicy, backgroundTaskIndexHandler);
 router.post(
   '/:conversationId/background-tasks/cancel',
   backgroundTaskPolicy,
   backgroundTaskCancelHandler,
 );
+router.get('/:parentConversationId/subagents/:threadId/messages', childThreadMessagesHandler);
+router.get(
+  '/:parentConversationId/subagents/:threadId/messages/:messageId/parts/:partIndex',
+  childThreadToolCallPartHandler,
+);
 router.get('/:parentConversationId/subagents/:threadId', subagentThreadViewHandler);
 
-router.get('/:conversationId', async (req, res) => {
-  const { conversationId } = req.params;
-  const convo = await db.getConvo(req.user.id, conversationId);
+router.get(
+  '/:conversationId',
+  createGetConversationHandler({
+    getConvo: db.getConvoForDisplay,
+    jobs: GenerationJobManager,
+    logger,
+    resolveTarget: createSavedSpecTargetResolver({
+      getAppConfig,
+      getEndpointsConfig,
+      getEndpointModelsConfig,
+    }),
+  }),
+);
 
-  if (convo && convo.subagentThread == null) {
-    res.status(200).json(convo);
-  } else {
-    res.status(404).end();
-  }
-});
+router.get('/:conversationId/title/stream', titleStreamHandler);
 
-router.get('/gen_title/:conversationId', async (req, res) => {
-  const { conversationId } = req.params;
-  const titleCache = getLogStores(CacheKeys.GEN_TITLE);
-  const key = `${req.user.id}-${conversationId}`;
-  let title = await titleCache.get(key);
-
-  if (!title) {
-    // Exponential backoff: 500ms, 1s, 2s, 4s, 8s (total ~15.5s max wait)
-    const delays = [500, 1000, 2000, 4000, 8000];
-    for (const delay of delays) {
-      await sleep(delay);
-      title = await titleCache.get(key);
-      if (title) {
-        break;
-      }
-    }
-  }
-
-  if (title) {
-    await titleCache.delete(key);
-    res.status(200).json({ title });
-  } else {
-    res.status(404).json({
-      message: "Title not found or method not implemented for the conversation's endpoint",
-    });
-  }
-});
+router.get(
+  '/gen_title/:conversationId',
+  createGeneratedTitleHandler({
+    getConvoTitleState: db.getConvoTitleState,
+    getCache: () => getLogStores(CacheKeys.GEN_TITLE),
+    logger,
+  }),
+);
 
 const POST_DELETE_CANCEL_ATTEMPTS = 3;
 const POST_DELETE_CANCEL_BACKOFF_MS = 250;
@@ -450,14 +551,14 @@ async function deleteOwnerConversationPersistence(userId, filter, tenantId, chec
 
 router.delete('/', configMiddleware, async (req, res) => {
   let filter = {};
-  const { conversationId, source, thread_id, endpoint } = req.body?.arg ?? {};
+  const { conversationId, source } = req.body?.arg ?? {};
 
   if (conversationId != null && typeof conversationId !== 'string') {
     return res.status(400).json({ error: 'Invalid conversationId' });
   }
 
-  // Prevent deletion of all conversations
-  if (!conversationId && !source && !thread_id && !endpoint) {
+  // Retired provider thread IDs and endpoint names are not local delete targets.
+  if (!conversationId && !source) {
     return res.status(400).json({
       error: 'no parameters provided',
     });
@@ -467,20 +568,6 @@ router.delete('/', configMiddleware, async (req, res) => {
     filter = { conversationId };
   } else if (source === 'button') {
     return res.status(200).send('No conversationId provided');
-  }
-
-  if (
-    typeof endpoint !== 'undefined' &&
-    Object.prototype.propertyIsEnumerable.call(assistantClients, endpoint)
-  ) {
-    /** @type {{ openai: OpenAI }} */
-    const { openai } = await assistantClients[endpoint].initializeClient({ req, res });
-    try {
-      const response = await openai.beta.threads.delete(thread_id);
-      logger.debug('Deleted OpenAI thread:', response);
-    } catch (error) {
-      logger.error('Error deleting OpenAI thread:', error);
-    }
   }
 
   try {
@@ -514,6 +601,10 @@ router.delete('/', configMiddleware, async (req, res) => {
           await checkpointDeletion.remember(conversationIds);
         },
       });
+      /** A late title can never recreate the row; this stops the attempt and its listeners. */
+      await titleTasks
+        .cancel({ userId: req.user.id, tenantId, conversationId: filter.conversationId })
+        .catch((error) => logger.warn('[DELETE /convos] Failed to cancel pending title', error));
     } else {
       /** An empty filter deletes every conversation this owner has, so it runs behind
        * the same admission fence as `DELETE /all` rather than a bare drain. */
@@ -612,59 +703,23 @@ router.delete('/all', configMiddleware, async (req, res) => {
 
 /**
  * Archives or unarchives a conversation.
+ * The config loads before the access check because that check reads the retention mode
+ * from it, and `saveConvo` applies the same mode to the chat it archives.
  * @route POST /archive
  * @param {string} req.body.arg.conversationId - The conversation ID to archive/unarchive.
  * @param {boolean} req.body.arg.isArchived - Whether to archive (true) or unarchive (false).
  * @returns {object} 200 - The updated conversation object.
  */
-router.post('/archive', validateConvoAccess, async (req, res) => {
-  const { conversationId, isArchived } = req.body?.arg ?? {};
-
-  if (!conversationId) {
-    return res.status(400).json({ error: 'conversationId is required' });
-  }
-
-  if (typeof isArchived !== 'boolean') {
-    return res.status(400).json({ error: 'isArchived must be a boolean' });
-  }
-
-  try {
-    const dbResponse = await db.saveConvo(
-      {
-        userId: req?.user?.id,
-        isTemporary: req?.resolvedConversation?.isTemporary,
-        expiredAt: req?.resolvedConversation?.expiredAt,
-        interfaceConfig: req?.config?.interfaceConfig,
-      },
-      { conversationId, isArchived },
-      {
-        context: `POST /api/convos/archive ${conversationId}`,
-        /** Filing a chat away is not activity: `updatedAt` stays the chat's own last
-         * activity so unarchiving restores it to its real place in the date groups.
-         * When it was archived is recorded separately, on `archivedAt`. */
-        preserveUpdatedAt: true,
-        /** Without timestamps, an upsert would insert a conversation that has none. */
-        noUpsert: true,
-      },
-    );
-
-    if (!dbResponse) {
-      return res.status(404).json({ error: 'Conversation not found' });
-    }
-
-    res.status(200).json(dbResponse);
-  } catch (error) {
-    logger.error('Error archiving conversation', error);
-    res.status(500).send('Error archiving conversation');
-  }
-});
+router.post('/archive', configMiddleware, validateConvoAccess, archiveHandler);
 
 /**
  * Archives every conversation currently visible to the user.
+ * The config loads first because the sweep applies the request's retention mode to each
+ * chat it archives, as `/archive` does for one.
  * @route POST /archive/all
  * @returns {object} 200 - The number of conversations archived.
  */
-router.post('/archive/all', archiveAllHandler);
+router.post('/archive/all', configMiddleware, archiveAllHandler);
 
 router.post('/pin', validateConvoAccess, async (req, res) => {
   const { conversationId, pinned } = req.body?.arg ?? {};
@@ -695,58 +750,22 @@ router.post('/pin', validateConvoAccess, async (req, res) => {
   }
 });
 
-/** Maximum allowed length for conversation titles */
-const MAX_CONVO_TITLE_LENGTH = 1024;
+router.post('/seen', validateConvoAccess, markConvoSeenHandler);
 
-/**
- * Updates a conversation's title.
- * @route POST /update
- * @param {string} req.body.arg.conversationId - The conversation ID to update.
- * @param {string} req.body.arg.title - The new title for the conversation.
- * @returns {object} 201 - The updated conversation object.
- */
-router.post('/update', validateConvoAccess, configMiddleware, async (req, res) => {
-  const { conversationId, title } = req.body?.arg ?? {};
+router.post('/unread', validateConvoAccess, markConvoUnreadHandler);
 
-  if (!conversationId) {
-    return res.status(400).json({ error: 'conversationId is required' });
-  }
-
-  if (title === undefined) {
-    return res.status(400).json({ error: 'title is required' });
-  }
-
-  if (typeof title !== 'string') {
-    return res.status(400).json({ error: 'title must be a string' });
-  }
-
-  const sanitizedTitle = title.trim().slice(0, MAX_CONVO_TITLE_LENGTH);
-  if (req.config?.filters != null) {
-    const finding = inspectContent(extractConversationTitleContent({ title: sanitizedTitle }), {
-      filters: req.config.filters,
-    });
-    if (finding != null) {
-      return res.status(400).json(contentFilterBlockResponse(finding));
-    }
-  }
-
-  try {
-    const dbResponse = await db.saveConvo(
-      {
-        userId: req?.user?.id,
-        isTemporary: req?.resolvedConversation?.isTemporary,
-        expiredAt: req?.resolvedConversation?.expiredAt,
-        interfaceConfig: req?.config?.interfaceConfig,
-      },
-      { conversationId, title: sanitizedTitle },
-      { context: `POST /api/convos/update ${conversationId}` },
-    );
-    res.status(201).json(dbResponse);
-  } catch (error) {
-    logger.error('Error updating conversation', error);
-    res.status(500).send('Error updating conversation');
-  }
-});
+router.post(
+  '/update',
+  validateConvoAccess,
+  configMiddleware,
+  createRenameConversationHandler({
+    saveConvo: db.saveConvo,
+    getConvo: db.getConvo,
+    getActiveRunIds:
+      GenerationJobManager.getCleanupBlockingJobIdsForConversations.bind(GenerationJobManager),
+    logger,
+  }),
+);
 
 const { importIpLimiter, importUserLimiter } = createImportLimiters();
 /** Fork and duplicate share one rate-limit budget (same "clone" operation class) */
@@ -822,7 +841,8 @@ router.post(
 router.post('/fork', forkIpLimiter, forkUserLimiter, configMiddleware, async (req, res) => {
   try {
     /** @type {TForkConvoRequest} */
-    const { conversationId, messageId, option, splitAtTarget, latestMessageId } = req.body;
+    const { conversationId, messageId, option, splitAtTarget, latestMessageId, excludeFiles } =
+      req.body;
     const result = await forkConversation({
       requestUserId: req.user.id,
       originalConvoId: conversationId,
@@ -831,13 +851,15 @@ router.post('/fork', forkIpLimiter, forkUserLimiter, configMiddleware, async (re
       records: true,
       splitAtTarget,
       option,
+      excludeFiles: excludeFiles === true,
+      interfaceConfig: req.config?.interfaceConfig,
       filters: req.config?.filters,
       ...(req.config?.messageFilter?.pii == null
         ? {}
         : { legacyPii: req.config.messageFilter.pii }),
     });
 
-    res.json(result);
+    res.json(withToolCallPreviews(req, result));
   } catch (error) {
     if (isContentFilterError(error)) {
       return res.status(error.statusCode).json(error.body);
@@ -864,12 +886,13 @@ router.post(
         userId: req.user.id,
         conversationId,
         title,
+        interfaceConfig: req.config?.interfaceConfig,
         filters: req.config?.filters,
         ...(req.config?.messageFilter?.pii == null
           ? {}
           : { legacyPii: req.config.messageFilter.pii }),
       });
-      res.status(201).json(result);
+      res.status(201).json(withToolCallPreviews(req, result));
     } catch (error) {
       if (isContentFilterError(error)) {
         return res.status(error.statusCode).json(error.body);

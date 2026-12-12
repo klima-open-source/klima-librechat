@@ -1,28 +1,76 @@
-import type { IThemeRGB, ThemeMode } from '../types';
 import {
   THEME_VERSION,
-  defaultAppearance,
-  defaultBrands,
   resolveTheme,
   themeColorTokens,
+  isBundledThemeName,
   validateThemeDefinition,
-} from '../registry';
-import { KLIMA_THEME_NAME, klimaTheme } from './klima';
-import { defaultTheme } from './default';
-import { darkTheme } from './dark';
+} from 'librechat-data-provider';
+import type { IThemeRGB, ThemeMode } from 'librechat-data-provider';
+import { KLIMA_THEME_NAME, klimaDarkTheme, klimaLightTheme, klimaTheme } from './klima';
+import { bundledThemes, resolveDeploymentTheme } from './deployment';
 
-const KLIMA_BLUE_600 = '39 100 233';
-const KLIMA_BLUE_500 = '65 133 244';
+type Rgb = [number, number, number];
+
+/** A brand theme, not an accessibility mode: WCAG AA rather than AAA. */
+const WCAG_AA_NORMAL = 4.5;
+/** WCAG 1.4.11 non-text contrast, for rings, outlines, checked fills and marks. */
+const WCAG_NON_TEXT = 3;
+
 const KLIMA_BLUE_50 = '239 246 255';
 const KLIMA_BLUE_100 = '219 234 254';
-const KLIMA_BLUE_200 = '192 219 253';
+const KLIMA_BLUE_300 = '148 197 252';
 const KLIMA_BLUE_400 = '98 165 248';
+const KLIMA_BLUE_500 = '65 133 244';
+const KLIMA_BLUE_600 = '39 100 233';
 const KLIMA_BLUE_700 = '31 79 214';
 const KLIMA_BLUE_900 = '31 59 137';
 const KLIMA_BLUE_950 = '24 37 83';
+/** brand.klima.white.100, the brand action foreground. */
+const KLIMA_WHITE_100 = '245 245 245';
 const modes: ThemeMode[] = ['light', 'dark'];
 
-const colorsFor = (mode: ThemeMode): IThemeRGB => klimaTheme.modes[mode]?.colors ?? {};
+/** Surfaces a ring, an outline or a checked control is drawn against. */
+const canvases: Array<keyof IThemeRGB> = [
+  'rgb-surface-primary',
+  'rgb-surface-primary-alt',
+  'rgb-surface-chat',
+  'rgb-surface-dialog',
+];
+
+const colorsFor = (mode: ThemeMode): IThemeRGB =>
+  mode === 'dark' ? klimaDarkTheme : klimaLightTheme;
+const resolvedFor = (mode: ThemeMode) => resolveTheme(klimaTheme, mode).colors;
+
+const toRgb = (colors: IThemeRGB, token: keyof IThemeRGB): Rgb =>
+  (colors[token] ?? '').split(' ').map(Number) as Rgb;
+
+function luminance([r, g, b]: Rgb): number {
+  const [lr, lg, lb] = [r, g, b].map((channel) => {
+    const value = channel / 255;
+    return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+}
+
+function contrast(a: Rgb, b: Rgb): number {
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+/** Every `fg on bg` pair below `floor`, so a failure names the pairs that miss it. */
+function below(
+  colors: IThemeRGB,
+  inks: Array<keyof IThemeRGB>,
+  surfaces: Array<keyof IThemeRGB>,
+  floor: number,
+): string[] {
+  return inks.flatMap((ink) =>
+    surfaces.flatMap((surface) => {
+      const ratio = contrast(toRgb(colors, ink), toRgb(colors, surface));
+      return ratio < floor ? [`${ink} on ${surface}: ${ratio.toFixed(2)}:1`] : [];
+    }),
+  );
+}
 
 describe('klimaTheme', () => {
   it('is a valid versioned theme definition', () => {
@@ -30,26 +78,63 @@ describe('klimaTheme', () => {
     expect(klimaTheme.name).toBe(KLIMA_THEME_NAME);
     expect(klimaTheme.name).toBe('klima');
     expect(klimaTheme.version).toBe(THEME_VERSION);
-    expect(klimaTheme.brands).toBe(defaultBrands);
   });
 
-  it.each(modes)('defines every color token in %s mode as an "R G B" triplet', (mode) => {
-    const colors = colorsFor(mode);
-    const missing = themeColorTokens.filter((token) => colors[token] === undefined);
-
-    expect(missing).toEqual([]);
-    expect(Object.keys(colors).sort()).toEqual([...themeColorTokens].sort());
+  it('is a bundled theme a deployment selects by name', () => {
+    expect(isBundledThemeName('klima')).toBe(true);
+    expect(bundledThemes.klima).toBe(klimaTheme);
+    expect(resolveDeploymentTheme('klima')).toBe(klimaTheme);
   });
 
-  it.each(modes)('keeps the Klima brand blue on the primary action in %s mode', (mode) => {
+  it.each(modes)('names only registered color roles, as "R G B" triplets, in %s mode', (mode) => {
     const colors = colorsFor(mode);
+    const known = new Set<string>(themeColorTokens);
 
-    expect(colors['rgb-accent-primary']).toBe(KLIMA_BLUE_500);
-    expect(colors['rgb-surface-submit']).toBe(KLIMA_BLUE_500);
-    expect(colors['rgb-accent-primary-hover']).toBe(KLIMA_BLUE_600);
-    expect(colors['rgb-surface-submit-hover']).toBe(KLIMA_BLUE_600);
-    /** brand.klima.white.100, the brand override for the action foreground. */
-    expect(colors['rgb-text-on-status']).toBe('245 245 245');
+    expect(Object.keys(colors).filter((token) => !known.has(token))).toEqual([]);
+    Object.values(colors).forEach((value) => expect(value).toMatch(/^\d{1,3} \d{1,3} \d{1,3}$/));
+  });
+
+  it('paints the primary controls and the Button in Klima blue', () => {
+    const light = colorsFor('light');
+    const dark = colorsFor('dark');
+
+    expect(light['rgb-surface-inverted']).toBe(KLIMA_BLUE_600);
+    expect(light['rgb-surface-inverted-hover']).toBe(KLIMA_BLUE_700);
+    expect(light['rgb-button-primary']).toBe(KLIMA_BLUE_600);
+    expect(light['rgb-button-primary-hover']).toBe(KLIMA_BLUE_700);
+    /** color.text.inverse: white in light. */
+    expect(light['rgb-text-inverted']).toBe('255 255 255');
+
+    /** blue-600 measures 2.86:1 on the dark panels, so dark mode lifts the fill to blue-400 and
+     *  inks it in the dark inverse text (color.text.inverse, neutral-900). */
+    expect(dark['rgb-surface-inverted']).toBe(KLIMA_BLUE_400);
+    expect(dark['rgb-surface-inverted-hover']).toBe(KLIMA_BLUE_300);
+    expect(dark['rgb-button-primary']).toBe(KLIMA_BLUE_400);
+    expect(dark['rgb-button-primary-hover']).toBe(KLIMA_BLUE_300);
+    expect(dark['rgb-text-inverted']).toBe('17 24 39');
+  });
+
+  it.each(modes)(
+    'keeps submit actions on blue-600 under the brand foreground in %s mode',
+    (mode) => {
+      const colors = colorsFor(mode);
+
+      expect(colors['rgb-surface-submit']).toBe(KLIMA_BLUE_600);
+      expect(colors['rgb-surface-submit-hover']).toBe(KLIMA_BLUE_700);
+      expect(colors['rgb-text-on-status']).toBe(KLIMA_WHITE_100);
+    },
+  );
+
+  it('draws keyboard focus and the focused field edge in Klima blue', () => {
+    const light = colorsFor('light');
+    const dark = colorsFor('dark');
+
+    expect(light['rgb-focus-control']).toBe(KLIMA_BLUE_600);
+    expect(light['rgb-focus-outline']).toBe(KLIMA_BLUE_600);
+    expect(light['rgb-border-field-focus']).toBe(KLIMA_BLUE_500);
+    expect(dark['rgb-focus-control']).toBe(KLIMA_BLUE_400);
+    expect(dark['rgb-focus-outline']).toBe(KLIMA_BLUE_400);
+    expect(dark['rgb-border-field-focus']).toBe(KLIMA_BLUE_400);
   });
 
   it('maps text and surfaces to the Klima tokens, dark page on neutral-900', () => {
@@ -59,29 +144,13 @@ describe('klimaTheme', () => {
     /** color.text.primary: neutral-900 in light, neutral-50 in dark. */
     expect(light['rgb-text-primary']).toBe('17 24 39');
     expect(dark['rgb-text-primary']).toBe('249 250 251');
-    /** color.background.canvas: neutral-0 in light, neutral-925 in dark. */
+    /** color.background.canvas in light, neutral-900 in dark. */
     expect(light['rgb-surface-primary']).toBe('255 255 255');
     expect(dark['rgb-surface-primary']).toBe('17 24 39');
-    /** Readable blue text in dark mode goes through link (klima-blue-400). */
     expect(light['rgb-link']).toBe(KLIMA_BLUE_600);
-    expect(dark['rgb-link']).toBe('98 165 248');
+    expect(dark['rgb-link']).toBe(KLIMA_BLUE_400);
     /** text-fixed stays the light text colour in both modes. */
     expect(dark['rgb-text-fixed']).toBe(light['rgb-text-primary']);
-  });
-
-  it('keeps the LibreChat values for slots Klima has no equivalent for', () => {
-    const kept: Array<keyof IThemeRGB> = [
-      'rgb-brand-purple',
-      'rgb-syntax-text',
-      'rgb-syntax-keyword',
-      'rgb-series-1',
-      'rgb-series-8',
-    ];
-
-    kept.forEach((token) => {
-      expect(colorsFor('light')[token]).toBe(defaultTheme[token]);
-      expect(colorsFor('dark')[token]).toBe(darkTheme[token]);
-    });
   });
 
   it('keeps borders visible against the surfaces they separate', () => {
@@ -103,64 +172,124 @@ describe('klimaTheme', () => {
     expect(light['rgb-border-light']).not.toBe(light['rgb-presentation']);
   });
 
-  it.each(modes)('paints the interactive accent roles in Klima blue in %s mode', (mode) => {
-    const colors = colorsFor(mode);
-
-    /** Primary buttons carry a label, so they sit on blue-600 to clear AA. */
-    expect(colors['rgb-surface-accent']).toBe(KLIMA_BLUE_600);
-    expect(colors['rgb-surface-accent-hover']).toBe(KLIMA_BLUE_700);
-    expect(colors['rgb-text-on-accent']).toBe('245 245 245');
-    /** The send button carries only an icon, so it keeps the brand blue-500. */
-    expect(colors['rgb-composer-submit']).toBe(KLIMA_BLUE_500);
-    /** Checked controls carry only a tick or thumb, so they keep blue-500, which
-     *  clears 3:1 on both the light canvas and the dark neutral-800 panels. */
-    expect(colors['rgb-surface-control-checked']).toBe(KLIMA_BLUE_500);
-  });
-
-  it('tints hover and selected surfaces blue while keeping the dark page on neutral-900', () => {
-    const light = colorsFor('light');
-    const dark = colorsFor('dark');
+  it('tints hover and selected surfaces blue', () => {
+    const light = resolvedFor('light');
+    const dark = resolvedFor('dark');
 
     expect(light['rgb-surface-hover']).toBe(KLIMA_BLUE_50);
-    expect(light['rgb-surface-active-alt']).toBe(KLIMA_BLUE_50);
     expect(light['rgb-surface-active']).toBe(KLIMA_BLUE_100);
-    expect(light['rgb-surface-selected']).toBe(KLIMA_BLUE_100);
-    expect(light['rgb-text-accent']).toBe(KLIMA_BLUE_700);
-    expect(light['rgb-ring-focus']).toBe(KLIMA_BLUE_600);
-    expect(light['rgb-border-focus']).toBe(KLIMA_BLUE_500);
+    /** The navigation hover follows `surface-active-alt`, the blue hover tint. */
+    expect(light['rgb-surface-nav-hover']).toBe(KLIMA_BLUE_50);
+    expect(light['rgb-surface-nav-selected']).toBe(KLIMA_BLUE_100);
     expect(light['rgb-surface-tab-selected']).toBe(KLIMA_BLUE_100);
-    expect(light['rgb-outline-focus']).toBe(KLIMA_BLUE_600);
 
     expect(dark['rgb-surface-hover']).toBe(KLIMA_BLUE_950);
-    expect(dark['rgb-surface-active-alt']).toBe(KLIMA_BLUE_950);
     expect(dark['rgb-surface-active']).toBe(KLIMA_BLUE_900);
-    expect(dark['rgb-surface-selected']).toBe(KLIMA_BLUE_900);
-    expect(dark['rgb-text-accent']).toBe(KLIMA_BLUE_200);
-    expect(dark['rgb-ring-focus']).toBe(KLIMA_BLUE_400);
-    expect(dark['rgb-border-focus']).toBe(KLIMA_BLUE_400);
+    expect(dark['rgb-surface-nav-hover']).toBe(KLIMA_BLUE_950);
+    expect(dark['rgb-surface-nav-selected']).toBe(KLIMA_BLUE_900);
     expect(dark['rgb-surface-tab-selected']).toBe(KLIMA_BLUE_900);
-    expect(dark['rgb-outline-focus']).toBe(KLIMA_BLUE_400);
     expect(dark['rgb-presentation']).toBe('17 24 39');
   });
 
-  it.each(modes)(
-    'uses Be Vietnam Pro, a hairline elevation and pill buttons in %s mode',
-    (mode) => {
-      const resolved = resolveTheme(klimaTheme, mode);
+  it.each(modes)('sets Be Vietnam Pro, platform code and Klima shapes in %s mode', (mode) => {
+    const { appearance } = resolveTheme(klimaTheme, mode);
 
-      expect(resolved.appearance).toEqual({
-        ...defaultAppearance,
-        fontFamily: '"Be Vietnam Pro", system-ui, sans-serif',
-        elevationSurface: '0 1px 2px rgb(0 0 0 / 0.05)',
-        buttonRadius: '9999px',
-      });
-    },
-  );
+    expect(appearance.fontFamily).toBe('"Be Vietnam Pro", system-ui, sans-serif');
+    /** Headings and dialog titles follow the UI family when a theme names no display family. */
+    expect(appearance.displayFontFamily).toBe(appearance.fontFamily);
+    expect(appearance.dialogTitleFontFamily).toBe(appearance.fontFamily);
+    expect(appearance.monoFontFamily).toMatch(/^ui-monospace, /);
+    expect(appearance.monoFontFamily).not.toContain('Roboto Mono');
+    expect(appearance.elevationSurface).toBe('0 1px 2px rgb(0 0 0 / 0.05)');
+    expect(appearance.fieldFocusStyle).toBe('border');
+    /** Klima body small: tooltips at 12px. */
+    expect(appearance.tooltipTextSize).toBe('0.75rem');
+  });
+});
 
-  it.each(modes)('resolves %s mode without falling back to LibreChat colors', (mode) => {
-    const resolved = resolveTheme(klimaTheme, mode);
+describe.each(modes)('klimaTheme %s contrast', (mode) => {
+  const colors = resolvedFor(mode);
 
-    expect(resolved.name).toBe('klima');
-    expect(resolved.colors).toEqual(colorsFor(mode));
+  it('keeps the primary label at WCAG AA on the Button and primary control fills', () => {
+    expect(
+      below(
+        colors,
+        ['rgb-text-inverted'],
+        [
+          'rgb-button-primary',
+          'rgb-button-primary-hover',
+          'rgb-surface-inverted',
+          'rgb-surface-inverted-hover',
+        ],
+        WCAG_AA_NORMAL,
+      ),
+    ).toEqual([]);
+  });
+
+  it('keeps the brand foreground at WCAG AA on the submit fill and its hover', () => {
+    expect(
+      below(
+        colors,
+        ['rgb-text-on-status'],
+        ['rgb-surface-submit', 'rgb-surface-submit-hover'],
+        WCAG_AA_NORMAL,
+      ),
+    ).toEqual([]);
+  });
+
+  it('keeps focus indicators and checked controls at the 3:1 mark floor on the canvases', () => {
+    expect(
+      below(
+        colors,
+        [
+          'rgb-focus-control',
+          'rgb-focus-outline',
+          'rgb-border-field-focus',
+          'rgb-surface-inverted',
+        ],
+        canvases,
+        WCAG_NON_TEXT,
+      ),
+    ).toEqual([]);
+  });
+
+  it('keeps links and accent ink at WCAG AA on the canvases', () => {
+    expect(below(colors, ['rgb-link', 'rgb-accent-primary'], canvases, WCAG_AA_NORMAL)).toEqual([]);
+  });
+
+  it('keeps primary and secondary text at WCAG AA on hover and selected tints', () => {
+    expect(
+      below(
+        colors,
+        ['rgb-text-primary', 'rgb-text-secondary'],
+        [
+          'rgb-surface-hover',
+          'rgb-surface-active',
+          'rgb-surface-nav-hover',
+          'rgb-surface-nav-selected',
+          'rgb-surface-tab-selected',
+        ],
+        WCAG_AA_NORMAL,
+      ),
+    ).toEqual([]);
+  });
+});
+
+/** Guardrails the approved Klima mapping does not meet yet. Each is marked `failing` so the suite
+ *  tracks the gap: once the mapping is corrected the test passes, Jest reports it, and the check
+ *  belongs in the suite above instead. */
+describe('klimaTheme contrast gaps', () => {
+  /** color.text.secondary (neutral-500) on the neutral-100 inset surface: 4.39:1. */
+  it.failing('keeps light tertiary text at WCAG AA on the tertiary surface', () => {
+    expect(
+      below(resolvedFor('light'), ['rgb-text-tertiary'], ['rgb-surface-tertiary'], WCAG_AA_NORMAL),
+    ).toEqual([]);
+  });
+
+  /** neutral-400 on the white thumb: 2.54:1. */
+  it.failing('keeps the light switch track at the 3:1 mark floor on the thumb', () => {
+    expect(
+      below(resolvedFor('light'), ['rgb-switch-unchecked'], ['rgb-switch-thumb'], WCAG_NON_TEXT),
+    ).toEqual([]);
   });
 });

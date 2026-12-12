@@ -389,10 +389,12 @@ test.describe('Agent Builder skills', () => {
       await expectSkillInPicker(page, manualPickerSearch, inlineSkillName);
       await skillPickerOption(page, inlineSkillName).click();
       await expect(manualPickerSearch).toBeHidden();
+      // Manual skill picks stage as tray chips (shared "Staged context" list).
       await expect(
         page
-          .getByRole('list', { name: 'Skills queued for next submission' })
-          .getByText(inlineSkillName, { exact: true }),
+          .getByTestId('composer-tray')
+          .getByTestId('composer-chip-skill')
+          .filter({ hasText: inlineSkillName }),
       ).toBeVisible();
 
       const manualResponse = await sendMessage(
@@ -683,14 +685,12 @@ test.describe('Agent Builder skills', () => {
       const skillsDialog = await openSkillsDialog(page, form);
       await skillsDialog.getByRole('button', { name: 'Create Skill', exact: true }).click();
 
-      const createSkillDialog = page
-        .getByRole('dialog')
-        .filter({ hasText: 'Write skill instructions' });
+      const createSkillDialog = page.getByRole('dialog', { name: 'Create skill' });
       await expect(createSkillDialog).toBeVisible();
       await createSkillDialog.getByLabel('Name').fill(skillName);
       await createSkillDialog.getByLabel('Description').fill(INLINE_SKILL_DESCRIPTION);
       await createSkillDialog
-        .getByLabel('Instructions')
+        .getByRole('textbox', { name: 'Instructions', exact: true })
         .fill(`# ${skillName}\n\nCreated inline from Agent Builder.`);
 
       const skillResponsePromise = page.waitForResponse(
@@ -804,7 +804,9 @@ test.describe('Agent Builder skills', () => {
       const nextPageResponse = await nextPageResponsePromise;
       expect(nextPageResponse.ok(), await nextPageResponse.text()).toBe(true);
 
-      await dialog.getByRole('textbox', { name: 'Search skills...' }).fill(targetSkillName);
+      await dialog
+        .getByRole('textbox', { name: 'Search skills', exact: true })
+        .fill(targetSkillName);
       await selectSkill(dialog, targetSkillName);
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();

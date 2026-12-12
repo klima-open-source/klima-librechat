@@ -17,7 +17,7 @@ import type {
   TCodeEnvironmentStatusResponse,
   TCodeEnvironmentsResponse,
 } from 'librechat-data-provider';
-import type { QueryFilters } from '@tanstack/react-query';
+import type { QueryFilters, UseQueryOptions } from '@tanstack/react-query';
 import type { SetterOrUpdater } from 'recoil';
 import type { CodeEnvironmentReconciliationRequest } from '~/store/codeEnvironmentReconciliation';
 import {
@@ -28,6 +28,7 @@ import {
 } from '~/utils';
 import { codeEnvironmentReconciliationsAtom } from '~/store/codeEnvironmentReconciliation';
 import { hasSameCodeDecision } from '~/hooks/Agents/codeDecision';
+import { mergeDraftApproval } from '~/utils/draftApproval';
 import { retryTransientQuery } from './retry';
 
 export type CodeEnvironmentPairingResponse = TCodeEnvironmentPairingResponse;
@@ -57,8 +58,14 @@ export function useCodeEnvironmentStatusQuery(id: string, enabled = true) {
   return useQuery(codeEnvironmentStatusOptions(id, enabled));
 }
 
-export function useCodeEnvironmentStatusQueries(ids: string[], enabled = true) {
-  return useQueries({ queries: ids.map((id) => codeEnvironmentStatusOptions(id, enabled)) });
+export function useCodeEnvironmentStatusQueries(
+  ids: string[],
+  enabled = true,
+  options?: Pick<UseQueryOptions, 'notifyOnChangeProps'>,
+) {
+  return useQueries({
+    queries: ids.map((id) => ({ ...codeEnvironmentStatusOptions(id, enabled), ...options })),
+  });
 }
 
 /** Refresh discovery, not the conversation draft or expanded agent editor records. */
@@ -218,14 +225,16 @@ export function useReconcileConversationCodeEnvironmentMutation(
       await queryClient.cancelQueries({ queryKey });
       return queryClient.fetchQuery(
         queryKey,
-        async () => {
+        async (request) => {
           const persisted = await dataService.getConversationById(conversationId);
           if (persisted?.conversationId !== conversationId) {
             throw new Error(
               'Conversation decision reconciliation returned a different conversation',
             );
           }
-          return persisted;
+          // Let the recovery read finish across navigation, but ignore explicitly canceled reads.
+          request.signal?.throwIfAborted();
+          return mergeDraftApproval(queryClient, persisted);
         },
         { staleTime: 0 },
       );

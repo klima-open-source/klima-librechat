@@ -2,6 +2,8 @@ import { Schema } from 'mongoose';
 import type { IAgentTriggerDeliveryDocument } from '~/types/triggerDelivery';
 import { AGENT_BACKGROUND_TOOL_RESULT_STORAGE_MAX_CHARS } from '~/types/triggerDelivery';
 
+export const BACKGROUND_POLL_INDEX: string = 'trigger_delivery_background_poll';
+
 const failureSchema = new Schema(
   {
     code: { type: String, required: true, maxlength: 128 },
@@ -128,6 +130,7 @@ const triggerDeliverySchema: Schema<IAgentTriggerDeliveryDocument> = new Schema(
       enum: [
         'staging',
         'capability_staging',
+        'joining',
         'batched',
         'pending',
         'capability_pending',
@@ -168,6 +171,8 @@ const triggerDeliverySchema: Schema<IAgentTriggerDeliveryDocument> = new Schema(
                 kind: { type: String, enum: ['wakeup'], required: true },
                 claimId: { type: String, required: true, maxlength: 128 },
                 claimedAt: { type: Date, required: true },
+                appliedAt: { type: Date },
+                batchId: { type: String, maxlength: 128 },
               },
               { _id: false },
             ),
@@ -178,14 +183,33 @@ const triggerDeliverySchema: Schema<IAgentTriggerDeliveryDocument> = new Schema(
       ),
       select: false,
     },
+    backgroundToolResultBatch: {
+      type: new Schema(
+        {
+          batchId: { type: String, required: true, maxlength: 128 },
+          dispatchCount: { type: Number, required: true, min: 0 },
+          dispatchId: { type: String, maxlength: 128 },
+          releaseId: { type: String, maxlength: 128 },
+          proofCopiedAt: { type: Date },
+          candidates: { type: [String], required: true },
+          releasing: { type: Boolean },
+          members: { type: [String], default: undefined },
+          appliedAt: { type: Date },
+        },
+        { _id: false },
+      ),
+      select: false,
+    },
     backgroundToolResultErasedAt: { type: Date, select: false },
     backgroundToolResultDeletionPendingAt: { type: Date, select: false },
+    completionSettleUntil: Date,
     attempts: { type: Number, required: true, default: 0, min: 0 },
     availableAt: { type: Date, required: true },
     envelopeBytes: { type: Number, min: 0 },
     coalesceKey: { type: String, maxlength: 128 },
     coalesceFrom: { type: Date },
     coalesceUntil: { type: Date },
+    joinOnly: { type: Boolean },
     batchSize: { type: Number, min: 1 },
     batchBytes: { type: Number, min: 0 },
     batchMemberIds: {
@@ -215,6 +239,8 @@ const triggerDeliverySchema: Schema<IAgentTriggerDeliveryDocument> = new Schema(
     history: { type: [historySchema], default: undefined },
     settledAt: { type: Date },
     expiresAt: { type: Date },
+    /** Deadline of a dead batch root, armed into expiresAt once its members are settled. */
+    deadLetterExpiresAt: { type: Date },
     requeueCount: { type: Number, default: 0, min: 0 },
     stagingRecoveryAt: { type: Date },
     laneCleanupPendingAt: { type: Date },
@@ -249,31 +275,48 @@ triggerDeliverySchema.index({
   laneSequence: 1,
 });
 triggerDeliverySchema.index({ batchRootId: 1 }, { sparse: true });
+/** Batch-receipt recovery: roots whose members are not yet settled, oldest settlement first.
+ *  Partial on batch roots, so ordinary deliveries never write to it and the idle pass reads
+ *  only unsettled roots instead of every succeeded or dead delivery. */
+triggerDeliverySchema.index(
+  { batchMembersSettledAt: 1, settledAt: 1, _id: 1 },
+  { partialFilterExpression: { batchMemberIds: { $exists: true } } },
+);
 triggerDeliverySchema.index(
   { orderingKey: 1, coalesceKey: 1, status: 1, coalesceUntil: 1 },
   { sparse: true },
 );
 triggerDeliverySchema.index({ status: 1, updatedAt: -1 });
+/** Staging recovery's `capabilityStatus: 'publishing'` branch. Without an index that leads
+ *  with the field the whole `$or` ran as a collection scan on every maintenance pass. Partial,
+ *  not sparse: a sparse compound index still holds every row that has `updatedAt` or `_id`. */
+triggerDeliverySchema.index(
+  { capabilityStatus: 1, updatedAt: 1, _id: 1 },
+  { partialFilterExpression: { capabilityStatus: { $exists: true } } },
+);
 /** One user's waiting deliveries, read when that user's generation settles. */
 triggerDeliverySchema.index({ user: 1, status: 1, availableAt: 1 });
 /** Bounded background-result polls by owner, conversation, capability and status. */
-triggerDeliverySchema.index({
-  user: 1,
-  'envelope.event.source.type': 1,
-  'envelope.event.source.id': 1,
-  'envelope.target.conversationId': 1,
-  requiredWorkerCapability: 1,
-  status: 1,
-  updatedAt: -1,
-  _id: -1,
-});
+triggerDeliverySchema.index(
+  {
+    user: 1,
+    'envelope.event.source.type': 1,
+    'envelope.event.source.id': 1,
+    'envelope.target.conversationId': 1,
+    requiredWorkerCapability: 1,
+    status: 1,
+    updatedAt: -1,
+    _id: -1,
+  },
+  { name: BACKGROUND_POLL_INDEX },
+);
 triggerDeliverySchema.index({ 'actorReceipt.resolution': 1 }, { sparse: true });
 triggerDeliverySchema.index({ user: 1, actorActionAdmittedAt: 1 }, { sparse: true });
 triggerDeliverySchema.index({ stagingRecoveryAt: 1 }, { sparse: true });
 triggerDeliverySchema.index({ laneCleanupPendingAt: 1 }, { sparse: true });
 triggerDeliverySchema.index({ backgroundToolResultDeletionPendingAt: 1 }, { sparse: true });
-// Only successful rows receive expiresAt. Dead letters remain available until
-// an operator explicitly requeues or removes them.
+// Successful rows expire after their retention window; dead letters expire after the
+// configured review window, and a requeue clears expiresAt again.
 triggerDeliverySchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 export default triggerDeliverySchema;

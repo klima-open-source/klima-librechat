@@ -10,6 +10,7 @@
 
 import { logger } from '@librechat/data-schemas';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { ScheduledMCPBearerError } from '~/mcp/errors';
 import { MCPConnection } from '~/mcp/connection';
 import { mcpConfig } from '~/mcp/mcpConfig';
 
@@ -501,6 +502,36 @@ describe('MCPConnection.fetchTools pagination', () => {
     expectListToolsCall(listTools, 2, { cursor: '' });
   });
 
+  it.each(['consent_revoked', 'rbac_denied'] as const)(
+    'propagates %s from a later page instead of returning a partial required catalog',
+    async (reason) => {
+      const denial = new ScheduledMCPBearerError(reason, 'Files', 'child');
+      const listTools = jest
+        .fn()
+        .mockResolvedValueOnce({ tools: [makeTool('first')], nextCursor: 'next' })
+        .mockRejectedValueOnce(denial);
+      const conn = createConnectionWithListTools(listTools);
+      await expect(conn.fetchOrderedToolsSnapshot()).rejects.toBe(denial);
+      expect(listTools).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('retains a notification authority denial for an owner without retry or tool publication', async () => {
+    const denial = new ScheduledMCPBearerError('consent_revoked', 'Files');
+    const listTools = jest.fn().mockRejectedValue(denial);
+    const conn = createConnectionWithListTools(listTools);
+    Reflect.set(conn, 'connectionState', 'connected');
+    jest.spyOn(conn.client, 'getServerCapabilities').mockReturnValue({ tools: {} });
+    const publish = jest.fn();
+    conn.on('toolsChanged', publish);
+    await expect(conn.refreshToolList()).rejects.toBe(denial);
+    await expect(conn.refreshToolList()).rejects.toBe(denial);
+    expect(listTools).toHaveBeenCalledTimes(1);
+    expect(publish).not.toHaveBeenCalled();
+    expect(Reflect.get(conn, 'toolListRefreshRetryTimer')).toBeNull();
+    await conn.disconnect();
+  });
+
   it('returns the pages already fetched when a later page fails, without throwing', async () => {
     const listTools = jest.fn(async (params?: { cursor?: string }) => {
       if (params?.cursor == null) {
@@ -639,6 +670,64 @@ describe('MCPConnection.fetchTools pagination', () => {
       authenticationError: authError,
     });
     expect((await healthy).authenticationError).toBeUndefined();
+  });
+
+  describe('tool-list refresh retry cap', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    /** A server that keeps its transport open while every `tools/list` fails, run to the cap. */
+    async function pauseAtRetryCap() {
+      const listTools = jest.fn().mockRejectedValue(new Error('upstream down'));
+      const conn = createConnectionWithListTools(listTools);
+      Reflect.set(conn, 'connectionState', 'connected');
+      Reflect.set(conn, 'hasConnected', true);
+      jest.spyOn(conn.client, 'getServerCapabilities').mockReturnValue({ tools: {} });
+      await conn.refreshToolList();
+      await jest.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+      return { conn, listTools };
+    }
+
+    it('stops after the retry cap instead of retrying for as long as the connection stays up', async () => {
+      const { listTools } = await pauseAtRetryCap();
+
+      expect(listTools).toHaveBeenCalledTimes(11);
+      expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each<[string, (conn: MCPConnection) => unknown]>([
+      ['a new refresh request', (conn) => conn.refreshToolList()],
+      [
+        'a reconnect',
+        (conn) => {
+          conn.emit('connectionChange', 'disconnected');
+          conn.emit('connectionChange', 'connected');
+        },
+      ],
+    ])('resumes after the cap on %s', async (_label, trigger) => {
+      const { conn, listTools } = await pauseAtRetryCap();
+      const published = jest.fn();
+      conn.on('toolsChanged', published);
+      listTools.mockResolvedValue({ tools: [makeTool('recovered')] });
+
+      await trigger(conn);
+      await jest.advanceTimersByTimeAsync(1000);
+
+      expect(published.mock.calls.map(([tools]) => tools)).toEqual([[makeTool('recovered')]]);
+    });
+
+    it('keeps an authentication suspension in force after the cap', async () => {
+      const { conn, listTools } = await pauseAtRetryCap();
+      const denial = new ScheduledMCPBearerError('consent_revoked', 'Files');
+      listTools.mockRejectedValue(denial);
+      await expect(conn.fetchToolsSnapshot()).rejects.toBe(denial);
+      const requests = listTools.mock.calls.length;
+
+      await expect(conn.refreshToolList()).rejects.toBe(denial);
+
+      expect(listTools).toHaveBeenCalledTimes(requests);
+    });
   });
 });
 

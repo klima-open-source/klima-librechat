@@ -19,6 +19,7 @@ import { IConversation } from '~/types';
 
 const convoSchema: Schema<IConversation> = new Schema(
   {
+    generationWriteEpoch: { type: Number, select: false },
     conversationId: {
       type: String,
       required: true,
@@ -30,6 +31,35 @@ const convoSchema: Schema<IConversation> = new Schema(
       default: 'New Chat',
       meiliIndex: true,
     },
+    titleSetByUser: { type: Boolean },
+    titleRevision: { type: Number },
+    playgroundSequence: { type: Number, select: false },
+    playgroundPublication: {
+      type: new Schema(
+        { operation: String, owner: String, until: Date, published: Boolean },
+        { _id: false },
+      ),
+      select: false,
+    },
+    playgroundReceipt: {
+      type: new Schema(
+        {
+          requestId: String,
+          digest: String,
+          messageId: String,
+          target: String,
+          action: String,
+          base: { type: String, default: null },
+        },
+        { _id: false },
+      ),
+      select: false,
+    },
+    fixedScheduleHold: { type: String, select: false },
+    fixedScheduleClaim: { type: String, select: false },
+    messageHistoryRevision: { type: String },
+    sessionStarted: { type: Boolean, select: false },
+    messageDeletionInProgress: { type: String, select: false },
     user: {
       type: String,
       index: true,
@@ -42,6 +72,56 @@ const convoSchema: Schema<IConversation> = new Schema(
     },
     ...conversationPreset,
     codeEnvironmentRevision: { type: Number, select: false },
+    codeApprovalModeChangedAt: { type: Date, select: false },
+    codeRestoreGrant: {
+      type: new Schema({ token: String, fingerprint: String }, { _id: false }),
+      select: false,
+    },
+    codeRunGrant: {
+      type: new Schema({ token: String, fingerprint: String }, { _id: false }),
+      select: false,
+    },
+    codeRestoreCommit: { type: String, select: false },
+    codeRestoredLane: {
+      type: new Schema(
+        {
+          environmentId: String,
+          controlPlane: String,
+          worker: String,
+          pairing: String,
+          checkout: String,
+          incarnation: String,
+        },
+        { _id: false },
+      ),
+      select: false,
+    },
+    /** Exact tool names the owner chose to auto-approve for this conversation.
+     *  Server-written only, through `addConvoToolApprovalAllows`. */
+    toolApprovalAllows: { type: [String], default: undefined },
+    /** Branch and head of the code lane, as the worker last reported them. Server-written only,
+     *  through `setConvoLaneGit`, and excluded from ordinary conversation reads. */
+    laneGit: {
+      type: {
+        branch: { type: String, default: null },
+        head: { type: String, default: null },
+        repo: { type: String, default: undefined },
+        /** Pull request number a command's output linked to on this branch and repository. */
+        pullRequest: { type: Number, default: undefined },
+        /** Sequence number reserved when the command settled; fences out an older report. */
+        seq: { type: Number, default: undefined },
+      },
+      _id: false,
+      default: undefined,
+      select: false,
+    },
+    /** Counter that issues `laneGit.seq`, shared by every replica. Server-written only, through
+     *  `reserveConvoLaneGitSeq`, and excluded from ordinary conversation reads. */
+    laneGitSeq: { type: Number, default: undefined, select: false },
+    /** Counts the owner's moves and detaches of the conversation's workspace. A lane report
+     *  carries the value read when its tool was created and applies only while it still matches,
+     *  so moving away and back cannot revive an older report. Server-written only. */
+    codeAttachmentEpoch: { type: Number, default: undefined, select: false },
     agent_id: {
       type: String,
     },
@@ -369,6 +449,13 @@ const convoSchema: Schema<IConversation> = new Schema(
     files: {
       type: [String],
     },
+    excludedFiles: {
+      type: [String],
+      default: undefined,
+    },
+    retentionDeadline: { type: Date, select: false },
+    retentionTags: { type: [String], select: false, default: undefined },
+    retentionAligned: { type: Boolean, select: false },
     expiredAt: {
       type: Date,
     },
@@ -384,6 +471,23 @@ const convoSchema: Schema<IConversation> = new Schema(
      * existed, and on every unarchived one, so readers fall back to `createdAt`.
      */
     archivedAt: {
+      type: Date,
+    },
+    lastResponseAt: {
+      type: Date,
+    },
+    /** Durable messageId of the assistant reply named by lastResponseAt. */
+    lastResponseMessageId: {
+      type: String,
+    },
+    /** True only for the synthetic unread marker; real replies clear this field. */
+    lastResponseIsManual: {
+      type: Boolean,
+    },
+    isMarkedUnread: {
+      type: Boolean,
+    },
+    lastSeenAt: {
       type: Date,
     },
   },
@@ -411,8 +515,34 @@ convoSchema.index({ user: 1, isArchived: 1, updatedAt: -1, _id: -1 });
 convoSchema.index({ user: 1, isArchived: 1, createdAt: -1, updatedAt: -1, _id: -1 });
 convoSchema.index({ user: 1, isArchived: 1, title: 1, updatedAt: 1, _id: 1 });
 
+/** The endpoint facet, on the default sort. Without `endpoint` in the key MongoDB has
+ * to fetch every document in the user's list order just to discard it, so a filter that
+ * matches few rows reads the whole list; with it the scan stays inside the index.
+ * Date-range facets need no index of their own: they are a bound on the sort key the
+ * indexes above already lead with. */
+convoSchema.index({ user: 1, isArchived: 1, endpoint: 1, updatedAt: -1, _id: -1 });
+
+convoSchema.index({ 'playgroundPublication.until': 1 }, { sparse: true });
+convoSchema.index(
+  { user: 1, 'playgroundReceipt.messageId': 1 },
+  { partialFilterExpression: { 'playgroundPublication.published': true } },
+);
+
+/** The bookmark filter pages one tag by `updatedAt`. Partial on rows that carry a tag, so the
+ *  untagged majority never writes to it; the list query names the same `tags.0` predicate. */
+convoSchema.index(
+  { user: 1, tags: 1, updatedAt: -1, _id: -1 },
+  { partialFilterExpression: { 'tags.0': { $exists: true } } },
+);
+
 /** The sidebar's pinned section filters on user + pinned and pages by `updatedAt`. */
 convoSchema.index({ user: 1, pinned: 1, updatedAt: -1, _id: -1 });
+
+/** The default chats list, and the away poll that reads its first page every thirty seconds
+ *  for the unseen indicators, filter on user alone and page by `updatedAt`. Neither of the
+ *  `updatedAt` indexes above can serve them: a compound index only provides the sort when the
+ *  keys before it are pinned by equality, and those two pin `chatProjectId` and `pinned`. */
+convoSchema.index({ user: 1, updatedAt: -1, _id: -1 });
 
 convoSchema.index({ user: 1, isTemporary: 1, expiredAt: 1 });
 /** Owner-scoped child-thread cascade lookup used when a parent is deleted. */
@@ -431,5 +561,8 @@ convoSchema.index(
 );
 // index for MeiliSearch sync operations
 convoSchema.index({ _meiliIndex: 1, isTemporary: 1, expiredAt: 1 });
+
+// Bounded candidate pages for owner-scoped session inspection.
+convoSchema.index({ user: 1, tenantId: 1, endpoint: 1, _id: -1 });
 
 export default convoSchema;

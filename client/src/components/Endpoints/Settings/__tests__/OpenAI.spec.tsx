@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { EModelEndpoint, ReasoningEffort, QueryKeys } from 'librechat-data-provider';
 import type { TSetOption } from 'librechat-data-provider';
@@ -81,6 +81,52 @@ describe.each([EModelEndpoint.openAI, EModelEndpoint.azureOpenAI])(
       },
     );
 
+    it('updates the routing switch from the unsaved web-search setting', () => {
+      const model = 'gpt-6-sol';
+      const queryClient = new QueryClient();
+      queryClient.setQueryData([QueryKeys.endpoints], {
+        [endpoint]: {
+          responsesApiRouting: {
+            [model]: {
+              default: false,
+              on: true,
+              off: false,
+              withWebSearch: { default: true, on: false, off: true },
+            },
+          },
+        },
+      });
+
+      function Draft() {
+        const [conversation, setConversation] = useState({ endpoint, model, web_search: false });
+        return (
+          <OpenAISettings
+            conversation={conversation as TModelSelectProps['conversation']}
+            setOption={(key) => (value) => setConversation((prev) => ({ ...prev, [key]: value }))}
+            models={[model]}
+          />
+        );
+      }
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ChatContext.Provider value={context}>
+            <Draft />
+          </ChatContext.Provider>
+        </QueryClientProvider>,
+      );
+      const responses = screen.getByRole('switch', { name: 'Use Responses API' });
+      const search = screen.getByRole('switch', { name: 'Web Search' });
+      expect(responses).not.toBeChecked();
+      expect(responses).toBeEnabled();
+      fireEvent.click(search);
+      expect(responses).toBeChecked();
+      expect(responses).toBeEnabled();
+      fireEvent.click(search);
+      expect(responses).not.toBeChecked();
+      expect(responses).toBeEnabled();
+    });
+
     it.each([false, true])(
       'displays an admin-forced route %s without replacing a saved opposite toggle',
       (effective) => {
@@ -137,3 +183,49 @@ describe.each([EModelEndpoint.openAI, EModelEndpoint.azureOpenAI])(
     });
   },
 );
+
+describe('OpenRouter custom endpoint effort list', () => {
+  const model = 'openai/gpt-6.1-sol';
+  const renderSettings = (capabilities?: Record<string, unknown>) => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData([QueryKeys.endpoints], {
+      OpenRouter: {
+        type: EModelEndpoint.custom,
+        customParams: { defaultParamsEndpoint: 'openrouter' },
+      },
+    });
+    if (capabilities != null) {
+      queryClient.setQueryData([QueryKeys.reasoningCapabilities, 'OpenRouter'], {
+        capabilities,
+        expiresInMs: 3_600_000,
+      });
+    }
+    const conversation = {
+      endpoint: 'OpenRouter',
+      endpointType: EModelEndpoint.custom,
+      model,
+    } as TModelSelectProps['conversation'];
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ChatContext.Provider value={context}>
+          <OpenAISettings
+            conversation={conversation}
+            setOption={jest.fn(() => jest.fn()) as TSetOption}
+            models={[model]}
+          />
+        </ChatContext.Provider>
+      </QueryClientProvider>,
+    );
+    return screen.queryByRole('slider', { name: 'Reasoning Effort' });
+  };
+
+  it('offers only the efforts the selected model supports', () => {
+    const slider = renderSettings({ OpenRouter: { [model]: { efforts: ['low', 'high'] } } });
+
+    expect(slider).toHaveAttribute('aria-valuemax', '2');
+  });
+
+  it('hides the effort control while the capabilities are still loading', () => {
+    expect(renderSettings()).not.toBeInTheDocument();
+  });
+});

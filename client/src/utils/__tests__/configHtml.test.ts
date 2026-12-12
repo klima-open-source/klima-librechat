@@ -6,12 +6,11 @@ import {
   CONFIG_HTML_MEDIA_TAGS,
   createConfigHtmlSanitizer,
   createConfigHtmlTextSanitizer,
-  sanitizeConfigHtml,
 } from '../configHtml';
 
 describe('configHtml', () => {
   it('removes active attributes and unsupported elements', () => {
-    const sanitized = sanitizeConfigHtml(
+    const sanitized = createConfigHtmlSanitizer()(
       '<img src=x onerror="alert(1)"><a href="javascript:alert(1)" onclick="alert(1)"><strong>Learn</strong></a><script>alert(1)</script><svg onload="alert(1)"></svg>',
     );
 
@@ -69,5 +68,20 @@ describe('configHtml', () => {
         '<span onclick="alert(1)">Read<br><a href="javascript:alert(1)">A &amp; B</a></span><script>alert(1)</script><p>Next</p><div>Last</div>',
       ),
     ).toBe('Read A & B Next Last');
+  });
+
+  it('returns empty text when the sanitizer cannot parse the HTML', () => {
+    let sanitizeText: ((html?: string | null) => string) | undefined;
+    jest.isolateModules(() => {
+      jest.doMock('dompurify', () => ({
+        __esModule: true,
+        default: () => ({ sanitize: () => null }),
+      }));
+      const actual: typeof import('../configHtml') = jest.requireActual('../configHtml');
+      sanitizeText = actual.createConfigHtmlTextSanitizer();
+    });
+    jest.dontMock('dompurify');
+
+    expect(sanitizeText?.('<p>Text</p>')).toBe('');
   });
 });

@@ -4,7 +4,6 @@ import {
   documentParserMimeTypes,
   hasActivePiiFields,
   hasActivePiiPatterns,
-  isAssistantsEndpoint,
   isPermissiveMimeConfig,
 } from 'librechat-data-provider';
 import type { FileConfig, FileFilterField, FiltersConfig } from 'librechat-data-provider';
@@ -229,14 +228,6 @@ export function hasActiveFileFieldPolicy(
   return true;
 }
 
-export function isFileFilterFieldEnabled(
-  filters: FiltersConfig | undefined,
-  field: FileFilterField,
-): boolean {
-  const pii = getFilePii(filters);
-  return pii != null && (pii.fields == null || pii.fields.includes(field));
-}
-
 export function getBlockedUninspectableFileField(
   filters: FiltersConfig | undefined,
   fields: readonly FileFilterField[],
@@ -251,27 +242,6 @@ export function getBlockedUninspectableFileField(
     }
   }
   return null;
-}
-
-function isAgentContextUpload(input: {
-  readonly endpoint?: string;
-  readonly toolResource?: string;
-}): boolean {
-  return !isAssistantsEndpoint(input.endpoint) && input.toolResource === EToolResources.context;
-}
-
-/** Whether a context upload has a downstream STT step that can inspect its transcript. */
-export function canInspectUploadTranscriptAfterProcessing(input: {
-  readonly endpoint?: string;
-  readonly toolResource?: string;
-  readonly mimeType?: string;
-  readonly sttSupported: boolean;
-}): boolean {
-  return (
-    getTranscriptApplicability(input.mimeType) === true &&
-    input.sttSupported &&
-    isAgentContextUpload(input)
-  );
 }
 
 /** Resolves upload-time transcript fail-close after accounting for downstream STT. */
@@ -289,7 +259,11 @@ export function getBlockedUploadTranscriptField(input: {
   if (transcriptApplicable === false) {
     return null;
   }
-  if (transcriptApplicable === true && input.sttSupported && isAgentContextUpload(input)) {
+  if (
+    transcriptApplicable === true &&
+    input.sttSupported &&
+    input.toolResource === EToolResources.context
+  ) {
     return null;
   }
   return getBlockedUninspectableFileField(input.filters, ['transcript']);
@@ -320,7 +294,7 @@ interface UploadExtractedTextPlanInput {
 export function getUploadExtractedTextPlan(
   input: UploadExtractedTextPlanInput,
 ): UploadExtractedTextPlan | null {
-  if (!isAgentContextUpload(input)) {
+  if (input.toolResource !== EToolResources.context) {
     return null;
   }
   const checkType = input.fileConfig.checkType;

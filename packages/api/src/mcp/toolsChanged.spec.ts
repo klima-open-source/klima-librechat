@@ -8,10 +8,10 @@ import {
   getMCPToolsChangedGeneration,
   renewMCPToolsChangedGeneration,
   reserveMCPToolsChangedRevision,
-  hasMCPToolsChangedHandler,
   cancelMCPToolsChanged,
   notifyMCPToolsChanged,
   getMCPAppToolsPublicationGeneration,
+  getMCPToolCatalogGeneration,
 } from './toolsChanged';
 
 const createEvent = (name = 'one'): MCPToolsChangedEvent => ({
@@ -27,14 +27,6 @@ describe('MCP tools-changed dispatch', () => {
     setMCPToolsChangedGenerationRenewalHandler(null);
     setMCPToolsChangedRevisionHandler(null);
     jest.useRealTimers();
-  });
-
-  it('reports whether a handler is registered', () => {
-    expect(hasMCPToolsChangedHandler()).toBe(false);
-    setMCPToolsChangedHandler(jest.fn());
-    expect(hasMCPToolsChangedHandler()).toBe(true);
-    setMCPToolsChangedHandler(null);
-    expect(hasMCPToolsChangedHandler()).toBe(false);
   });
 
   it('derives stable app publication generations from connection-relevant config', () => {
@@ -201,8 +193,30 @@ describe('MCP tools-changed dispatch', () => {
     expect(revisionHandler).toHaveBeenCalledTimes(1);
     expect(revisionHandler).toHaveBeenCalledWith({
       serverName: 'dynamic',
-      configGeneration: getMCPAppToolsPublicationGeneration(serverConfig),
+      configGeneration: getMCPToolCatalogGeneration(serverConfig),
     });
+  });
+
+  it('changes publication generation when toolFilter is added or updated', () => {
+    const unfiltered: ParsedServerConfig = {
+      type: 'streamable-http',
+      url: 'https://mcp.example.com/mcp',
+    };
+    const filtered: ParsedServerConfig = {
+      ...unfiltered,
+      toolFilter: { include: ['search'] },
+    };
+    const updatedFilter: ParsedServerConfig = {
+      ...unfiltered,
+      toolFilter: { include: ['search'], exclude: ['delete'] },
+    };
+
+    expect(getMCPAppToolsPublicationGeneration(unfiltered)).not.toBe(
+      getMCPAppToolsPublicationGeneration(filtered),
+    );
+    expect(getMCPAppToolsPublicationGeneration(filtered)).not.toBe(
+      getMCPAppToolsPublicationGeneration(updatedFilter),
+    );
   });
 
   it('passes a complete server snapshot and user scope to the handler', async () => {

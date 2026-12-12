@@ -3,15 +3,19 @@ import { Agent, fetch as undiciFetch } from 'undici';
 import { KnownEndpoints, EModelEndpoint, ReasoningParameterFormat } from 'librechat-data-provider';
 import type { Dispatcher } from 'undici';
 import type * as t from '~/types';
-import { getGoogleConfig, stripGeminiFlashBlockedParams } from '~/endpoints/google/llm';
+import {
+  getGoogleConfig,
+  capGoogleMaxOutputTokens,
+  stripGeminiFlashBlockedParams,
+} from '~/endpoints/google/llm';
+import { getOpenAILLMConfig, extractDefaultParams, removeReasoningPayload } from './llm';
 import { getLLMConfig as getAnthropicLLMConfig } from '~/endpoints/anthropic/llm';
 import { createSSRFSafeAgents, createSSRFSafeUndiciConnect } from '~/auth';
 import { getDirectDispatcher, getProxyDispatcher } from '~/utils/proxy';
-import { getOpenAILLMConfig, extractDefaultParams } from './llm';
+import { mergeHeaders, setLiteralHeader } from '~/utils/headers';
 import { constructAzureResponsesURL } from '~/utils/azure';
 import { transformToOpenAIConfig } from './transform';
 import { createFetch } from '~/utils/generators';
-import { mergeHeaders } from '~/utils/headers';
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type FetchOptions = RequestInit & { dispatcher?: Dispatcher };
@@ -103,6 +107,7 @@ export function getOpenAIConfig(
     directEndpoint,
     streaming = true,
     modelOptions = {},
+    inferenceParameters,
     reverseProxyUrl: baseURL,
   } = options;
   const shouldProtectUserBaseURL = options.baseURLIsUserProvided === true && !!baseURL;
@@ -135,6 +140,7 @@ export function getOpenAIConfig(
   if (isAnthropic) {
     const anthropicResult = getAnthropicLLMConfig(apiKey, {
       modelOptions,
+      inferenceParameters,
       proxy: options.proxy,
       reverseProxyUrl: baseURL,
       addParams,
@@ -176,17 +182,30 @@ export function getOpenAIConfig(
      * them from the forwarded `addParams` too so the model does not receive
      * params it rejects. `defaultParams` is applied inside `getGoogleConfig`
      * (and only read here for tool detection), so it needs no sanitizing.
+     * The transform drops `thinkingConfig`, so a selected thinking level reaches
+     * the gateway as `reasoning_effort` instead.
      */
+    const resolvedModel = (googleResult.llmConfig as { model?: string }).model;
+    const strippedAddParams = stripGeminiFlashBlockedParams(addParams, resolvedModel);
+    const googleAddParams =
+      strippedAddParams && typeof strippedAddParams.maxOutputTokens === 'number'
+        ? {
+            ...strippedAddParams,
+            maxOutputTokens: capGoogleMaxOutputTokens(
+              strippedAddParams.maxOutputTokens,
+              resolvedModel ?? '',
+            ),
+          }
+        : strippedAddParams;
     const transformed = transformToOpenAIConfig({
-      addParams: stripGeminiFlashBlockedParams(
-        addParams,
-        (googleResult.llmConfig as { model?: string }).model,
-      ),
+      addParams: googleAddParams,
       dropParams,
       defaultParams,
+      inferenceParameters,
       tools: googleResult.tools,
       llmConfig: googleResult.llmConfig,
       fromEndpoint: EModelEndpoint.google,
+      reasoningEffort: googleResult.reasoningEffort,
     });
     llmConfig = transformed.llmConfig;
     tools = transformed.tools;
@@ -196,12 +215,19 @@ export function getOpenAIConfig(
       apiKey,
       baseURL,
       endpoint,
+      directEndpoint,
       streaming,
       addParams,
       dropParams,
       defaultParams,
+      inferenceParameters,
       modelOptions,
       useOpenRouter,
+      promptCacheKeyEnabled: options.promptCacheKeyEnabled,
+      promptCacheScope: options.promptCacheScope,
+      promptCacheRetention: options.promptCacheRetention,
+      requestIdentity: options.requestIdentity,
+      reasoningEfforts: options.reasoningEfforts,
       reasoningFormat: getReasoningFormat({
         customFormat: options.customParams?.reasoningFormat,
         isVercel: Boolean(isVercel),
@@ -210,6 +236,13 @@ export function getOpenAIConfig(
     llmConfig = openaiResult.llmConfig;
     azure = openaiResult.azure;
     tools = openaiResult.tools;
+  }
+
+  if (options.customParams?.reasoningFormat === ReasoningParameterFormat.disabled) {
+    removeReasoningPayload(llmConfig as Record<string, unknown>);
+    if (llmConfig.modelKwargs) {
+      removeReasoningPayload(llmConfig.modelKwargs);
+    }
   }
 
   /**
@@ -226,11 +259,12 @@ export function getOpenAIConfig(
   }
 
   const configOptions: t.OpenAIConfiguration = {};
+  let defaultHeaders: Record<string, string> | undefined;
   if (baseURL) {
     configOptions.baseURL = baseURL;
   }
   if (useOpenRouter || isVercel) {
-    configOptions.defaultHeaders = Object.assign(
+    defaultHeaders = Object.assign(
       {
         'HTTP-Referer': 'https://librechat.ai',
         'X-Title': 'LibreChat',
@@ -240,7 +274,10 @@ export function getOpenAIConfig(
       headers,
     );
   } else if (headers) {
-    configOptions.defaultHeaders = headers;
+    defaultHeaders = headers;
+  }
+  if (defaultHeaders) {
+    configOptions.defaultHeaders = defaultHeaders;
   }
 
   if (defaultQuery) {
@@ -283,10 +320,9 @@ export function getOpenAIConfig(
       responsesURL.hash = '';
       configOptions.baseURL = responsesURL.toString();
 
-      configOptions.defaultHeaders = {
-        ...configOptions.defaultHeaders,
-        'api-key': apiKey,
-      };
+      const headers: Record<string, string> = { ...defaultHeaders };
+      setLiteralHeader(headers, 'api-key', apiKey);
+      configOptions.defaultHeaders = headers;
       configOptions.defaultQuery = {
         ...urlQuery,
         ...configOptions.defaultQuery,

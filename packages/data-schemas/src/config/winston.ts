@@ -3,12 +3,14 @@ import 'winston-daily-rotate-file';
 import {
   redactFormat,
   redactMessage,
+  redactLogString,
   debugTraverse,
   jsonTruncateFormat,
   stripHeavyErrorFields,
 } from './parsers';
 import { appendLogContext, attachRequestContext } from './requestLogContext';
 import { getLogDirectory, logLevels, resolveConsoleLevel } from './utils';
+import { DETACHED_LOG, projectLog } from './protectedLogs';
 
 const { NODE_ENV, DEBUG_LOGGING, CONSOLE_JSON, DEBUG_CONSOLE, LOG_TO_FILE } = process.env;
 
@@ -20,7 +22,14 @@ const useDebugLogging = typeof DEBUG_LOGGING === 'string' && DEBUG_LOGGING.toLow
 
 const useFileLogging = typeof LOG_TO_FILE !== 'string' || LOG_TO_FILE.toLowerCase() !== 'false';
 
-const requestContextFormat = winston.format(attachRequestContext);
+const requestContextFormat = winston.format((info) => {
+  if (Object.getOwnPropertyDescriptor(info, DETACHED_LOG)?.value === true) return info;
+  const withContext = attachRequestContext(info);
+  if (typeof withContext.request_path === 'string') {
+    withContext.request_path = redactLogString(withContext.request_path);
+  }
+  return withContext;
+});
 
 winston.addColors({
   info: 'green',
@@ -125,8 +134,32 @@ if (useDebugConsole) {
 // Create logger
 const logger: winston.Logger = winston.createLogger({
   level: level(),
+  // Transports sanitize and serialize. Winston otherwise JSON-serializes raw
+  // errors here, walking the shared HTTP agent graph before those guards run.
+  format: winston.format((info) => info)(),
   levels: logLevels,
   transports,
 });
+
+// Check at submission, before Winston can queue a raw record and drain it under another request.
+const write = logger.write.bind(logger);
+type WriteCallback = (error?: Error | null) => void;
+logger.write = (
+  record: object,
+  encoding?: BufferEncoding | WriteCallback,
+  callback?: WriteCallback,
+) => {
+  const projected = projectLog(record);
+  if (projected != null) {
+    return typeof encoding === 'string'
+      ? write(projected, encoding, callback)
+      : write(projected, encoding);
+  }
+  const done = typeof encoding === 'function' ? encoding : callback;
+  if (done != null) {
+    queueMicrotask(() => done(null));
+  }
+  return true;
+};
 
 export default logger;

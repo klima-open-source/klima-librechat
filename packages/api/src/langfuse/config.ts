@@ -1,3 +1,4 @@
+import { logger } from '@librechat/data-schemas';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { RunConfig } from '@librechat/agents';
 import type { LangfuseTraceContext, LangfuseTraceUser } from './identity';
@@ -5,7 +6,9 @@ import {
   hasLangfuseEnvCredentials,
   isLangfuseCentralMediaUploadDisabled,
   isLangfuseFanoutEnabled,
+  isLangfusePrivacyMaskingSupported,
   isLangfuseTenantExportEnabled,
+  isLangfuseTraceAllowed,
   isLangfuseTraceSampled,
   isLangfuseTracingEnabled,
   usesLangfuseMultiTenantRouting,
@@ -13,6 +16,7 @@ import {
 import { normalizeBoolean, resolveLangfuseHeaders, resolveTenantCredentials } from './utils';
 import { buildLangfuseTraceMetadata, resolveLangfuseTraceUserId } from './identity';
 import { resolveLangfuseTenantDestination } from './tenantDestinations';
+import { protectsChatTelemetry } from '~/protection/telemetry';
 import { scopeHeadersToDestination } from './destinations';
 import { normalizeString } from '~/utils/text';
 import { traceIdForMessage } from './trace';
@@ -89,6 +93,34 @@ function applyCentralEnvConfig(langfuse: LangfuseRunConfigWithTraceAttributes): 
       normalizeString(process.env.LANGFUSE_BASEURL) ??
       DEFAULT_BASE_URL;
   }
+}
+
+/** Active only for `metricsOnly`; `full` and absent both keep current behavior. */
+function resolveActivePrivacy(
+  privacy?: NonNullable<AppConfig['langfuse']>['privacy'],
+): LangfuseRunConfig['privacy'] {
+  if (privacy?.mode !== 'metricsOnly') {
+    return undefined;
+  }
+  const redactionText = normalizeString(privacy.redactionText);
+  return redactionText != null ? { mode: 'metricsOnly', redactionText } : { mode: 'metricsOnly' };
+}
+
+let privacySupportWarningLogged = false;
+
+/**
+ * A privacy mode the runtime cannot enforce must not degrade into a full
+ * export: the run's trace export is disabled instead, and the operator hears
+ * about it once per process rather than once per run.
+ */
+function failClosedForUnsupportedPrivacy(langfuse: LangfuseRunConfigWithTraceAttributes): void {
+  if (!privacySupportWarningLogged) {
+    privacySupportWarningLogged = true;
+    logger.warn(
+      'langfuse.privacy.mode "metricsOnly" requires an @librechat/agents release that exports LANGFUSE_PRIVACY_ENFORCEMENT_SUPPORTED; disabling Langfuse trace export until the runtime is upgraded',
+    );
+  }
+  langfuse.enabled = false;
 }
 
 /**
@@ -250,6 +282,7 @@ export function buildLangfuseConfig({
   runId,
   tenantId,
   centralTraceExportEnabled = true,
+  isTemporary,
   user,
   traceContext,
 }: {
@@ -262,26 +295,41 @@ export function buildLangfuseConfig({
    * to drop the central pipeline while preserving tenant fanout when available.
    */
   centralTraceExportEnabled?: boolean;
+  /** Disables every destination unless `langfuse.trace.temporaryChats` opts in. */
+  isTemporary?: boolean;
   /** The requesting user, read only for the fields `langfuse.trace` allowlists. */
   user?: LangfuseTraceUser;
   /** Request values `langfuse.trace.conversationMetadataFields` may export. */
   traceContext?: LangfuseTraceContext;
 } = {}): LangfuseRunConfig {
+  if (protectsChatTelemetry(appConfig) && !isLangfuseTraceAllowed(appConfig, isTemporary)) {
+    return { deterministicTraceId: true, enabled: false };
+  }
   const normalizedTenantId = normalizeString(tenantId);
   const config = appConfig?.langfuse;
+  const privacy = resolveActivePrivacy(config?.privacy);
 
   const langfuse: LangfuseRunConfigWithTraceAttributes = {
     deterministicTraceId: true,
   };
-  const traceUserId = resolveLangfuseTraceUserId(config?.trace, user);
+  if (privacy != null) {
+    langfuse.privacy = privacy;
+  }
+  // metricsOnly suppresses app-derived trace data outright: allowlisted user
+  // and request fields, the userId override, and tenant tags are skipped at
+  // the source, so the trace keeps only the internal user id.
+  const traceUserId = privacy == null ? resolveLangfuseTraceUserId(config?.trace, user) : undefined;
   if (traceUserId != null) {
     langfuse.userId = traceUserId;
   }
-  const metadata = mergeTraceMetadata(
-    buildLangfuseTraceMetadata({ trace: config?.trace, user, context: traceContext }),
-    normalizedTenantId,
-  );
-  const tags = mergeTags(undefined, normalizedTenantId);
+  const metadata =
+    privacy == null
+      ? mergeTraceMetadata(
+          buildLangfuseTraceMetadata({ trace: config?.trace, user, context: traceContext }),
+          normalizedTenantId,
+        )
+      : undefined;
+  const tags = mergeTags(undefined, privacy == null ? normalizedTenantId : undefined);
   if (metadata) {
     langfuse.metadata = metadata;
   }
@@ -291,9 +339,15 @@ export function buildLangfuseConfig({
 
   if (
     !isLangfuseTracingEnabled() ||
+    !isLangfuseTraceAllowed(appConfig, isTemporary) ||
     (runId != null && !isLangfuseTraceSampled(traceIdForMessage(runId)))
   ) {
     langfuse.enabled = false;
+    return langfuse;
+  }
+
+  if (privacy != null && !isLangfusePrivacyMaskingSupported()) {
+    failClosedForUnsupportedPrivacy(langfuse);
     return langfuse;
   }
 

@@ -6,10 +6,19 @@ on:
       - 'e2e/client-build.test.mjs'
       - 'client/**'
       - 'packages/client/**'
+      - 'packages/chat/**'
       - 'packages/data-provider/**'
+      - 'scripts/typecheck.mts'
       - 'package.json'
       - 'package-lock.json'
+      - '.bun-version'
       - '.github/workflows/frontend-review.yml'
+      - '.github/actions/package-builds/**'
+      # The guard spec list, its reader and their test, then every path a frontend guard spec
+      # reads outside the trees above; guard-specs.test.mjs fails when one is missing here.
+      - '.github/guard-specs.json'
+      - '.github/scripts/guard-specs*.mjs'
+      - 'eslint-suppressions.json'
       - '!**.md'
   # Post-merge safety net and full-run baseline for gated selection (same rationale as
   # backend-review.yml stage 1): every dev merge touching frontend paths runs the full suite.
@@ -20,10 +29,25 @@ on:
       - 'e2e/client-build.test.mjs'
       - 'client/**'
       - 'packages/client/**'
+      - 'packages/chat/**'
       - 'packages/data-provider/**'
+      - 'scripts/typecheck.mts'
       - 'package.json'
       - 'package-lock.json'
+      - '.bun-version'
       - '.github/workflows/frontend-review.yml'
+      - '.github/actions/package-builds/**'
+      # The guard spec list, its reader and their test, then every path a frontend guard spec
+      # reads outside the trees above; guard-specs.test.mjs fails when one is missing here.
+      - '.github/guard-specs.json'
+      - '.github/scripts/guard-specs*.mjs'
+      - 'eslint-suppressions.json'
+  # The merge queue tests the commit about to land on dev. It has no path filter and no
+  # selection: every job below runs in full.
+  merge_group:
+    types: [checks_requested]
+  # Promotion requires full CI at the exact dev SHA, including path-filtered commits.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -50,13 +74,54 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
           cache: npm
-      - run: npm ci
+      # The full workspace tree, under the E2E workflows' exact key and path
+      # list. This job also runs on dev pushes, so it seeds the dev-scoped
+      # entry that every pull request against dev can restore.
+      - name: Restore node_modules cache
+        id: cache-node-modules
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            node_modules
+            client/node_modules
+            packages/client/node_modules
+            packages/chat/node_modules
+            packages/data-provider/node_modules
+            packages/data-schemas/node_modules
+            packages/api/node_modules
+            packages/channel-gateway/node_modules
+            api/node_modules
+          key: node-modules-e2e-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
+      - name: Install dependencies
+        id: install-dependencies
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+      - name: Save node_modules cache
+        if: steps.install-dependencies.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            node_modules
+            client/node_modules
+            packages/client/node_modules
+            packages/chat/node_modules
+            packages/data-provider/node_modules
+            packages/data-schemas/node_modules
+            packages/api/node_modules
+            packages/channel-gateway/node_modules
+            api/node_modules
+          key: ${{ steps.cache-node-modules.outputs.cache-primary-key }}
       - run: google-chrome --version
       - run: npm run test:client-build
         env:
           PLAYWRIGHT_CHANNEL: chrome
+      # Here because this job has node_modules, always runs and gates no other job.
+      - name: Test guard spec selection
+        if: ${{ !cancelled() }}
+        run: node --test .github/scripts/guard-specs.test.mjs
 
   # Stage 1.5 of codegraph gating (stage 1 = backend jest, #15132; stage 2 = matrix lanes,
   # #15136). Same mechanism, same record: across 604 finalized shadow receipts the frontend
@@ -65,6 +130,9 @@ jobs:
   # every dev push, and on any doubt. A workspace skips ONLY on an explicit NONE. Kill switch:
   # repo variable CODEGRAPH_GATING=off. Neither frontend workspace defines
   # testPathIgnorePatterns, so --runTestsByPath needs no exclude mirroring here.
+  #
+  # The graph follows imports, so a spec that reads source with fs is invisible to it. Those
+  # guard specs are listed in .github/guard-specs.json and run with every narrowed decision.
   codegraph_select:
     name: Codegraph select
     runs-on: ubuntu-latest
@@ -80,6 +148,14 @@ jobs:
       clientpkg_run: ${{ steps.sel.outputs.clientpkg_run }}
       clientpkg_files: ${{ steps.sel.outputs.clientpkg_files }}
     steps:
+      # The commit under test, for the guard spec list, its reader and the reader's check that
+      # a selection is not stale. Best effort: without it the select step runs every narrowed
+      # workspace FULL, so a failed checkout never fails this job.
+      - uses: actions/checkout@v5
+        continue-on-error: true
+        with:
+          persist-credentials: false
+
       - name: Select tests, fail open on any doubt
         id: sel
         env:
@@ -135,6 +211,23 @@ jobs:
                 if [ "$spaced" != "0" ]; then mode="FULL"; files=""; fi
               fi
             fi
+            # Guard specs read source with fs, so no import edge selects them. A narrowed run
+            # carries its workspace's guards, and a skip becomes a guards-only run when the
+            # change touches what they read (.github/guard-specs.json; the rules are in
+            # .github/scripts/guard-specs.mjs). A list that cannot be read runs FULL. A selection
+            # with no file left in this checkout gets no guards: the test job runs FULL on a
+            # stale selection, and guards that exist would turn that into a guards-only run.
+            guard_note=""
+            if [ "$mode" = "FILES" ] || [ "$mode" = "NONE" ]; then
+              guarded=$(SELECTED="$files" node .github/scripts/guard-specs.mjs "$mode" "$ws" files.json ""); grc=$?
+              if [ "$grc" -ne 0 ]; then
+                mode="FULL"; files=""
+                note "| $ws | guard specs unreadable (exit $grc); running FULL |"
+              elif [ -n "$guarded" ]; then
+                if [ "$mode" = "NONE" ]; then guard_note=", guard specs only"; fi
+                mode="FILES"; files="$guarded"
+              fi
+            fi
             if [ "$mode" = "NONE" ]; then
               echo "${key}_run=false" >> "$GITHUB_OUTPUT"
               note "| $ws | skip (no reachable tests) |"
@@ -142,7 +235,7 @@ jobs:
               n=$(echo "$files" | wc -w | tr -d ' ')
               echo "${key}_run=true" >> "$GITHUB_OUTPUT"
               echo "${key}_files=$files" >> "$GITHUB_OUTPUT"
-              note "| $ws | $n selected files |"
+              note "| $ws | $n selected files$guard_note |"
             else
               echo "${key}_run=true" >> "$GITHUB_OUTPUT"
               note "| $ws | FULL |"
@@ -157,6 +250,10 @@ jobs:
           note "kill switch: repo variable \`CODEGRAPH_GATING=off\`; full runs remain on PR open and on every dev push"
           exit 0
 
+  # No job waits for this one. Each job below restores or builds the packages it reads
+  # (.github/actions/package-builds), so it takes a runner as soon as the run starts instead of
+  # queueing a second time behind a build job. This one fills the build caches and stays because
+  # main promotion requires a green "Build packages" job at the dev commit.
   build:
     name: Build packages
     runs-on: ubuntu-latest
@@ -164,10 +261,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Use Node.js 24.16.0
+      - name: Use Node.js 24.24.0
         uses: actions/setup-node@v5
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
 
       - name: Restore node_modules cache
         id: cache-node-modules
@@ -177,61 +274,30 @@ jobs:
             node_modules
             client/node_modules
             packages/client/node_modules
+            packages/chat/node_modules
             packages/data-provider/node_modules
-          key: node-modules-frontend-${{ runner.os }}-24.16.0-${{ hashFiles('package-lock.json') }}
+          key: node-modules-frontend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
-      - name: Restore data-provider build cache
-        id: cache-data-provider
-        uses: actions/cache@v5
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
         with:
-          path: packages/data-provider/dist
-          key: build-data-provider-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json', 'packages/data-provider/src/**', 'packages/data-provider/tsconfig*.json', 'packages/data-provider/tsdown.config.mjs', 'packages/data-provider/package.json') }}
-
-      - name: Build data-provider
-        if: steps.cache-data-provider.outputs.cache-hit != 'true'
-        run: npm run build:data-provider
-
-      - name: Restore client-package build cache
-        id: cache-client-package
-        uses: actions/cache@v5
-        with:
-          path: packages/client/dist
-          key: build-client-package-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json', 'packages/client/src/**', 'packages/client/tsconfig*.json', 'packages/client/tsdown.config.mjs', 'packages/client/package.json', 'packages/data-provider/src/**', 'packages/data-provider/tsconfig*.json', 'packages/data-provider/tsdown.config.mjs', 'packages/data-provider/package.json') }}
-
-      - name: Build client-package
-        if: steps.cache-client-package.outputs.cache-hit != 'true'
-        run: npm run build:client-package
-
-      - name: Upload data-provider build
-        uses: actions/upload-artifact@v6
-        with:
-          name: build-data-provider
-          path: packages/data-provider/dist
-          retention-days: 2
-
-      - name: Upload client-package build
-        uses: actions/upload-artifact@v6
-        with:
-          name: build-client-package
-          path: packages/client/dist
-          retention-days: 2
+          packages: data-provider client-package chat
 
   typecheck:
     name: TypeScript type checks (client)
-    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
-      - name: Use Node.js 24.16.0
+      - name: Use Node.js 24.24.0
         uses: actions/setup-node@v5
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
 
       - name: Restore node_modules cache
         id: cache-node-modules
@@ -241,44 +307,89 @@ jobs:
             node_modules
             client/node_modules
             packages/client/node_modules
+            packages/chat/node_modules
             packages/data-provider/node_modules
-          key: node-modules-frontend-${{ runner.os }}-24.16.0-${{ hashFiles('package-lock.json') }}
+          key: node-modules-frontend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
-      - name: Download data-provider build
-        uses: actions/download-artifact@v7
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
         with:
-          name: build-data-provider
-          path: packages/data-provider/dist
+          packages: data-provider client-package chat
 
-      - name: Download client-package build
-        uses: actions/download-artifact@v7
+      - name: Use pinned Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          name: build-client-package
-          path: packages/client/dist
+          bun-version-file: .bun-version
 
       - name: Type check client
         run: npm run typecheck
         working-directory: client
 
+  test-packages-chat:
+    name: 'Tests: @librechat/chat'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Use Node.js 24.24.0
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24.24.0'
+
+      - name: Restore node_modules cache
+        id: cache-node-modules
+        uses: actions/cache@v5
+        with:
+          path: |
+            node_modules
+            client/node_modules
+            packages/client/node_modules
+            packages/chat/node_modules
+            packages/data-provider/node_modules
+          key: node-modules-frontend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
+        with:
+          packages: data-provider client-package
+
+      - name: Use pinned Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Type check
+        run: npm run typecheck
+        working-directory: packages/chat
+
+      - name: Run unit tests
+        run: npm run test:ci
+        working-directory: packages/chat
+
   test-packages-client:
     name: 'Tests: @librechat/client'
-    needs: [build, codegraph_select]
+    needs: [codegraph_select]
     if: >-
-      !cancelled() && needs.build.result == 'success' &&
+      !cancelled() &&
       needs.codegraph_select.outputs.clientpkg_run != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
-      - name: Use Node.js 24.16.0
+      - name: Use Node.js 24.24.0
         uses: actions/setup-node@v5
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
 
       - name: Restore node_modules cache
         id: cache-node-modules
@@ -288,18 +399,18 @@ jobs:
             node_modules
             client/node_modules
             packages/client/node_modules
+            packages/chat/node_modules
             packages/data-provider/node_modules
-          key: node-modules-frontend-${{ runner.os }}-24.16.0-${{ hashFiles('package-lock.json') }}
+          key: node-modules-frontend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
-      - name: Download data-provider build
-        uses: actions/download-artifact@v7
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
         with:
-          name: build-data-provider
-          path: packages/data-provider/dist
+          packages: data-provider
 
       - name: Run unit tests
         env:
@@ -330,9 +441,11 @@ jobs:
           fi
         working-directory: packages/client
       # Per-test results keyed by head SHA (run.head_sha), for the codegraph test-evidence feed.
-      # Never part of the gate: it cannot fail the job, and a re-run overwrites its own artifact.
+      # Never part of the gate: it cannot fail the job or stall it into its timeout, and a re-run
+      # overwrites its own artifact.
       - name: Upload Jest results
         if: ${{ !cancelled() }}
+        timeout-minutes: 3
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
@@ -344,9 +457,9 @@ jobs:
 
   test-ubuntu:
     name: 'Tests: Ubuntu (shard ${{ matrix.shard }}/2)'
-    needs: [build, codegraph_select]
+    needs: [codegraph_select]
     if: >-
-      !cancelled() && needs.build.result == 'success' &&
+      !cancelled() &&
       needs.codegraph_select.outputs.client_run != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -357,10 +470,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Use Node.js 24.16.0
+      - name: Use Node.js 24.24.0
         uses: actions/setup-node@v5
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
 
       - name: Restore node_modules cache
         id: cache-node-modules
@@ -370,24 +483,18 @@ jobs:
             node_modules
             client/node_modules
             packages/client/node_modules
+            packages/chat/node_modules
             packages/data-provider/node_modules
-          key: node-modules-frontend-${{ runner.os }}-24.16.0-${{ hashFiles('package-lock.json') }}
+          key: node-modules-frontend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
-      - name: Download data-provider build
-        uses: actions/download-artifact@v7
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
         with:
-          name: build-data-provider
-          path: packages/data-provider/dist
-
-      - name: Download client-package build
-        uses: actions/download-artifact@v7
-        with:
-          name: build-client-package
-          path: packages/client/dist
+          packages: data-provider client-package chat
 
       - name: Run unit tests (shard ${{ matrix.shard }}/2)
         env:
@@ -403,19 +510,21 @@ jobs:
             KEEP="${KEEP# }"
             if [ -z "$KEEP" ]; then
               echo "no selected test file exists at HEAD (stale selection); running FULL"
-              npm run test:ci -- --shard=${{ matrix.shard }}/2 $JEST_JSON
+              npm run test:ci -- --coverage=false --shard=${{ matrix.shard }}/2 $JEST_JSON
             else
               echo "codegraph: $(echo $KEEP | wc -w) selected test files (safe mode)"
-              npm run test:ci -- --shard=${{ matrix.shard }}/2 --passWithNoTests --runTestsByPath $KEEP $JEST_JSON
+              npm run test:ci -- --coverage=false --shard=${{ matrix.shard }}/2 --passWithNoTests --runTestsByPath $KEEP $JEST_JSON
             fi
           else
-            npm run test:ci -- --shard=${{ matrix.shard }}/2 $JEST_JSON
+            npm run test:ci -- --coverage=false --shard=${{ matrix.shard }}/2 $JEST_JSON
           fi
         working-directory: client
       # Per-test results keyed by head SHA (run.head_sha), for the codegraph test-evidence feed.
-      # Never part of the gate: it cannot fail the job, and a re-run overwrites its own artifact.
+      # Never part of the gate: it cannot fail the job or stall it into its timeout, and a re-run
+      # overwrites its own artifact.
       - name: Upload Jest results
         if: ${{ !cancelled() }}
+        timeout-minutes: 3
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
@@ -427,16 +536,15 @@ jobs:
 
   build-verify:
     name: Vite build verification
-    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
-      - name: Use Node.js 24.16.0
+      - name: Use Node.js 24.24.0
         uses: actions/setup-node@v5
         with:
-          node-version: '24.16.0'
+          node-version: '24.24.0'
 
       - name: Restore node_modules cache
         id: cache-node-modules
@@ -446,24 +554,50 @@ jobs:
             node_modules
             client/node_modules
             packages/client/node_modules
+            packages/chat/node_modules
             packages/data-provider/node_modules
-          key: node-modules-frontend-${{ runner.os }}-24.16.0-${{ hashFiles('package-lock.json') }}
+          key: node-modules-frontend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
-      - name: Download data-provider build
-        uses: actions/download-artifact@v7
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
         with:
-          name: build-data-provider
-          path: packages/data-provider/dist
-
-      - name: Download client-package build
-        uses: actions/download-artifact@v7
-        with:
-          name: build-client-package
-          path: packages/client/dist
+          packages: data-provider client-package chat
 
       - name: Build client
         run: cd client && npm run build:ci
+
+  # dev's merge queue requires this job by name (see merge-gate.yml). It depends on every
+  # other job here, so a new job has to be added to `needs`; merge-gate.test.mjs fails
+  # until it is. A skip passes only where ALLOW_SKIPPED names it.
+  gate:
+    name: frontend
+    needs:
+      - client-build-regression
+      - codegraph_select
+      - build
+      - typecheck
+      - test-packages-chat
+      - test-packages-client
+      - test-ubuntu
+      - build-verify
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Verify every frontend job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          ALLOW_SKIPPED: >-
+            codegraph_select
+            ${{ needs.codegraph_select.outputs.clientpkg_run == 'false' && 'test-packages-client' || '' }}
+            ${{ needs.codegraph_select.outputs.client_run == 'false' && 'test-ubuntu' || '' }}
+        run: node .github/scripts/merge-gate.mjs verify

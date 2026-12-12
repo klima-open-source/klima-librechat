@@ -64,14 +64,13 @@ export function createConfigHtmlTextSanitizer() {
       ALLOW_ARIA_ATTR: false,
       RETURN_DOM_FRAGMENT: true,
     });
+    if (!fragment) {
+      return '';
+    }
     for (const element of fragment.querySelectorAll('br, p, div, ul, ol, li')) {
       element.before(' ');
       element.after(' ');
     }
     return (fragment.textContent ?? '').replace(/\s+/g, ' ').trim();
   };
-}
-
-export function sanitizeConfigHtml(html?: string | null, options?: ConfigHtmlSanitizerOptions) {
-  return createConfigHtmlSanitizer(options)(html);
 }

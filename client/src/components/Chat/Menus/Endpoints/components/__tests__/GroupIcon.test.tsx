@@ -1,5 +1,5 @@
-import { render, screen } from '@testing-library/react';
 import { EModelEndpoint } from 'librechat-data-provider';
+import { render, screen, fireEvent } from '@testing-library/react';
 import GroupIcon from '../GroupIcon';
 
 describe('GroupIcon', () => {
@@ -22,15 +22,15 @@ describe('GroupIcon', () => {
   it('resolves known endpoint asset aliases case-insensitively', () => {
     render(<GroupIcon iconURL="OpenRouter" groupName="OpenRouter" />);
 
-    const src = screen.getByRole('img', { name: 'OpenRouter' }).getAttribute('src');
-    expect(src).toBeTruthy();
-    expect(src).not.toBe('');
+    expect(screen.getByRole('img', { name: 'OpenRouter' })).toBeInTheDocument();
   });
 
-  it('resolves known endpoint asset aliases to shipped file paths', () => {
-    render(<GroupIcon iconURL="Helicone" groupName="Helicone" />);
+  it('resolves the Lemonade alias to its mark', () => {
+    render(<GroupIcon iconURL="Lemonade" groupName="Lemonade" />);
 
-    expect(screen.getByRole('img', { name: 'Helicone' })).toHaveAttribute('alt', 'Helicone');
+    const icon = screen.getByRole('img', { name: 'AMD Lemonade' });
+    expect(icon).not.toHaveAttribute('src');
+    expect(icon.querySelector('svg')).toHaveAttribute('fill', 'currentColor');
   });
 
   it('renders known endpoint aliases backed by components', () => {
@@ -45,6 +45,21 @@ describe('GroupIcon', () => {
     expect(screen.getByRole('img', { name: 'OpenRouter' })).toHaveAttribute(
       'src',
       '/assets/openrouter.png',
+    );
+  });
+
+  it('recovers when iconURL changes to a valid image after a prior failure', () => {
+    const { rerender } = render(
+      <GroupIcon iconURL="/assets/broken.png" groupName="Custom Group" />,
+    );
+
+    fireEvent.error(screen.getByRole('img', { name: 'Custom Group' }));
+    expect(screen.getByRole('img', { name: 'Custom' })).toBeInTheDocument();
+
+    rerender(<GroupIcon iconURL="/assets/recovered.png" groupName="Custom Group" />);
+    expect(screen.getByRole('img', { name: 'Custom Group' })).toHaveAttribute(
+      'src',
+      '/assets/recovered.png',
     );
   });
 });

@@ -5,6 +5,7 @@ const {
   extractStoredMessageContent,
   contentFilterBlockResponse,
   restoreTenantContextFromReq,
+  rejectNonStringUploadFields,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
 const { CacheKeys, hasActivePiiFields } = require('librechat-data-provider');
@@ -17,6 +18,7 @@ const upload = multer();
 router.post(
   '/manual',
   upload.none(),
+  rejectNonStringUploadFields,
   restoreTenantContextFromReq,
   (req, res, next) => {
     const filters = req.config?.filters;
@@ -53,7 +55,7 @@ router.post('/', async (req, res) => {
       logDebugMessage(req, 'stream audio already running');
       return res.status(401).json({ error: 'Audio stream already running' });
     }
-    audioRunsCache.set(req.body.runId, true);
+    await audioRunsCache.set(req.body.runId, true);
     await streamAudio(req, res);
     logDebugMessage(req, 'end stream audio');
     res.status(200).end();

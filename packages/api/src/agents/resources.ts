@@ -7,7 +7,6 @@ import {
   FileSources,
   getCodeEnvRefs,
   canToolResourceConsume,
-  hasToolResourceProvisioning,
 } from 'librechat-data-provider';
 import type {
   AgentToolResources,
@@ -17,9 +16,20 @@ import type {
   TFile,
 } from 'librechat-data-provider';
 import type { IMongoFile, AppConfig, IUser } from '@librechat/data-schemas';
-import type { FilterQuery, QueryOptions, ProjectionType } from 'mongoose';
+import type { QueryFilter, QueryOptions, ProjectionType } from 'mongoose';
+import type { CodeExecutionContext } from './execution';
+import type { CodeEnvScope } from '~/files/code/scope';
 import type { ServerRequest } from '~/types';
-
+import {
+  getCodeFileDestination,
+  selectCodeFileGenerations,
+  planCodeSnapshotMounts,
+} from '~/files/code/destinations';
+import { getCodeEnvScope, isCodeRefInScope } from '~/files/code/scope';
+import { isEditableImageFile } from '~/tools/toolkits/imageContext';
+import { getSnapshotReceipt } from '~/files/code/receipt';
+import { allowsFileResource } from '~/files/consumers';
+import { getSafeErrorMetadata } from '~/utils/errors';
 import { TOOL_RESOURCE_KEYS } from './orphans';
 
 /** Removes runtime-only file records before persisted Agent resources enter tool initialization. */
@@ -79,10 +89,37 @@ export type TCheckSessionsAlive = (params: {
   staleSafeWindowMs?: number;
   baseURL?: string;
   routeKey?: string;
+  executionProfile?: CodeExecutionContext['executionProfile'];
+  bridgeWorkerId?: string;
 }) => Promise<Set<string>>;
 
 /** Loads CODE_API_KEY for a user. Call once per request. */
 export type TLoadCodeApiKey = (userId: string) => Promise<string>;
+
+/**
+ * Records the agent's namespace on legacy embedded files already confirmed to have vectors
+ * there, and returns the ids it recorded.
+ */
+export type TAdoptLegacySearchEmbeddings = (params: {
+  files: Array<{ file_id: string; user: string; tenantId?: string }>;
+  agentId: string;
+}) => Promise<string[]>;
+
+/**
+ * Whether the vector store holds chunks of a file in an entity's namespace. Records from
+ * before namespaces were tracked say only that a file was embedded somewhere, so this is
+ * the evidence that decides whether embedding it again would store a second copy.
+ */
+export type THasEntityEmbeddings = (params: {
+  userId: string;
+  file_id: string;
+  entity_id: string;
+  query: string;
+  timeoutMs?: number;
+}) => Promise<boolean>;
+
+/** How long priming waits on a legacy File Search check before embedding the file anyway. */
+const DEFAULT_LEGACY_SEARCH_PROBE_TIMEOUT_MS = 5000;
 
 /** State computed during primeResources for lazy provisioning at tool invocation time */
 export type ProvisionState = {
@@ -90,6 +127,8 @@ export type ProvisionState = {
   codeEnvFiles: TFile[];
   /** Names from cleared refs on this state's active route; never reusable storage pointers. */
   codeEnvRecoveryNames?: Map<string, { name: string; isTargetScope: boolean }>;
+  /** Destination names advertised to the model before lazy code-file provisioning. */
+  codeEnvDestinations?: Map<string, string>;
   /** Files that need embedding into the vector DB for file_search */
   vectorDBFiles: TFile[];
   /** Set of file_ids confirmed alive in code env (from staleness check) */
@@ -99,6 +138,9 @@ export type ProvisionState = {
    *  another agent's setup file to this conversation, and provisioning it here would put
    *  it in a namespace this agent's other users can read. */
   agentScopedFileIds: Set<string>;
+  /** Files an attached workspace's attachment note already describes; the queued-file note
+   *  leaves them out rather than pointing at a second location. */
+  describedFileIds?: Set<string>;
 };
 
 /**
@@ -109,7 +151,7 @@ export type ProvisionState = {
  * @returns Promise resolving to array of files
  */
 export type TGetFiles = (
-  filter: FilterQuery<IMongoFile>,
+  filter: QueryFilter<IMongoFile>,
   _sortOptions: ProjectionType<IMongoFile> | null | undefined,
   selectFields: QueryOptions<IMongoFile> | null | undefined,
 ) => Promise<Array<TFile>>;
@@ -196,7 +238,8 @@ export const isAgentScopedFile = (file: Pick<TFile, 'context'>): boolean =>
  * setup file attached to a second agent is embedded under the first agent's entity, so
  * trusting the flag registers it for a namespace that holds none of its vectors and the
  * search returns nothing. Records embedded before namespaces were tracked carry no entity
- * list and are re-embedded once per namespace, which repairs the record as it goes.
+ * list and are re-embedded once per namespace, which repairs the record as it goes, unless
+ * the vector store confirms the vectors are already there (see isUnrecordedSearchFile).
  */
 const isEmbeddedForNamespace = (file: TFile, namespaceId?: string): boolean => {
   if (!isAgentScopedFile(file)) {
@@ -205,13 +248,22 @@ const isEmbeddedForNamespace = (file: TFile, namespaceId?: string): boolean => {
   return namespaceId != null && file.metadata?.embeddedEntities?.includes(namespaceId) === true;
 };
 
-/** The scope a code upload would be filed under this turn, mirroring what
- *  provisionToCodeEnv records: an agent's own resource file belongs to the agent, and
- *  everything else to the requesting user. */
-interface CodeEnvScope {
-  kind: 'agent' | 'user';
-  id?: string;
-}
+/**
+ * Whether an embedded File Search file of the active agent records no embedding for its
+ * namespace. Records from before namespaces were tracked can hold vectors there regardless:
+ * a file another agent embedded first lists only that agent, while this agent's own older
+ * vectors went unrecorded. Only the vector store can say; see THasEntityEmbeddings.
+ */
+const isUnrecordedSearchFile = (
+  file: TFile,
+  agentId: string,
+  membership?: ReadonlyMap<EToolResources, ReadonlySet<string>>,
+): boolean =>
+  isAgentScopedFile(file) &&
+  file.embedded === true &&
+  !isEmbeddedForNamespace(file, agentId) &&
+  file.file_id != null &&
+  membership?.get(EToolResources.file_search)?.has(file.file_id) === true;
 
 /**
  * Whether this file already has a sandbox reference for the route the agent will execute
@@ -223,11 +275,7 @@ interface CodeEnvScope {
  */
 const hasCodeRefForRoute = (file: TFile, routeKey: string, scope: CodeEnvScope): boolean =>
   getCodeEnvRefs(file.metadata).some(
-    ([key, ref]) =>
-      key === routeKey &&
-      (ref.kind !== 'agent' && ref.kind !== 'user'
-        ? true
-        : ref.kind === scope.kind && ref.id === scope.id),
+    ([key, ref]) => key === routeKey && isCodeRefInScope(ref, scope),
   );
 
 /** Mirrors the lazy provisioning writer: agent-scoped search files live in
@@ -275,6 +323,7 @@ const categorizeFileForToolResources = ({
   requestFileSet,
   processedResourceFiles,
   agentScoped = false,
+  codeFileIds,
   agentId,
   userId,
 }: {
@@ -284,12 +333,17 @@ const categorizeFileForToolResources = ({
   processedResourceFiles: Set<string>;
   /** Whether this file's vectors were embedded under the agent's entity_id. */
   agentScoped?: boolean;
+  codeFileIds: ReadonlySet<string>;
   /** The agent whose vector namespace this turn will search, when one is scoped. */
   agentId?: string;
   /** Owner of the unscoped namespace, which is where anything not agent-scoped lands. */
   userId?: string;
 }): void => {
-  if (file.metadata?.codeEnvRef || file.metadata?.codeEnvRefs) {
+  if (
+    file.context !== FileContext.execute_code_snapshot &&
+    codeFileIds.has(file.file_id) &&
+    (file.metadata?.codeEnvRef || file.metadata?.codeEnvRefs)
+  ) {
     addFileToResource({
       file,
       resourceType: EToolResources.execute_code,
@@ -391,6 +445,8 @@ const withDeferredCandidates = (
 const computeProvisionState = async ({
   req,
   attachments,
+  codeFileIds,
+  codeSnapshotMounts,
   resourcePrincipal,
   enabledToolResources,
   tool_resources,
@@ -400,16 +456,26 @@ const computeProvisionState = async ({
   agentId,
   codeRouteKey,
   codeBaseUrl,
+  codeExecutionProfile,
+  codeBridgeWorkerId,
   agentScopedFileIds,
   persistedResourceMembership,
+  adoptLegacySearchEmbeddings,
+  hasEntityEmbeddings,
+  legacySearchProbeTimeoutMs = DEFAULT_LEGACY_SEARCH_PROBE_TIMEOUT_MS,
   staleSafeWindowMs,
 }: {
   req?: ServerRequest;
   attachments: Array<TFile>;
+  codeFileIds: ReadonlySet<string>;
+  codeSnapshotMounts: ReadonlyMap<string, string>;
   agentId?: string;
   codeRouteKey?: string;
   /** Base URL of the deployment this turn runs on, used to probe its own refs. */
   codeBaseUrl?: string;
+  /** Wire profile and worker of that deployment, which decide the probe's auth. */
+  codeExecutionProfile?: CodeExecutionContext['executionProfile'];
+  codeBridgeWorkerId?: string;
   agentScopedFileIds?: ReadonlySet<string>;
   resourcePrincipal?: Pick<IUser, 'id' | 'role'>;
   enabledToolResources?: Set<EToolResources>;
@@ -419,43 +485,17 @@ const computeProvisionState = async ({
   loadCodeApiKey?: TLoadCodeApiKey;
   /** Which resource each persisted file is filed under, before categorization mutates it. */
   persistedResourceMembership?: ReadonlyMap<EToolResources, ReadonlySet<string>>;
+  adoptLegacySearchEmbeddings?: TAdoptLegacySearchEmbeddings;
+  hasEntityEmbeddings?: THasEntityEmbeddings;
+  legacySearchProbeTimeoutMs?: number;
   staleSafeWindowMs?: number;
 }): Promise<ProvisionState | undefined> => {
   if (!enabledToolResources || enabledToolResources.size === 0 || attachments.length === 0) {
     return undefined;
   }
 
-  /* The legacy chooser makes the destination an explicit user decision, so a file it
-   * uploaded carries no reference for the destinations the user declined, and queueing on
-   * a missing reference would read those declines as work to do. The decision belongs to
-   * the file, not to this request: the endpoint deciding this turn need not be the one it
-   * was uploaded under. Records predating the marker were written by the chooser flow,
-   * so their existing resource membership/reference is the only durable destination evidence. */
-  const cameFromChooser = (file: TFile): boolean => {
-    const choice = file.metadata?.destinationChosen;
-    return choice == null ? true : choice;
-  };
-
-  /** A chooser upload may still be provisioned for the destination it was filed under,
-   *  which is how an inherited search file gets vectors in a duplicated agent's namespace.
-   *  The destinations it carries no reference for were declined, not deferred. */
-  /** What the record itself shows about where it was sent. A message attachment is never
-   *  in the agent's resources, so a reference or an embedding is the only evidence that
-   *  the chooser picked that destination, and it is proof: nothing else creates one. */
-  /* The predicate the turn's delivery decision reads too, so a file this queue has yet to
-   * provision is never one the prompt withheld its text for. */
-  const carriesEvidenceFor = (file: TFile, resourceType: EToolResources): boolean =>
-    hasToolResourceProvisioning(file, resourceType);
-
-  const allowsResource = (file: TFile, resourceType: EToolResources): boolean => {
-    if (!cameFromChooser(file)) {
-      return true;
-    }
-    const isPersistedResource =
-      file.file_id != null &&
-      persistedResourceMembership?.get(resourceType)?.has(file.file_id) === true;
-    return isPersistedResource || carriesEvidenceFor(file, resourceType);
-  };
+  const allowsResource = (file: TFile, resource: EToolResources): boolean =>
+    allowsFileResource(file, resource, persistedResourceMembership);
   const provisionable = attachments.filter(
     (file) =>
       file != null &&
@@ -472,6 +512,72 @@ const computeProvisionState = async ({
     return undefined;
   }
 
+  /* Started before the liveness probe, with which it shares nothing. Adoption only spares a
+   * re-embed, so a failure at any step leaves the files queued rather than failing priming. */
+  const legacySearchFiles =
+    needsVectorDB && agentId != null && resourcePrincipal?.id != null
+      ? provisionable.filter((file) =>
+          isUnrecordedSearchFile(file, agentId, persistedResourceMembership),
+        )
+      : [];
+  const adoptLegacy = async (): Promise<Set<string>> => {
+    if (
+      agentId == null ||
+      resourcePrincipal?.id == null ||
+      !hasEntityEmbeddings ||
+      !adoptLegacySearchEmbeddings
+    ) {
+      return new Set();
+    }
+    const present = await Promise.all(
+      legacySearchFiles.map((file) =>
+        hasEntityEmbeddings({
+          userId: resourcePrincipal.id as string,
+          file_id: file.file_id,
+          entity_id: agentId,
+          query: file.filename || file.file_id,
+          timeoutMs: legacySearchProbeTimeoutMs,
+        }).catch((error) => {
+          logger.error(
+            `[primeResources] Could not check legacy embeddings for file ${file.file_id}`,
+            getSafeErrorMetadata(error),
+          );
+          return false;
+        }),
+      ),
+    );
+    const confirmed = legacySearchFiles.filter((_file, index) => present[index]);
+    if (confirmed.length === 0) {
+      return new Set();
+    }
+    /* The vector store has confirmed the vectors, so this turn uses them whether or not the
+     * namespace is recorded; recording only spares the next turn the same check. */
+    await adoptLegacySearchEmbeddings({
+      files: confirmed.map((file) => ({
+        file_id: file.file_id,
+        user: String(file.user),
+        ...(file.tenantId ? { tenantId: file.tenantId } : {}),
+      })),
+      agentId,
+    }).catch((error) => {
+      logger.error(
+        '[primeResources] Failed to record legacy File Search namespaces',
+        getSafeErrorMetadata(error),
+      );
+    });
+    return new Set(confirmed.map((file) => file.file_id));
+  };
+  const legacyAdoption: Promise<Set<string>> =
+    legacySearchFiles.length > 0
+      ? adoptLegacy().catch((error) => {
+          logger.error(
+            '[primeResources] Failed to adopt legacy File Search embeddings',
+            getSafeErrorMetadata(error),
+          );
+          return new Set<string>();
+        })
+      : Promise.resolve(new Set<string>());
+
   const activeCodeRouteKey = codeRouteKey ?? 'default';
 
   /** Batch staleness check: identify which code env files are still alive. Only files
@@ -483,14 +589,26 @@ const computeProvisionState = async ({
   const canProbeRoute = activeCodeRouteKey === 'default' || codeBaseUrl != null;
   const filesWithIdentifiers =
     needsCodeEnv && checkSessionsAlive && canProbeRoute
-      ? provisionable.filter((f) => f?.file_id && codeEnvRefForRoute(f, activeCodeRouteKey))
+      ? provisionable.filter(
+          (f) =>
+            codeFileIds.has(f.file_id) &&
+            (f.context === FileContext.execute_code_snapshot
+              ? getSnapshotReceipt(f, activeCodeRouteKey)
+              : codeEnvRefForRoute(f, activeCodeRouteKey)),
+        )
       : [];
 
   /** Code API auth is optional: deployments may use a legacy key, JWT bearer minting,
    *  or no auth at all, and the upload path handles each. Credentials therefore gate
-   *  only the liveness probe, never whether files are queued for provisioning. */
+   *  only the liveness probe, never whether files are queued for provisioning. The
+   *  legacy key authorizes only the default Code API, so another route never loads it. */
   let codeApiKey: string | undefined;
-  if (filesWithIdentifiers.length > 0 && loadCodeApiKey && resourcePrincipal?.id) {
+  if (
+    filesWithIdentifiers.length > 0 &&
+    activeCodeRouteKey === 'default' &&
+    loadCodeApiKey &&
+    resourcePrincipal?.id
+  ) {
     try {
       codeApiKey = await loadCodeApiKey(resourcePrincipal.id);
     } catch (error) {
@@ -509,14 +627,26 @@ const computeProvisionState = async ({
       apiKey: codeApiKey,
       baseURL: codeBaseUrl,
       routeKey: activeCodeRouteKey,
+      executionProfile: codeExecutionProfile,
+      bridgeWorkerId: codeBridgeWorkerId,
       staleSafeWindowMs,
     });
+  }
+
+  const adopted = await legacyAdoption;
+  for (const file of provisionable) {
+    if (agentId != null && adopted.has(file.file_id)) {
+      const recorded = new Set(file.metadata?.embeddedEntities ?? []);
+      recorded.add(agentId);
+      file.metadata = { ...file.metadata, embeddedEntities: [...recorded] };
+    }
   }
 
   const scopedIds = agentScopedFileIds ?? new Set<string>();
   const codeEnvFiles: TFile[] = [];
   const codeEnvRecoveryNames: NonNullable<ProvisionState['codeEnvRecoveryNames']> = new Map();
   const vectorDBFiles: TFile[] = [];
+  const displacedCodeFileIds = new Set<string>();
 
   for (const file of provisionable) {
     if (!file?.file_id) {
@@ -528,9 +658,11 @@ const computeProvisionState = async ({
      * asks about the scope the upload will actually write under. */
     const isAgentScoped = scopedIds.has(file.file_id);
     const namespaceId = isAgentScoped ? agentId : resourcePrincipal?.id;
-    const codeScope: CodeEnvScope = isAgentScoped
-      ? { kind: 'agent', id: agentId }
-      : { kind: 'user', id: resourcePrincipal?.id };
+    const codeScope = getCodeEnvScope({
+      agentScoped: isAgentScoped,
+      agentId,
+      userId: resourcePrincipal?.id,
+    });
 
     /** Text-source records keep their content in the database with no backing object
      *  to stream, so provisioning them would fail and, for code, abort the turn.
@@ -543,6 +675,7 @@ const computeProvisionState = async ({
      * the sandbox refuses aborts the tool batch over a file meant for the model. */
     if (
       needsCodeEnv &&
+      codeFileIds.has(file.file_id) &&
       allowsResource(file, EToolResources.execute_code) &&
       canToolResourceConsume(EToolResources.execute_code, file.type ?? '')
     ) {
@@ -556,7 +689,29 @@ const computeProvisionState = async ({
        *  added to execute_code resources, so the check runs before the processed
        *  guard. Clear both the legacy ref and its route entry, else getCodeEnvRefs
        *  keeps resolving the dead session over the re-provisioned one. */
-      if (isStale) {
+      const plannedName = codeSnapshotMounts.get(file.file_id);
+      const displaced =
+        routeRef != null &&
+        plannedName != null &&
+        (plannedName !==
+          (routeRef.sandboxFilename ?? getCodeFileDestination(file, activeCodeRouteKey)) ||
+          (file.context === FileContext.execute_code &&
+            plannedName !== getCodeFileDestination(file, activeCodeRouteKey)));
+      /* A snapshot mounts from its stored bytes. It skips the upload only while a receipt
+       * for this content version, under this turn's identity, still answers for its object;
+       * priming matches that object's bytes again before the reference is used. */
+      const reusesSnapshotUpload =
+        file.context === FileContext.execute_code_snapshot &&
+        aliveFileIds?.has(file.file_id) === true &&
+        getSnapshotReceipt(file, activeCodeRouteKey) != null &&
+        hasCodeRefForRoute(file, activeCodeRouteKey, codeScope);
+      if (
+        (file.context === FileContext.execute_code_snapshot && !reusesSnapshotUpload) ||
+        displaced
+      ) {
+        codeEnvFiles.push(file);
+        if (displaced) displacedCodeFileIds.add(file.file_id);
+      } else if (isStale) {
         if (routeRef?.sandboxFilename) {
           codeEnvRecoveryNames.set(file.file_id, {
             name: routeRef.sandboxFilename,
@@ -612,12 +767,22 @@ const computeProvisionState = async ({
     }
   }
 
+  // A renamed receipt is not byte identity. Only its primary-storage reupload may mount it.
+  const codeResource = tool_resources[EToolResources.execute_code];
+  if (codeResource && displacedCodeFileIds.size > 0) {
+    codeResource.file_ids = codeResource.file_ids?.filter((id) => !displacedCodeFileIds.has(id));
+    codeResource.files = codeResource.files?.filter(
+      (file) => !displacedCodeFileIds.has(file.file_id),
+    );
+  }
+
   if (codeEnvFiles.length === 0 && vectorDBFiles.length === 0) {
     return undefined;
   }
   return {
     codeEnvFiles,
     codeEnvRecoveryNames,
+    codeEnvDestinations: new Map(codeSnapshotMounts),
     vectorDBFiles,
     aliveFileIds: aliveFileIds ?? new Set(),
     agentScopedFileIds: new Set(scopedIds),
@@ -638,9 +803,17 @@ export const primeResources = async ({
   checkSessionsAlive,
   loadCodeApiKey,
   provisionCandidates,
+  excludedCodeFileIds,
+  codeSnapshotMounts: admittedSnapshotMounts,
   screenPersistentFiles,
+  adoptLegacySearchEmbeddings,
+  hasEntityEmbeddings,
   codeRouteKey,
   codeBaseUrl,
+  codeExecutionProfile,
+  codeBridgeWorkerId,
+  conversationImageFiles,
+  screenConversationImageFiles,
 }: {
   req?: ServerRequest;
   principal?: Pick<IUser, 'id' | 'role'>;
@@ -661,18 +834,36 @@ export const primeResources = async ({
    *  provisioning only and never returned as attachments: re-delivering an earlier
    *  upload to the model on every later turn is not the intent. */
   provisionCandidates?: Array<TFile>;
+  /** Pre-admission code losers may still be needed by search or prompt delivery. */
+  excludedCodeFileIds?: ReadonlySet<string>;
+  codeSnapshotMounts?: ReadonlyMap<string, string>;
   /** True when this endpoint still shows the explicit upload-destination chooser. */
   /** Applies the caller's endpoint and content policies. Persistent agent files are read
    *  here rather than by the caller, so the caller has no chance to screen them itself
    *  and a configuration or policy change since they were attached would otherwise let
    *  their bytes reach the model, the Code API or RAG. */
   screenPersistentFiles?: (files: Array<TFile>) => Array<TFile>;
+  /** Records the agent's namespace on legacy File Search embeddings confirmed to be there. */
+  adoptLegacySearchEmbeddings?: TAdoptLegacySearchEmbeddings;
+  /** Asks the vector store whether a legacy file's chunks are in the agent's namespace. */
+  hasEntityEmbeddings?: THasEntityEmbeddings;
   /** The code deployment this turn will execute on, which decides whether an existing
    *  sandbox reference is usable here. */
   codeRouteKey?: string;
   /** Base URL of that deployment. Refs are deployment-local, so the liveness probe runs
    *  against the Code API that issued them rather than the default one. */
   codeBaseUrl?: string;
+  /** Wire profile and worker of that deployment. The probe authenticates to it the way
+   *  its uploads and executions do, so a worker-bound route gets a worker-bound bearer. */
+  codeExecutionProfile?: CodeExecutionContext['executionProfile'];
+  codeBridgeWorkerId?: string;
+  /** Earlier-turn images from the active conversation thread, hydrated by the caller.
+   *  Used only as an `image_edit` fallback when no image is already primed, and never
+   *  added to `attachments` or `requestAttachments`. */
+  conversationImageFiles?: Array<TFile | null>;
+  /** Applies endpoint and content policies to fallback conversation images against the
+   *  remaining shared size budget after current, deferred, and persistent files. */
+  screenConversationImageFiles?: (files: Array<TFile>) => Array<TFile>;
 }): Promise<{
   attachments: Array<TFile | undefined> | undefined;
   requestAttachments: Array<TFile | undefined> | undefined;
@@ -685,7 +876,7 @@ export const primeResources = async ({
   const requestAttachments: Array<TFile> = [];
   const agentContextAttachments: Array<TFile> = [];
   const persistedToolResources = sanitizePersistedToolResources(_tool_resources);
-  let safeToolResources = persistedToolResources;
+  let safeToolResources: AgentToolResources = {};
   try {
     /**
      * Array to collect all unique files that will be returned as attachments
@@ -710,7 +901,6 @@ export const primeResources = async ({
      * Create a shallow copy first to avoid mutating the original
      */
     const tool_resources: AgentToolResources = { ...persistedToolResources };
-    safeToolResources = tool_resources;
 
     // Deep copy each resource to avoid mutating nested objects/arrays
     for (const [resourceType, resource] of Object.entries(tool_resources)) {
@@ -816,35 +1006,92 @@ export const primeResources = async ({
         });
       }
 
-      if (screenPersistentFiles) {
-        const admitted = screenPersistentFiles(persistedResourceFiles);
-        /* The tool primers read tool_resources ids directly and re-check only access, so
-         * a record dropped here still reaches the Code API or RAG unless its id goes with
-         * it. Screening the hydrated list alone screens nothing. */
-        if (admitted.length !== persistedResourceFiles.length) {
-          const admittedIds = new Set(
-            admitted.map((file) => file.file_id).filter((id): id is string => id != null),
+      // Some tools read file_ids without hydrating the records again. Only pass
+      // through IDs that the active-file and access queries returned for this turn.
+      const available = new Set(persistedResourceFiles.map((file) => file.file_id));
+      for (const key of TOOL_RESOURCE_KEYS) {
+        const resource = tool_resources[key];
+        if (resource?.file_ids) {
+          resource.file_ids = resource.file_ids.filter(
+            (id) => !persistedResourceFileIds.has(id) || available.has(id),
           );
-          const rejectedIds = persistedResourceFiles
-            .map((file) => file.file_id)
-            .filter((id): id is string => id != null && !admittedIds.has(id));
-          const runtimeResources = [
-            tool_resources[EToolResources.execute_code],
-            tool_resources[EToolResources.file_search],
-          ];
-          for (const resource of runtimeResources) {
-            if (resource?.file_ids == null) {
-              continue;
-            }
-            resource.file_ids = resource.file_ids.filter((id: string) => !rejectedIds.includes(id));
-          }
-          for (const id of rejectedIds) {
-            toolResourceFileIds.delete(id);
-          }
         }
-        persistedResourceFiles = admitted;
       }
     }
+
+    const files = _attachments ? await _attachments : [];
+    const codeCandidates = withDeferredCandidates(
+      persistedResourceFiles,
+      withDeferredCandidates(
+        files.filter((file): file is TFile => file != null),
+        provisionCandidates,
+      ),
+    );
+    const eligibleCodeFiles = codeCandidates.filter(
+      (file) =>
+        !excludedCodeFileIds?.has(file.file_id) &&
+        allowsFileResource(file, EToolResources.execute_code, persistedResourceMembership),
+    );
+    const codeFileIds = new Set(
+      selectCodeFileGenerations(
+        eligibleCodeFiles,
+        persistedResourceFileIds,
+        codeRouteKey,
+      ).files.flatMap((file) => (file ? [file.file_id] : [])),
+    );
+    const codeSnapshotMounts = planCodeSnapshotMounts(
+      eligibleCodeFiles.filter((file) => codeFileIds.has(file.file_id)),
+      persistedResourceFileIds,
+      codeRouteKey,
+      admittedSnapshotMounts,
+    );
+    const supersededCodeFileIds = new Set(
+      codeCandidates.filter((file) => !codeFileIds.has(file.file_id)).map((file) => file.file_id),
+    );
+    const codeResource = tool_resources[EToolResources.execute_code];
+    if (codeResource?.file_ids) {
+      codeResource.file_ids = codeResource.file_ids.filter((id) => !supersededCodeFileIds.has(id));
+    }
+
+    persistedResourceFiles = persistedResourceFiles.filter(
+      (file) =>
+        codeFileIds.has(file.file_id) ||
+        (enabledToolResources?.has(EToolResources.file_search) &&
+          allowsFileResource(file, EToolResources.file_search, persistedResourceMembership)) ||
+        contextFileIds.has(file.file_id) ||
+        imageEditFileIdSet.has(file.file_id),
+    );
+    if (screenPersistentFiles && persistedResourceFileIds.size > 0) {
+      const admitted = screenPersistentFiles(persistedResourceFiles);
+      /* The tool primers read tool_resources ids directly and re-check only access, so
+       * a record dropped here still reaches the Code API or RAG unless its id goes with
+       * it. Screening the hydrated list alone screens nothing. */
+      if (admitted.length !== persistedResourceFiles.length) {
+        const admittedIds = new Set(
+          admitted.map((file) => file.file_id).filter((id): id is string => id != null),
+        );
+        const rejectedIds = persistedResourceFiles
+          .map((file) => file.file_id)
+          .filter((id): id is string => id != null && !admittedIds.has(id));
+        const runtimeResources = [
+          tool_resources[EToolResources.execute_code],
+          tool_resources[EToolResources.file_search],
+        ];
+        for (const resource of runtimeResources) {
+          if (resource?.file_ids == null) {
+            continue;
+          }
+          resource.file_ids = resource.file_ids.filter((id: string) => !rejectedIds.includes(id));
+        }
+        for (const id of rejectedIds) {
+          toolResourceFileIds.delete(id);
+        }
+      }
+      persistedResourceFiles = admitted;
+    }
+
+    // Recovery can only expose resource IDs after all access and policy checks succeed.
+    safeToolResources = tool_resources;
 
     for (const file of persistedResourceFiles) {
       if (!file?.file_id) {
@@ -859,6 +1106,7 @@ export const primeResources = async ({
           tool_resources,
           requestFileSet,
           processedResourceFiles,
+          codeFileIds,
           agentScoped: agentId != null && isAgentScopedFile(file),
           agentId,
           userId: resourcePrincipal?.id,
@@ -884,15 +1132,58 @@ export const primeResources = async ({
       }
     }
 
+    /**
+     * An image-edit tool acts on a `file_id`, and edits commonly target an image from an
+     * earlier turn in the active thread. When no image is primed yet from this request or
+     * from persisted agent resources, prime the caller's pre-hydrated thread images under
+     * `image_edit` (after agent access filtering) without re-attaching them to the turn.
+     */
+    const applyConversationImageEditFallback = async (): Promise<void> => {
+      if (!conversationImageFiles || conversationImageFiles.length === 0) {
+        return;
+      }
+      if ((tool_resources[EToolResources.image_edit]?.files ?? []).length > 0) {
+        return;
+      }
+      let images = conversationImageFiles.filter((file): file is TFile =>
+        isEditableImageFile(file),
+      );
+      if (images.length === 0) {
+        return;
+      }
+      if (filterFiles && resourcePrincipal?.id && agentId) {
+        images = await filterFiles({
+          files: images,
+          userId: resourcePrincipal.id,
+          role: resourcePrincipal.role,
+          agentId,
+        });
+      }
+      if (screenConversationImageFiles && images.length > 0) {
+        images = screenConversationImageFiles(images);
+      }
+      for (const file of images) {
+        addFileToResource({
+          file,
+          resourceType: EToolResources.image_edit,
+          tool_resources,
+          processedResourceFiles,
+        });
+      }
+    };
+
     if (!_attachments) {
       /** Persistent agent context files are already collected above; queue them for
        *  provisioning here too, so a turn with no new attachment still primes them. */
+      await applyConversationImageEditFallback();
       const contextProvisionState = await computeProvisionState({
         req,
         attachments: withDeferredCandidates(attachments, [
           ...(provisionCandidates ?? []),
           ...resourceProvisionCandidates,
         ]),
+        codeFileIds,
+        codeSnapshotMounts,
         resourcePrincipal,
         enabledToolResources,
         tool_resources,
@@ -902,8 +1193,13 @@ export const primeResources = async ({
         agentId,
         codeRouteKey,
         codeBaseUrl,
+        codeExecutionProfile,
+        codeBridgeWorkerId,
         agentScopedFileIds: persistedResourceFileIds,
         persistedResourceMembership,
+        adoptLegacySearchEmbeddings,
+        hasEntityEmbeddings,
+        legacySearchProbeTimeoutMs: appConfig?.fileConfig?.legacySearchProbeTimeoutMs,
         staleSafeWindowMs: appConfig?.fileConfig?.codeEnvLivenessSafeWindowMs,
       });
       return {
@@ -917,7 +1213,6 @@ export const primeResources = async ({
       };
     }
 
-    const files = await _attachments;
     const requestAttachmentFileIds = new Set<string>();
 
     for (const file of files) {
@@ -930,6 +1225,7 @@ export const primeResources = async ({
         tool_resources,
         requestFileSet,
         processedResourceFiles,
+        codeFileIds,
         userId: resourcePrincipal?.id,
       });
 
@@ -951,12 +1247,16 @@ export const primeResources = async ({
       }
     }
 
+    await applyConversationImageEditFallback();
+
     const provisionState = await computeProvisionState({
       req,
       attachments: withDeferredCandidates(attachments, [
         ...(provisionCandidates ?? []),
         ...resourceProvisionCandidates,
       ]),
+      codeFileIds,
+      codeSnapshotMounts,
       resourcePrincipal,
       enabledToolResources,
       tool_resources,
@@ -966,8 +1266,13 @@ export const primeResources = async ({
       agentId,
       codeRouteKey,
       codeBaseUrl,
+      codeExecutionProfile,
+      codeBridgeWorkerId,
       agentScopedFileIds: persistedResourceFileIds,
       persistedResourceMembership,
+      adoptLegacySearchEmbeddings,
+      hasEntityEmbeddings,
+      legacySearchProbeTimeoutMs: appConfig?.fileConfig?.legacySearchProbeTimeoutMs,
       staleSafeWindowMs: appConfig?.fileConfig?.codeEnvLivenessSafeWindowMs,
     });
 

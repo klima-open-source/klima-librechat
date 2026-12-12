@@ -3,6 +3,7 @@ const {
   math,
   isEnabled,
   clearCloudFrontCookies,
+  clearSessionHintCookie,
   clearOpenIDExchangedToken,
 } = require('@librechat/api');
 const { logger, DEFAULT_REFRESH_TOKEN_EXPIRY } = require('@librechat/data-schemas');
@@ -95,6 +96,7 @@ const logoutController = async (req, res) => {
     res.clearCookie('openid_id_token');
     res.clearCookie('openid_user_id');
     res.clearCookie('token_provider');
+    clearSessionHintCookie(res);
     clearCloudFrontCookies(res, {
       userId: req.user?.id ?? req.user?._id?.toString?.(),
       tenantId: req.user?.tenantId,
@@ -186,7 +188,7 @@ const logoutController = async (req, res) => {
     return res.status(status).send(response);
   } catch (err) {
     logger.error('[logoutController]', err);
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: 'Logout failed' });
   }
 };
 

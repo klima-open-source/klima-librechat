@@ -9,18 +9,33 @@ const ctx: SettingsContextValue = {
   balanceEnabled: false,
   hasAnyPersonalizationFeature: false,
   hasMemoryOptOut: false,
+  hasMemoryAccess: false,
   hasStatefulCodeSessions: false,
   hasRemoteAgents: false,
   hasUserProvidedEndpoints: false,
   hasMultiConvo: false,
   hasPrompts: false,
   isLocalProvider: true,
+  emailEnabled: true,
+  allowNameChange: true,
+  allowEmailChange: true,
+  passkeyLoginEnabled: false,
+  hasEventConnections: false,
+  hasPullRequestConnect: false,
+  isTwoFactorPolicyProvider: true,
   twoFactorEnabled: false,
   allowAccountDeletion: true,
   aboutEnabled: false,
+  mascotAllowed: true,
+  sessionRailAutoOpenAllowed: true,
+  engineSTT: 'browser',
   engineTTS: 'browser',
   langfuseConnectionAccess: false,
   adminPanelURL: '',
+  replyTabBadgeAllowed: true,
+  replyNotificationsAllowed: true,
+  replyNotificationSoundAllowed: true,
+  analyticsConfigured: false,
 };
 
 function setup(extra: Partial<SettingsContextValue> = {}, query = '') {
@@ -39,15 +54,15 @@ function setup(extra: Partial<SettingsContextValue> = {}, query = '') {
 }
 
 describe('Sidebar', () => {
-  it('paints the selected tab from the selected-tab and accent roles', () => {
+  it('paints the selected tab from the selected-tab role', () => {
     setup();
     const selected = screen.getByRole('tab', { selected: true });
 
     expect(selected).toHaveClass(
-      'radix-state-active:bg-surface-tab-selected',
-      'radix-state-active:text-text-accent',
+      'data-[state=active]:bg-surface-tab-selected',
+      'data-[state=active]:text-text-primary',
     );
-    expect(selected).not.toHaveClass('radix-state-active:bg-surface-tertiary');
+    expect(selected).not.toHaveClass('data-[state=active]:bg-surface-tertiary');
   });
 
   it('hides the About tab when build info is disabled', () => {
@@ -65,9 +80,24 @@ describe('Sidebar', () => {
     expect(screen.getByText('Langfuse')).toBeInTheDocument();
   });
 
+  it('shows the Langfuse tab with prompt access and no connection access', () => {
+    setup({ langfuseConnectionAccess: false, langfusePromptSyncAccess: true });
+    expect(screen.getByText('Langfuse')).toBeInTheDocument();
+  });
+
   it('hides the Langfuse tab without Langfuse connection access', () => {
     setup({ langfuseConnectionAccess: false });
     expect(screen.queryByText('Langfuse')).not.toBeInTheDocument();
+  });
+
+  it('shows the Memories tab only with memory access or the opt-out', () => {
+    setup();
+    expect(screen.queryByText('Memories')).not.toBeInTheDocument();
+  });
+
+  it('shows the Memories tab when memories can be used and read', () => {
+    setup({ hasMemoryAccess: true });
+    expect(screen.getByText('Memories')).toBeInTheDocument();
   });
 
   it('forwards typing to onQueryChange', async () => {

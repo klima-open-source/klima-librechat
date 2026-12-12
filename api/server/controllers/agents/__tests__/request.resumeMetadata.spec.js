@@ -67,11 +67,18 @@ const mockFilterPersistableAbortContent = jest.fn((content) =>
   content.filter((part) => part?.type !== 'tool_call'),
 );
 const mockGetConvo = jest.fn();
+const mockGetChatProject = jest.fn();
+const mockGetFiles = jest.fn();
 const mockGetMessages = jest.fn();
+const mockStampConvoLastResponse = jest.fn().mockResolvedValue(undefined);
 const mockSaveMessage = jest.fn();
+const mockGetPersistedPrivateTextId = jest.fn();
 const mockSaveConvo = jest.fn();
 const mockAppendConvoMessageReference = jest.fn();
 const mockIsAgentTriggerPrincipalActive = jest.fn();
+jest.mock('~/server/services/ChannelAuthority', () => {
+  throw new Error('Ordinary chat must not import channel Responses authority');
+});
 const mockIsSubagentOwnerAdmissible = jest.fn();
 const mockAcquireEventChildGenerationLease = jest.fn();
 const mockIsScheduleFireRequest = jest.fn();
@@ -248,20 +255,90 @@ const mockCleanupMCPRequestContextForReq = jest.fn(async (req) => {
 });
 
 jest.mock('@librechat/data-schemas', () => ({
+  ...jest.requireActual('@librechat/data-schemas'),
   logger: mockLogger,
 }));
 
 jest.mock('@librechat/api', () => ({
+  createScheduleDispatch: jest.requireActual('@librechat/api').createScheduleDispatch,
+  createFixedOccurrenceWriter: jest.requireActual('@librechat/api').createFixedOccurrenceWriter,
+  admitFixedOccurrence: jest.requireActual('@librechat/api').admitFixedOccurrence,
+  bindFixedOccurrence: jest.requireActual('@librechat/api').bindFixedOccurrence,
+  canSettleScheduleInitialization:
+    jest.requireActual('@librechat/api').canSettleScheduleInitialization,
+  loadFixedOccurrence: jest.requireActual('@librechat/api').loadFixedOccurrence,
+  beginOrdinaryTurn: jest.requireActual('@librechat/api').beginOrdinaryTurn,
+  sendEarlyGenerationStarted: jest.requireActual('@librechat/api').sendEarlyGenerationStarted,
+  publishHandoffTerminal: jest.requireActual('@librechat/api').publishHandoffTerminal,
+  checkHandoffRequest: (...args) =>
+    jest.requireActual('@librechat/api').checkHandoffRequest(...args),
+  createHandoffTurn: (...args) => jest.requireActual('@librechat/api').createHandoffTurn(...args),
+  handoffFailureWriter: (...args) =>
+    jest.requireActual('@librechat/api').handoffFailureWriter(...args),
+  assistantBatchJob: (...args) => jest.requireActual('@librechat/api').assistantBatchJob(...args),
+  partialAssistantFields: (...args) =>
+    jest.requireActual('@librechat/api').partialAssistantFields(...args),
+  projectsAccessFor: () => async () => true,
+  toEphemeralRun: (...args) => jest.requireActual('@librechat/api').toEphemeralRun(...args),
+  completedOutcome: (...args) => jest.requireActual('@librechat/api').completedOutcome(...args),
+  getTrustedNewConversationId: (...args) =>
+    jest.requireActual('@librechat/api').getTrustedNewConversationId(...args),
+  buildGenerationStartedResponse: (...args) =>
+    jest.requireActual('@librechat/api').buildGenerationStartedResponse(...args),
+  describeCreatedTurn: (...args) =>
+    jest.requireActual('@librechat/api').describeCreatedTurn(...args),
+  admitTurnTitle: (...args) => jest.requireActual('@librechat/api').admitTurnTitle(...args),
+  getPreliminaryResponseMessageId: jest.requireActual(
+    '../../../../../packages/api/src/utils/message',
+  ).getPreliminaryResponseMessageId,
+  savePrivateTextMessage: (save, _req, ...args) => save(...args),
+  authorizeAssistantFailureContent: (...args) =>
+    jest.requireActual('@librechat/api').authorizeAssistantFailureContent(...args),
+  persistPausedUserMessage: (...args) =>
+    jest.requireActual('@librechat/api').persistPausedUserMessage(...args),
+  saveTerminalUserMessage: ({ saveMessage }, _req, _edited, ...args) => saveMessage(...args),
+  getTurnSaveMetadata: jest.requireActual('@librechat/api').getTurnSaveMetadata,
+  savePrivateTextErrorTurn: (...args) =>
+    jest.requireActual('@librechat/api').savePrivateTextErrorTurn(...args),
+  getUserFacingGenerationError: (...args) =>
+    jest.requireActual('@librechat/api').getUserFacingGenerationError(...args),
+  stampPreliminaryPrivateTextMessage: (_req, message) => message,
   getSteerRecoveryFailure: jest.requireActual(
     '../../../../../packages/api/src/stream/SteerRecovery',
   ).getSteerRecoveryFailure,
   getAgentErrorMetadata: (...args) =>
     jest.requireActual('@librechat/api').getAgentErrorMetadata(...args),
+  applyForcedTemporaryRequest: jest.fn(),
+  settleStoppedTurn: (...args) => jest.requireActual('@librechat/api').settleStoppedTurn(...args),
+  resolveResumableRetention: jest.requireActual('@librechat/api').resolveResumableRetention,
+  planDisconnectSnapshot: (...args) =>
+    jest.requireActual('@librechat/api').planDisconnectSnapshot(...args),
+  createDisconnectSnapshotQueue: (...args) =>
+    jest.requireActual('@librechat/api').createDisconnectSnapshotQueue(...args),
+  announceDisconnectSnapshot: (...args) =>
+    jest.requireActual('@librechat/api').announceDisconnectSnapshot(...args),
+  settleExistingRowsBeforeErrorTurn: (...args) =>
+    jest.requireActual('@librechat/api').settleExistingRowsBeforeErrorTurn(...args),
   sendEvent: jest.fn(),
+  /** Real, because whether a skipped-persistence turn may raise an indicator is under test. */
+  isAnnounceableReply: jest.requireActual('@librechat/api').isAnnounceableReply,
+  announceReply: jest.requireActual('@librechat/api').announceReply,
+  announceErrorTurn: jest.requireActual('@librechat/api').announceErrorTurn,
+  persistedReasoningOverrideFields:
+    jest.requireActual('@librechat/api').persistedReasoningOverrideFields,
   logAgentMemorySnapshot: jest.fn(),
   isScheduleFireRequest: (...args) => mockIsScheduleFireRequest(...args),
+  subscriptionGenerationFence: jest.fn(() => undefined),
+  createTriggerExecutionContext: (...args) =>
+    jest.requireActual('@librechat/api').createTriggerExecutionContext(...args),
+  toMessageTrigger: (...args) => jest.requireActual('@librechat/api').toMessageTrigger(...args),
+  stampMessageTrigger: (...args) =>
+    jest.requireActual('@librechat/api').stampMessageTrigger(...args),
   exemptFromConcurrencyLimiter: (...args) => mockExemptFromConcurrencyLimiter(...args),
   toPendingSteer: jest.fn((item) => item),
+  promoteDrainedSteers: (...args) =>
+    jest.requireActual('@librechat/api').promoteDrainedSteers(...args),
+  isShutdownInProgress: () => false,
   /** Recorded onto the job so the steer route can honour the OWNING replica's
    *  seal capability rather than its own probe. */
   isSteerPreemptSupported: jest.fn(() => true),
@@ -282,6 +359,8 @@ jest.mock('@librechat/api', () => ({
   createConvoPersistenceSignal: jest.requireActual('@librechat/api').createConvoPersistenceSignal,
   recoverTurnMessageReference: jest.requireActual('@librechat/api').recoverTurnMessageReference,
   resolveConversationAnchor: jest.requireActual('@librechat/api').resolveConversationAnchor,
+  getPromptAnchorMetadata: jest.requireActual('@librechat/api').getPromptAnchorMetadata,
+  attachConversationCreatedAt: jest.requireActual('@librechat/api').attachConversationCreatedAt,
   resolveRunCodeWorkspaces: jest.requireActual('@librechat/api').resolveRunCodeWorkspaces,
   AttachmentStorageError: jest.requireActual('@librechat/api').AttachmentStorageError,
   encodeAndFormatImages: jest.requireActual('@librechat/api').encodeAndFormatImages,
@@ -291,14 +370,29 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').getAgentAttachmentLimitErrorDetails,
   resolveAgentAttachmentLimitError:
     jest.requireActual('@librechat/api').resolveAgentAttachmentLimitError,
-  shouldPersistCodeWorkspaceInitializationError:
-    jest.requireActual('@librechat/api').shouldPersistCodeWorkspaceInitializationError,
+  canPersistEventFireError: jest.requireActual('@librechat/api').canPersistEventFireError,
+  ensureEventTurnConversation: jest.requireActual('@librechat/api').ensureEventTurnConversation,
+  getInitializedAgentJobMetadata:
+    jest.requireActual('@librechat/api').getInitializedAgentJobMetadata,
+  persistEventTurnSnapshot: jest.requireActual('@librechat/api').persistEventTurnSnapshot,
+  shouldPersistEventInitializationError:
+    jest.requireActual('@librechat/api').shouldPersistEventInitializationError,
+  getConversationWriteContext: jest.requireActual('@librechat/api').getConversationWriteContext,
+  isExistingEventProjectTurn: jest.requireActual('@librechat/api').isExistingEventProjectTurn,
   resolvePersistableCodeEnvironmentDecision: (...args) =>
     jest.requireActual('@librechat/api').resolvePersistableCodeEnvironmentDecision(...args),
   getSafeErrorMetadata: jest.requireActual('@librechat/api').getSafeErrorMetadata,
-  getSafeErrorText: jest.requireActual('@librechat/api').getSafeErrorText,
+  logGenerationStartFailure: jest.requireActual('@librechat/api').logGenerationStartFailure,
   resolveFailedTurnContent: jest.requireActual('@librechat/api').resolveFailedTurnContent,
   getFailedTurnTraceFields: (...args) => mockGetFailedTurnTraceFields(...args),
+  isTemporaryTurn: jest.requireActual('@librechat/api').isTemporaryTurn,
+  startAgentProjectContextResolution:
+    jest.requireActual('@librechat/api').startAgentProjectContextResolution,
+  prepareForegroundAppend: jest.fn(async ({ parent }) => ({ parent })),
+  foregroundAppendRetry: jest.requireActual('@librechat/api').foregroundAppendRetry,
+  isCompletionTurn: jest.requireActual('@librechat/api').isCompletionTurn,
+  assertChatProjectInstructions: jest.requireActual('@librechat/api').assertChatProjectInstructions,
+  getChatProjectTurnFailure: jest.requireActual('@librechat/api').getChatProjectTurnFailure,
   GenerationJobManager: mockGenerationJobManager,
   getReferencedQuotes: jest.fn((quotes) => {
     if (!Array.isArray(quotes)) {
@@ -312,6 +406,8 @@ jest.mock('@librechat/api', () => ({
   cleanupMCPRequestContext: (...args) => mockCleanupMCPRequestContext(...args),
   createMCPRequestContext: (...args) => mockCreateMCPRequestContext(...args),
   getMCPRequestContext: (...args) => mockGetMCPRequestContext(...args),
+  createChatFinalization: (...args) =>
+    jest.requireActual('@librechat/api').createChatFinalization(...args),
   filterPersistableAbortContent: (...args) => mockFilterPersistableAbortContent(...args),
   cleanupMCPRequestContextForReq: (...args) => mockCleanupMCPRequestContextForReq(...args),
   decrementPendingRequest: (...args) => mockDecrementPendingRequest(...args),
@@ -369,10 +465,6 @@ jest.mock('@librechat/api', () => ({
 
 jest.mock('~/server/cleanup', () => ({
   disposeClient: jest.fn(),
-  clientRegistry: null,
-  requestDataMap: {
-    set: jest.fn(),
-  },
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -384,11 +476,14 @@ jest.mock('~/cache', () => ({
 }));
 
 jest.mock('~/models', () => ({
+  getPersistedPrivateTextId: (...args) => mockGetPersistedPrivateTextId(...args),
   saveMessage: (...args) => mockSaveMessage(...args),
   saveConvo: (...args) => mockSaveConvo(...args),
   appendConvoMessageReference: (...args) => mockAppendConvoMessageReference(...args),
   getMessages: (...args) => mockGetMessages(...args),
   getConvo: (...args) => mockGetConvo(...args),
+  getChatProject: (...args) => mockGetChatProject(...args),
+  getProjectFiles: (...args) => mockGetFiles(...args),
   getAgentEventActorSnapshot: (...args) => mockGetAgentEventActorSnapshot(...args),
   commitAgentEventActorState: (...args) => mockCommitAgentEventActorState(...args),
   beginAgentEventActorLegacyTurn: (...args) => mockBeginAgentEventActorLegacyTurn(...args),
@@ -405,6 +500,7 @@ jest.mock('~/models', () => ({
   getAgentEventActorDetachedAction: (...args) => mockGetAgentEventActorDetachedAction(...args),
   claimAgentEventActorSuspension: (...args) => mockClaimAgentEventActorSuspension(...args),
   settleAgentEventActorSuspension: (...args) => mockSettleAgentEventActorSuspension(...args),
+  stampConvoLastResponse: (...args) => mockStampConvoLastResponse(...args),
   isAgentTriggerPrincipalActive: (...args) => mockIsAgentTriggerPrincipalActive(...args),
   isSubagentOwnerAdmissible: (...args) => mockIsSubagentOwnerAdmissible(...args),
 }));
@@ -413,6 +509,10 @@ jest.mock('~/server/services/Endpoints/agents/eventChildLease', () => ({
   acquireEventChildGenerationLease: (...args) => mockAcquireEventChildGenerationLease(...args),
 }));
 
+jest.mock('~/server/services/Endpoints/agents/titles', () => require('~/test/helpers/titleTasks'));
+
+// Settles a triggered run that is not a schedule's; these requests are neither.
+jest.mock('~/server/services/Events/settle', () => jest.fn(async () => true));
 jest.mock('~/server/services/Schedules', () => ({
   recordScheduleOutcome: (...args) => mockRecordScheduleOutcome(...args),
   isScheduleLive: (...args) => mockIsScheduleLive(...args),
@@ -459,7 +559,13 @@ describe('ResumableAgentController resume metadata', () => {
     mockMCPContexts = new WeakMap();
     mockCheckAndIncrementPendingRequest.mockResolvedValue({ allowed: true });
     mockDecrementPendingRequest.mockResolvedValue(undefined);
-    mockGetConvo.mockResolvedValue({ createdAt: '2026-06-07T00:00:00.000Z' });
+    mockGetConvo.mockImplementation(async (user, conversationId) => ({
+      user,
+      conversationId,
+      createdAt: '2026-06-07T00:00:00.000Z',
+    }));
+    mockGetChatProject.mockReset().mockResolvedValue(null);
+    mockGetFiles.mockReset().mockResolvedValue([]);
     mockGetMessages.mockResolvedValue([]);
     mockIsAgentTriggerPrincipalActive.mockResolvedValue(true);
     mockIsSubagentOwnerAdmissible.mockResolvedValue(true);
@@ -552,6 +658,335 @@ describe('ResumableAgentController resume metadata', () => {
     mockGetAgentEventActorDetachedAction.mockResolvedValue(null);
     mockClaimAgentEventActorSuspension.mockResolvedValue({ status: 'claimed' });
     mockSettleAgentEventActorSuspension.mockResolvedValue({ status: 'settled' });
+  });
+
+  it.each([true, false])(
+    'reserves conversation and acknowledges the canonical reply for trusted trigger: %s',
+    async (trusted) => {
+      const reserved = '3c911c1d-e019-4a13-8ccb-258774a4f2bd';
+      mockGenerationJobManager.claimGeneration.mockImplementationOnce(
+        async (_user, _request, streamId, conversationId) =>
+          wonGenerationClaim({ streamId, conversationId }),
+      );
+      const req = {
+        user: { id: 'user-123' },
+        _isAgentTrigger: trusted,
+        body: {
+          text: 'Run',
+          messageId: 'incoming-user-message',
+          conversationId: 'new',
+          newConversationId: reserved,
+          clientRequestId: 'stable-channel-request',
+          channelExecution: { channelId: 'unconsumed-channel', runId: 'unconsumed-run' },
+          terminalPersistenceOwner: 'external',
+          endpointOption: { endpoint: 'agents', modelOptions: { model: 'agent-1' } },
+        },
+        config: {},
+      };
+      const res = createResumableResponse();
+      await AgentController(
+        req,
+        res,
+        jest.fn(),
+        jest.fn().mockRejectedValue(new Error('stop after enrollment')),
+        null,
+      );
+      const [streamId, , conversationId, options] =
+        mockGenerationJobManager.createJob.mock.calls[0];
+      if (trusted) expect(conversationId).toBe(reserved);
+      else expect(conversationId).not.toBe(reserved);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          streamId,
+          conversationId,
+          status: 'started',
+          responseMessageId: options.initialMetadata.responseMessageId,
+        }),
+      );
+      expect(options.initialMetadata.responseMessageId).toEqual(expect.any(String));
+      expect(options.initialMetadata.isNewConversation).toBe(true);
+      expect(options.initialMetadata).not.toHaveProperty('channelExecution');
+      expect(options.initialMetadata).not.toHaveProperty('terminalPersistenceOwner');
+    },
+  );
+
+  it.each([
+    'created',
+    'completed',
+    'stale-terminal',
+    'failed-terminal',
+    'wrong-leaf',
+    'no-start',
+    'rejected',
+    'unbound',
+    'startup-failed',
+    'forged',
+  ])('uses only trusted initialized handoff admission: %s', async (mode) => {
+    mockGenerationJobManager.claimGeneration.mockResolvedValue(wonGenerationClaim());
+    const observe = jest.fn().mockResolvedValue(undefined);
+    const bind = jest.fn(async () => {
+      expect(initializeClient).toHaveBeenCalledTimes(1);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(res.json).not.toHaveBeenCalled();
+      expect(tools).not.toHaveBeenCalled();
+      expect(mockGenerationJobManager.beginProviderExecution).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+      if (mode === 'rejected') throw new Error('handoff refused');
+      return { id: 'handoff-request', settle: observe };
+    });
+    const admission = { bind };
+    const tools = jest.fn();
+    if (mode === 'startup-failed') {
+      mockResolveAgentTurnExecutionPlan.mockImplementationOnce(() => {
+        throw new Error('Execution plan unavailable');
+      });
+    }
+    const terminal = ['completed', 'stale-terminal', 'failed-terminal'].includes(mode);
+    const sendMessage = jest.fn((_text, options) => {
+      expect(options.parentMessageId).toBe('mapped-anchor');
+      if (terminal || mode === 'created' || mode === 'wrong-leaf') {
+        const message = {
+          conversationId: options.conversationId,
+          parentMessageId: options.parentMessageId,
+          messageId: options.preallocatedUserMessageId,
+        };
+        const responseId = options.preallocatedResponseMessageId;
+        options.beforeTurnStart(
+          message,
+          responseId,
+          mode === 'wrong-leaf' ? 'another-branch' : 'mapped-anchor',
+        );
+        mockGenerationJobManager.getJobStore().getJob.mockResolvedValue({
+          createdEventEmitted: true,
+          streamId: 'conversation-123',
+          createdAt: 1000,
+          userId: 'user-123',
+          tenantId: 'tenant-1',
+          conversationId: 'conversation-123',
+          idempotencyClientRequestId: 'handoff-request',
+          userMessage: message,
+          responseMessageId: responseId,
+        });
+        options.onStart(message, responseId);
+        if (terminal) {
+          return Promise.resolve({
+            conversationId: options.conversationId,
+            messageId: responseId,
+            parentMessageId: message.messageId,
+            content: [],
+            databasePromise: Promise.resolve({
+              conversation: { conversationId: options.conversationId },
+            }),
+          });
+        }
+      }
+      return new Promise(() => {});
+    });
+    if (mode === 'stale-terminal') {
+      mockGenerationJobManager.claimTerminalJob.mockResolvedValue({
+        streamId: 'conversation-123',
+        createdAt: 1001,
+        status: 'complete',
+        persistencePending: true,
+        drainedSteers: [],
+      });
+    }
+    if (mode === 'failed-terminal') {
+      mockGenerationJobManager.publishTerminalClaim.mockResolvedValue({ persistenceFailed: true });
+    }
+    const initializeClient = jest.fn(async ({ admitAgent }) => {
+      if (mode !== 'unbound') {
+        await admitAgent?.('agent_target');
+        tools();
+      }
+      if (mode === 'forged')
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ status: 'started' }));
+      return { client: { options: { agent: { id: 'agent_target' } }, sendMessage } };
+    });
+    const req = {
+      user: { id: 'user-123', tenantId: 'tenant-1' },
+      resolvedConversation: {
+        conversationId: 'conversation-123',
+        user: 'user-123',
+        tenantId: 'tenant-1',
+      },
+      body: {
+        text: 'Continue this copy.',
+        conversationId: 'conversation-123',
+        parentMessageId: 'mapped-anchor',
+        clientRequestId: 'handoff-request',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'agent_target' } },
+        handoffAdmission: admission,
+      },
+      config: {},
+    };
+    const res = createResumableResponse();
+    await AgentController(
+      req,
+      res,
+      jest.fn(),
+      initializeClient,
+      null,
+      mode === 'forged' ? undefined : admission,
+    );
+    await nextTick();
+    if (mode === 'forged') {
+      expect(bind).not.toHaveBeenCalled();
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      return;
+    }
+    const turn = {
+      agentId: 'agent_target',
+      conversationId: 'conversation-123',
+      parentMessageId: 'mapped-anchor',
+      clientRequestId: 'handoff-request',
+      userMessageId: expect.any(String),
+      responseMessageId: expect.any(String),
+      generationId: 'conversation-123',
+      generationCreatedAt: 1000,
+    };
+    if (mode === 'unbound') {
+      expect(bind).not.toHaveBeenCalled();
+      expect(sendMessage).not.toHaveBeenCalled();
+      return;
+    }
+    expect(bind).toHaveBeenCalledWith(
+      { userId: 'user-123', tenantId: 'tenant-1' },
+      req.body.text,
+      turn,
+      expect.any(AbortSignal),
+    );
+    if (mode === 'startup-failed') {
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
+        'conversation-123',
+        expect.any(String),
+        1000,
+      );
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+      return;
+    }
+    expect(sendMessage).toHaveBeenCalledTimes(mode === 'rejected' ? 0 : 1);
+    expect(tools).toHaveBeenCalledTimes(mode === 'rejected' ? 0 : 1);
+    if (mode === 'rejected')
+      expect(mockGenerationJobManager.beginProviderExecution).not.toHaveBeenCalled();
+    if (terminal) expect(mockGenerationJobManager.publishTerminalClaim).toHaveBeenCalledTimes(1);
+    if (mode === 'created') expect(mockGenerationJobManager.emitChunk).toHaveBeenCalledTimes(1);
+    if (mode === 'completed') expect(observe).toHaveBeenCalledWith(turn);
+    else expect(observe).not.toHaveBeenCalled();
+    if (mode === 'wrong-leaf' || mode === 'rejected') {
+      expect(mockGenerationJobManager.emitChunk).not.toHaveBeenCalled();
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not initialize tools, send, or retry the copy after a committed bind loses its reply', async () => {
+    const { MongoMemoryServer } = require('mongodb-memory-server');
+    const {
+      mongo: { MongoClient },
+    } = require('mongoose');
+    const { createHandoffStore, tenantStorage } = jest.requireActual('@librechat/data-schemas');
+    const { createSessionHandoff } = jest.requireActual('@librechat/api');
+    const mongo = await MongoMemoryServer.create({ instance: { args: ['--nounixsocket'] } });
+    const db = new MongoClient(mongo.getUri());
+    try {
+      await db.connect();
+      const store = await createHandoffStore(db.db());
+      const scope = { userId: 'user-123', tenantId: 'tenant-1' };
+      const fact = {
+        status: 'copied',
+        conversationId: 'conversation-123',
+        anchor: { sourceMessageId: 'tip', messageId: 'mapped-anchor' },
+      };
+      const fork = jest.fn(async () => fact);
+      const handoff = createSessionHandoff({
+        store: {
+          ...store,
+          async bind(...args) {
+            expect(await store.bind(...args)).toBe(true);
+            throw new Error('Mongo acknowledgment lost');
+          },
+        },
+        authorize: async () => ({}),
+        fork,
+        logger: mockLogger,
+      });
+      await tenantStorage.run(scope, async () => {
+        const input = 'Continue this copy.';
+        const { id } = await handoff.issue(scope, {
+          input,
+          selection: {
+            conversationId: 'source',
+            anchor: 'tip',
+            lineage: ['tip'],
+            transcript: 'a'.repeat(64),
+          },
+          targetAgent: 'agent_target',
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+        const { admission } = await handoff.prepare(scope, id, input);
+        expect(admission).toBeDefined();
+        mockGenerationJobManager.claimGeneration.mockResolvedValue(wonGenerationClaim());
+        const tools = jest.fn();
+        const sendMessage = jest.fn();
+        const initializeClient = jest.fn(async ({ admitAgent }) => {
+          await admitAgent?.('agent_target');
+          tools();
+          return { client: { options: { agent: { id: 'agent_target' } }, sendMessage } };
+        });
+        const res = createResumableResponse();
+        await AgentController(
+          {
+            user: { id: scope.userId, tenantId: scope.tenantId },
+            resolvedConversation: {
+              conversationId: fact.conversationId,
+              user: scope.userId,
+              tenantId: scope.tenantId,
+            },
+            body: {
+              text: input,
+              conversationId: fact.conversationId,
+              parentMessageId: fact.anchor.messageId,
+              clientRequestId: 'handoff-request',
+              endpointOption: { endpoint: 'agents' },
+            },
+            config: {},
+          },
+          res,
+          jest.fn(),
+          initializeClient,
+          null,
+          admission,
+        );
+        expect(res.status).toHaveBeenCalledWith(409);
+        expect(res.json).toHaveBeenCalledWith(
+          expect.objectContaining({ code: 'HANDOFF_NOT_ADMITTED' }),
+        );
+        expect(initializeClient).toHaveBeenCalledTimes(1);
+        expect(tools).not.toHaveBeenCalled();
+        expect(sendMessage).not.toHaveBeenCalled();
+        expect(mockGenerationJobManager.beginProviderExecution).not.toHaveBeenCalled();
+        expect(mockGenerationJobManager.emitChunk).not.toHaveBeenCalled();
+        expect(mockSaveMessage).not.toHaveBeenCalled();
+        await expect(store.read(scope, id)).resolves.toMatchObject({
+          admission: {
+            status: 'bound',
+            turn: { agentId: 'agent_target', parentMessageId: 'mapped-anchor' },
+          },
+        });
+        await expect(handoff.prepare(scope, id, input)).resolves.toEqual({
+          status: 'copied',
+          fact,
+        });
+        expect(fork).toHaveBeenCalledTimes(1);
+        expect(mockGenerationJobManager.createJob).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      await db.close();
+      await mongo.stop();
+    }
   });
 
   it.each([
@@ -912,6 +1347,49 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockCheckAndIncrementPendingRequest).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])(
+    'ignores channel execution body fields on ordinary chat, including trusted triggers (%s)',
+    async (isTrigger) => {
+      mockGetConvo.mockResolvedValue({
+        user: 'user-123',
+        tenantId: 'tenant-a',
+        conversationId: 'conversation-123',
+      });
+      const req = {
+        _isAgentTrigger: isTrigger,
+        user: { id: 'user-123', tenantId: 'tenant-a' },
+        body: {
+          text: 'Hello',
+          conversationId: 'conversation-123',
+          clientRequestId: 'channel-request',
+          channelExecution: { channelId: 'channel-a', runId: 'run-a' },
+          endpointOption: {
+            endpoint: 'agents',
+            agent_id: 'agent-a',
+            modelOptions: { model: 'gpt-4.1' },
+          },
+        },
+        config: {},
+      };
+      const res = createResumableResponse();
+      const initializeClient = jest.fn().mockRejectedValue(new Error('stop after admission'));
+
+      await AgentController(req, res, jest.fn(), initializeClient, null);
+
+      expect(res.json.mock.calls).toEqual(
+        expect.arrayContaining([
+          expect.arrayContaining([expect.objectContaining({ status: 'started' })]),
+        ]),
+      );
+      expect(mockGenerationJobManager.createJob).toHaveBeenCalled();
+      const metadata = mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata;
+      expect(metadata.channelExecution).toBeUndefined();
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ responseMessageId: metadata.responseMessageId }),
+      );
+    },
+  );
+
   it('creates the job with the in-flight turn before MCP initialization can emit OAuth', async () => {
     const conversationId = 'conversation-123';
     const initializeClient = jest.fn().mockRejectedValue(new Error('stop before tool loading'));
@@ -919,6 +1397,7 @@ describe('ResumableAgentController resume metadata', () => {
       user: { id: 'user-123' },
       body: {
         text: 'Check Google Workspace availability.',
+        isNewConversation: true,
         messageId: 'follow-up-user',
         parentMessageId: 'original-response',
         conversationId,
@@ -949,6 +1428,7 @@ describe('ResumableAgentController resume metadata', () => {
         startupTelemetry: mockStartupTelemetry,
         initialMetadata: {
           conversationId,
+          isNewConversation: false,
           generationProtocolVersion: 1,
           endpoint: 'agents',
           iconURL: 'https://example.com/spec-icon.png',
@@ -993,6 +1473,76 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockStartupTelemetry.end).toHaveBeenCalledWith('error', expect.any(Error));
   });
 
+  it.each(['ingress', 'database'])(
+    'pins the %s temporal anchor in the durable job and agent request',
+    async (source) => {
+      const conversationId = 'temporal-conversation';
+      const createdAt = new Date('2026-03-09T20:00:00.000Z');
+      mockGetConvo.mockResolvedValue({ conversationId, createdAt });
+      const req = {
+        user: { id: 'user-123' },
+        body: {
+          text: 'Check the calendar.',
+          parentMessageId: 'original-response',
+          conversationId,
+          endpointOption: { endpoint: 'agents' },
+        },
+        ...(source === 'ingress' ? { resolvedConversation: { conversationId, createdAt } } : {}),
+        config: { endpoints: { agents: { promptCache: { stableContext: true } } } },
+      };
+      const initializeClient = jest.fn().mockRejectedValue(new Error('stop before tool loading'));
+
+      await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+
+      if (source === 'database') {
+        expect(mockGetConvo).toHaveBeenCalledWith('user-123', conversationId, {
+          omitMessages: true,
+        });
+      } else {
+        expect(mockGetConvo).not.toHaveBeenCalled();
+      }
+      expect(
+        mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata.conversationCreatedAt,
+      ).toBe(createdAt.toISOString());
+      expect(initializeClient.mock.calls[0][0].req.conversationCreatedAt).toBe(
+        createdAt.toISOString(),
+      );
+    },
+  );
+
+  it('records a forced-temporary run as temporary, with a deadline, whatever the client sent', async () => {
+    const conversationId = 'conversation-ephemeral';
+    const initializeClient = jest.fn().mockRejectedValue(new Error('stop before tool loading'));
+    const req = {
+      user: { id: 'user-123' },
+      body: {
+        text: 'Hello',
+        messageId: 'user-message',
+        parentMessageId: 'parent-message',
+        conversationId,
+        isTemporary: false,
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-3.5-turbo' } },
+      },
+      config: { interfaceConfig: { retentionMode: 'ephemeral', temporaryChatRetention: 1 } },
+    };
+    const res = {
+      headersSent: true,
+      json: jest.fn(() => {
+        res.headersSent = true;
+      }),
+      status: jest.fn(() => res),
+    };
+
+    await AgentController(req, res, jest.fn(), initializeClient, null);
+
+    expect(require('@librechat/api').applyForcedTemporaryRequest).toHaveBeenCalledWith(req);
+    const [, , , options] = mockGenerationJobManager.createJob.mock.calls.at(-1);
+    expect(options.initialMetadata.isTemporary).toBe(true);
+    expect(new Date(options.initialMetadata.retentionExpiresAt).getTime()).toBeGreaterThan(
+      Date.now(),
+    );
+  });
+
   it('persists and exactly echoes protocol v2 on a newly created generation', async () => {
     mockGenerationJobManager.createJob.mockResolvedValue({
       createdAt: 1000,
@@ -1030,13 +1580,20 @@ describe('ResumableAgentController resume metadata', () => {
       streamId: 'conversation-123',
       conversationId: 'conversation-123',
       generationCreatedAt: 1000,
+      responseMessageId:
+        mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata.responseMessageId,
       status: 'started',
       generationProtocolVersion: 2,
     });
   });
 
   it('rejects any session fenced after authentication before generation execution starts', async () => {
-    mockIsAgentTriggerPrincipalActive.mockResolvedValue(false);
+    mockGenerationJobManager.createJob.mockRejectedValueOnce(
+      Object.assign(new Error('Account deletion is in progress'), {
+        code: 'ACCOUNT_DELETION_IN_PROGRESS',
+        status: 409,
+      }),
+    );
     const req = {
       user: { id: 'user-123' },
       body: {
@@ -1054,10 +1611,6 @@ describe('ResumableAgentController resume metadata', () => {
     await AgentController(req, res, jest.fn(), initializeClient, null);
 
     expect(mockGenerationJobManager.createJob).toHaveBeenCalledTimes(1);
-    expect(mockIsAgentTriggerPrincipalActive).toHaveBeenCalledWith('user-123');
-    expect(mockGenerationJobManager.createJob.mock.invocationCallOrder[0]).toBeLessThan(
-      mockIsAgentTriggerPrincipalActive.mock.invocationCallOrder[0],
-    );
     expect(mockGenerationJobManager.beginProviderExecution).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(409);
     expect(res.json).toHaveBeenCalledWith({
@@ -1068,15 +1621,8 @@ describe('ResumableAgentController resume metadata', () => {
     });
     expect(initializeClient).not.toHaveBeenCalled();
     expect(mockAcceptAgentStartupTelemetry).not.toHaveBeenCalled();
-    expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
-      'conversation-123',
-      JSON.stringify({
-        status: 409,
-        code: 'ACCOUNT_DELETION_IN_PROGRESS',
-        error: 'Account deletion is in progress',
-      }),
-      1000,
-    );
+    /** createJob retired the refused job itself, so the controller has none to complete. */
+    expect(mockGenerationJobManager.completeJob).not.toHaveBeenCalled();
     expect(mockGenerationJobManager.releaseGeneration).toHaveBeenCalledWith(
       'user-123',
       'trigger-request',
@@ -1084,6 +1630,117 @@ describe('ResumableAgentController resume metadata', () => {
       DEFAULT_OWNED_CLAIM,
     );
     expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
+  });
+
+  it.each([
+    ['a verified schedule trigger', true],
+    ['an ordinary request that copies the trigger body', false],
+  ])('passes the schedule context to initialization only for %s', async (_label, trusted) => {
+    const conversationId = 'scheduled-context-conversation';
+    mockGenerationJobManager.claimGeneration.mockResolvedValue(
+      wonGenerationClaim({ streamId: conversationId, conversationId }),
+    );
+    mockIsScheduleLive.mockResolvedValue(true);
+    const req = {
+      _isAgentTrigger: trusted,
+      _isScheduledFire: trusted,
+      _isManualScheduledFire: false,
+      user: { id: 'user-123', tenantId: 'tenant-1' },
+      body: {
+        text: 'Run the scheduled digest.',
+        messageId: 'scheduled-context-message',
+        conversationId: 'new',
+        newConversationId: conversationId,
+        agent_id: 'agent-1',
+        scheduleId: 'schedule-1',
+        scheduledFor: '2026-08-17T12:00:00.000Z',
+        agentTrigger: {
+          version: 1,
+          event: {
+            type: 'schedule.occurrence',
+            occurredAt: Date.parse('2026-08-17T12:00:00.000Z'),
+            source: { type: 'schedule', id: 'schedule-1' },
+          },
+        },
+        endpointOption: { endpoint: 'agents', agent_id: 'agent-1' },
+      },
+      config: {},
+    };
+    const initializeClient = jest.fn().mockRejectedValue(new Error('stop before provider'));
+
+    await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+
+    expect(initializeClient).toHaveBeenCalledTimes(1);
+    expect(initializeClient.mock.calls[0][0].executionContext).toEqual(
+      trusted
+        ? {
+            principal: { userId: 'user-123', tenantId: 'tenant-1' },
+            agentId: 'agent-1',
+            source: {
+              type: 'trigger',
+              subject: { kind: 'schedule', id: 'schedule-1' },
+              manual: false,
+              resumed: false,
+            },
+            unattended: false,
+          }
+        : undefined,
+    );
+  });
+
+  it.each([
+    ['a verified trigger an API key posted', true],
+    ['an ordinary request that copies the trigger body', false],
+  ])('saves the trigger that started the run on its job only for %s', async (_label, trusted) => {
+    const conversationId = 'key-event-conversation';
+    mockGenerationJobManager.claimGeneration.mockResolvedValue(
+      wonGenerationClaim({ streamId: conversationId, conversationId }),
+    );
+    const req = {
+      _isAgentTrigger: trusted,
+      user: { id: 'user-123', tenantId: 'tenant-1' },
+      body: {
+        text: 'Review the pull request.',
+        messageId: 'key-event-message',
+        conversationId: 'new',
+        newConversationId: conversationId,
+        agent_id: 'agent-1',
+        // Only the trigger host's request names a delivery key the route will claim.
+        ...(trusted && { clientRequestId: 'trigger_abc' }),
+        agentTrigger: {
+          version: 1,
+          event: {
+            id: 'event-1',
+            type: 'review.submitted',
+            occurredAt: 1000,
+            source: { type: 'remote_api_key', id: 'key-1' },
+          },
+        },
+        endpointOption: { endpoint: 'agents', agent_id: 'agent-1' },
+      },
+      config: {},
+    };
+    const initializeClient = jest.fn().mockRejectedValue(new Error('stop before provider'));
+
+    await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+
+    const source = {
+      type: 'trigger',
+      subject: { kind: 'key', id: 'key-1' },
+      delivery: {
+        key: 'trigger_abc',
+        event: { id: 'event-1', type: 'review.submitted', occurredAt: 1000 },
+      },
+      manual: false,
+      resumed: false,
+    };
+    // The job is given the context's own source; the job store keeps its subject and delivery.
+    expect(mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata.trigger).toEqual(
+      trusted ? source : undefined,
+    );
+    expect(initializeClient.mock.calls[0][0].executionContext?.source).toEqual(
+      trusted ? source : undefined,
+    );
   });
 
   it('rejects a superseded automatic occurrence after durable job creation and preserves its outcome', async () => {
@@ -1175,10 +1832,6 @@ describe('ResumableAgentController resume metadata', () => {
 
     await AgentController(req, res, jest.fn(), initializeClient, null);
 
-    expect(mockIsAgentTriggerPrincipalActive).toHaveBeenCalledWith('user-123');
-    expect(mockIsAgentTriggerPrincipalActive.mock.invocationCallOrder[0]).toBeLessThan(
-      mockGenerationJobManager.beginProviderExecution.mock.invocationCallOrder[0],
-    );
     expect(initializeClient).not.toHaveBeenCalled();
     expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
       'conversation-123',
@@ -1203,6 +1856,11 @@ describe('ResumableAgentController resume metadata', () => {
     const req = {
       _isAgentTrigger: true,
       user: { id: 'user-123', tenantId: 'tenant-1' },
+      resolvedConversation: {
+        conversationId: 'conversation-123',
+        user: 'user-123',
+        tenantId: 'tenant-1',
+      },
       body: {
         text: 'Run the queued turn.',
         messageId: 'queued-user-message',
@@ -1235,6 +1893,11 @@ describe('ResumableAgentController resume metadata', () => {
     const req = {
       _isAgentTrigger: true,
       user: { id: 'user-123', tenantId: 'tenant-1' },
+      resolvedConversation: {
+        conversationId: 'conversation-123',
+        user: 'user-123',
+        tenantId: 'tenant-1',
+      },
       body: {
         text: 'Run the queued turn.',
         messageId: 'queued-user-message',
@@ -1253,6 +1916,9 @@ describe('ResumableAgentController resume metadata', () => {
     await AgentController(req, res, jest.fn(), initializeClient, null);
     await nextTick();
 
+    const [, options] = sendMessage.mock.calls[0];
+    expect(options.preallocatedUserMessageId).toEqual(expect.any(String));
+    expect(options.preallocatedResponseMessageId).toEqual(expect.any(String));
     expect(mockSettleAgentQueuedTurnExecutionAdmission).toHaveBeenCalledWith(admissionSource, {
       userId: 'user-123',
       tenantId: 'tenant-1',
@@ -1260,6 +1926,8 @@ describe('ResumableAgentController resume metadata', () => {
       clientRequestId: 'queued-delivery-1',
       generationId: 'conversation-123',
       generationCreatedAt: 1000,
+      userMessageId: options.preallocatedUserMessageId,
+      responseMessageId: options.preallocatedResponseMessageId,
     });
     expect(initializeClient.mock.invocationCallOrder[0]).toBeLessThan(
       sendMessage.mock.invocationCallOrder[0],
@@ -1317,64 +1985,63 @@ describe('ResumableAgentController resume metadata', () => {
     );
   });
 
-  it('prefetches conversation state before admission and joins it with job metadata', async () => {
-    let resolveConversation;
-    let signalMetadataStarted;
-    const conversationPromise = new Promise((resolve) => {
-      resolveConversation = resolve;
-    });
-    const metadataStarted = new Promise((resolve) => {
-      signalMetadataStarted = resolve;
-    });
-    mockGetConvo.mockReturnValue(conversationPromise);
-    mockGenerationJobManager.createJob.mockImplementation(() => {
-      signalMetadataStarted();
-      return Promise.resolve({
-        createdAt: 1000,
-        readyPromise: Promise.resolve(),
-        abortController: new AbortController(),
-        emitter: { on: jest.fn() },
-      });
-    });
-    const initializeClient = jest.fn().mockRejectedValue(new Error('stop after startup reads'));
-    const conversationId = 'conversation-123';
+  it('defers a continuation that loses the create fence to a sibling and logs a warning', async () => {
+    mockGetMessages.mockResolvedValue([{ _id: 'persisted-parent' }]);
+    const { JobPredecessorMismatchError } = jest.requireActual('@librechat/api');
+    mockGenerationJobManager.createJob.mockRejectedValue(
+      new JobPredecessorMismatchError({
+        createdAt: 2000,
+        active: true,
+        verified: true,
+        status: 'running',
+        conversationId: 'conversation-123',
+      }),
+    );
     const req = {
+      _isAgentTrigger: true,
       user: { id: 'user-123' },
       body: {
-        text: 'Run independent startup work together.',
-        messageId: 'user-message',
-        parentMessageId: 'parent-message',
-        conversationId,
-        endpointOption: {
-          endpoint: 'agents',
-          modelOptions: { model: 'gpt-4.1' },
-        },
+        text: 'A background tool task is waiting to complete.',
+        messageId: 'wakeup-user-message',
+        parentMessageId: 'persisted-response_',
+        conversationId: 'conversation-123',
+        clientRequestId: 'trigger_sibling_wakeup',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
       },
       config: {},
     };
     const res = createResumableResponse();
+    const initializeClient = jest.fn();
 
-    const controllerPromise = AgentController(req, res, jest.fn(), initializeClient, null);
-    expect(mockGetConvo).toHaveBeenCalledWith('user-123', conversationId);
-    await metadataStarted;
-    await nextTick();
+    await AgentController(req, res, jest.fn(), initializeClient, null);
 
-    expect(mockGetConvo.mock.invocationCallOrder[0]).toBeLessThan(
-      mockCheckAndIncrementPendingRequest.mock.invocationCallOrder[0],
+    expect(mockGenerationJobManager.createJob).toHaveBeenCalledWith(
+      'conversation-123',
+      'user-123',
+      'conversation-123',
+      expect.objectContaining({ rejectActivePredecessor: true }),
     );
-    expect(res.json).toHaveBeenCalledWith({
-      streamId: conversationId,
-      conversationId,
-      generationCreatedAt: 1000,
-      status: 'started',
-      generationProtocolVersion: 1,
-    });
+    expect(res.set).toHaveBeenCalledWith('Retry-After', '1');
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'PARENT_NOT_READY' }));
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      '[ResumableAgentController] Generation predecessor changed before creation',
+      {
+        streamId: 'conversation-123',
+        conversationId: 'conversation-123',
+        continuation: true,
+        active: true,
+        currentCreatedAt: 2000,
+        currentStatus: 'running',
+      },
+    );
+    expect(
+      mockLogger.error.mock.calls.some((call) =>
+        String(call[0]).startsWith('[ResumableAgentController] Initialization error:'),
+      ),
+    ).toBe(false);
     expect(initializeClient).not.toHaveBeenCalled();
-
-    resolveConversation({ createdAt: '2026-06-07T00:00:00.000Z' });
-    await controllerPromise;
-
-    expect(initializeClient).toHaveBeenCalledTimes(1);
+    expect(mockGenerationJobManager.completeJob).not.toHaveBeenCalled();
   });
 
   it('keeps request-scoped MCP connections until resumable initialization finishes', async () => {
@@ -1411,6 +2078,8 @@ describe('ResumableAgentController resume metadata', () => {
       streamId: conversationId,
       conversationId,
       generationCreatedAt: 1000,
+      responseMessageId:
+        mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata.responseMessageId,
       status: 'started',
       generationProtocolVersion: 1,
     });
@@ -2187,7 +2856,8 @@ describe('ResumableAgentController resume metadata', () => {
     };
     const res = { json: jest.fn(), status: jest.fn(() => res), set: jest.fn() };
 
-    await AgentController(req, res, jest.fn(), jest.fn(), null);
+    const generate = jest.fn();
+    await AgentController(req, res, jest.fn(), jest.fn(), generate);
 
     expect(res.json).toHaveBeenCalledWith({
       streamId: 'orig-stream',
@@ -2197,7 +2867,50 @@ describe('ResumableAgentController resume metadata', () => {
       generationProtocolVersion: 1,
     });
     expect(mockGenerationJobManager.createJob).not.toHaveBeenCalled();
+    expect(require('~/test/helpers/titleTasks').titleTasks.admit).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    'honors a reserved new conversation only for server-authenticated triggers (%s)',
+    async (trusted) => {
+      mockGenerationJobManager.claimGeneration.mockImplementation(
+        async (_userId, _requestId, streamId, conversationId) =>
+          wonGenerationClaim({ streamId, conversationId }),
+      );
+      const reserved = '9b78feac-38ac-45a8-b74c-72b3780ff285';
+      const req = {
+        _isAgentTrigger: trusted,
+        user: { id: 'user-123' },
+        body: {
+          _isAgentTrigger: true,
+          text: 'Execute the reserved automation turn.',
+          conversationId: 'new',
+          newConversationId: reserved,
+          clientRequestId: 'trigger-reserved-id',
+          endpointOption: {
+            endpoint: 'agents',
+            agent_id: 'agent-a',
+            modelOptions: { model: 'gpt-4.1' },
+          },
+        },
+        config: {},
+      };
+      const initializeClient = jest.fn().mockRejectedValue(new Error('stop after admission'));
+      await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+
+      expect(mockGenerationJobManager.createJob).toHaveBeenCalled();
+      const [streamId, userId, conversationId] = mockGenerationJobManager.createJob.mock.calls[0];
+      expect(userId).toBe('user-123');
+      expect(streamId).toBe(conversationId);
+      if (trusted) {
+        expect(conversationId).toBe(reserved);
+      } else {
+        expect(conversationId).not.toBe(reserved);
+        expect(conversationId).toMatch(/^[0-9a-f-]{36}$/);
+      }
+    },
+  );
 
   it('derives the same new-conversation stream for a lost-response retry', async () => {
     mockGenerationJobManager.claimGeneration.mockImplementation(
@@ -2709,6 +3422,44 @@ describe('ResumableAgentController resume metadata', () => {
     );
   });
 
+  it("stores a start its subscription refused under the refusal's own code, and writes no turn for it", async () => {
+    const { RunRefusal } = jest.requireActual('@librechat/api');
+    const refusal = new RunRefusal('binding_mismatch', 'agent_1');
+    const initializeClient = jest.fn().mockRejectedValue(refusal);
+    // The body the trigger host builds for a delivery: it names no user message.
+    const req = {
+      _isAgentTrigger: true,
+      user: { id: 'user-123' },
+      body: {
+        text: 'Review the feedback.',
+        clientRequestId: 'trigger_delivery_1',
+        conversationId: 'conversation-123',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+      },
+      config: {},
+    };
+    const res = createResumableResponse();
+
+    await AgentController(req, res, jest.fn(), initializeClient, null);
+
+    // To the run host the refusal is a grant failure and carries that failure's MCP status.
+    expect(refusal.code).toMatch(/^mcp_/);
+    const [streamId, stored, , hooks] = mockGenerationJobManager.completeJob.mock.calls.at(-1);
+    expect(streamId).toBe('conversation-123');
+    // What a pane attached to this job is sent, and the job keeps, names it for what it is.
+    expect(JSON.parse(stored)).toEqual({
+      status: 403,
+      code: 'subscription_run_refused',
+      error: 'subscription_run_refused: binding_mismatch',
+    });
+    expect(stored).not.toContain('mcp_');
+    // The turn itself is not written into the conversation: a trigger's body names no user
+    // message for an error row to hang under.
+    await hooks.beforeErrorPublication();
+    expect(mockSaveMessage).not.toHaveBeenCalled();
+    expect(mockSaveConvo).not.toHaveBeenCalled();
+  });
+
   it('redacts a signed storage URL an initialization failure carries into the log', async () => {
     const signedUrl =
       'https://minio.example.com/bucket/image.png?X-Amz-Credential=secret&X-Amz-Signature=signed';
@@ -2736,6 +3487,137 @@ describe('ResumableAgentController resume metadata', () => {
     expect(message).toContain('AccessDenied reading https://minio.example.com/[redacted]');
     expect(message).not.toContain('X-Amz-Signature');
     expect(JSON.stringify(mockLogger.error.mock.calls)).not.toContain(signedUrl);
+  });
+
+  it('publishes and persists the fallback for a raw generation error under a content policy', async () => {
+    const privateValue = 'PRIVATE-PROMPT-ECHO';
+    const req = {
+      user: { id: 'user-123' },
+      body: {
+        text: 'Fail during generation.',
+        messageId: 'user-msg',
+        conversationId: 'conversation-123',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+      },
+      config: {
+        filters: {
+          messages: {
+            pii: {
+              starterPatterns: [],
+              customPatterns: [{ id: 'secret', label: 'secret', regex: 'NEVER-MATCHES-XYZ' }],
+            },
+          },
+        },
+      },
+    };
+    const client = {
+      options: {},
+      sendMessage: jest.fn().mockRejectedValue(new Error(`Provider echoed ${privateValue}`)),
+    };
+    const initializeClient = jest.fn().mockResolvedValue({ client });
+
+    await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+    await nextTick();
+
+    expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
+      'conversation-123',
+      'Generation failed',
+      1000,
+      expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
+    );
+    expect(mockSaveMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'user-123' }),
+      expect.objectContaining({ error: true, text: 'Generation failed' }),
+      expect.any(Object),
+    );
+    expect(JSON.stringify(mockGenerationJobManager.completeJob.mock.calls)).not.toContain(
+      privateValue,
+    );
+    expect(JSON.stringify(mockSaveMessage.mock.calls)).not.toContain(privateValue);
+  });
+
+  it('redacts credentials and emails from a generation error published and persisted without a content policy', async () => {
+    const secrets = [
+      'sk-proj-PRIVATEKEY123',
+      'PRIVATEHEADER123',
+      'PRIVATESIG123',
+      'PRIVATEAUTH123',
+      'private.user@example.com',
+    ];
+    const rawMessage = [
+      'Incorrect API key provided: sk-proj-PRIVATEKEY123;',
+      'x-api-key: PRIVATEHEADER123;',
+      'token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJQUklWQVRFIn0.PRIVATESIG123;',
+      'owner private.user@example.com;',
+      'Authorization: Basic PRIVATEAUTH123',
+    ].join(' ');
+    const req = {
+      user: { id: 'user-123' },
+      body: {
+        text: 'Fail during generation.',
+        messageId: 'user-msg',
+        conversationId: 'conversation-123',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+      },
+      config: {},
+    };
+    const client = {
+      options: {},
+      sendMessage: jest.fn().mockRejectedValue(new Error(rawMessage)),
+    };
+    const initializeClient = jest.fn().mockResolvedValue({ client });
+
+    await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+    await nextTick();
+
+    const [, published] = mockGenerationJobManager.completeJob.mock.calls[0];
+    expect(published).toContain('Incorrect API key provided');
+    expect(mockSaveMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'user-123' }),
+      expect.objectContaining({ error: true, text: published }),
+      expect.any(Object),
+    );
+    for (const secret of secrets) {
+      expect(JSON.stringify(mockGenerationJobManager.completeJob.mock.calls)).not.toContain(secret);
+      expect(JSON.stringify(mockSaveMessage.mock.calls)).not.toContain(secret);
+    }
+  });
+
+  it('keeps a typed generation error under a content policy so the client can localize it', async () => {
+    const typedError = JSON.stringify({ type: 'no_user_key' });
+    const req = {
+      user: { id: 'user-123' },
+      body: {
+        text: 'Fail during generation.',
+        messageId: 'user-msg',
+        conversationId: 'conversation-123',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+      },
+      config: {
+        filters: {
+          messages: {
+            pii: {
+              starterPatterns: [],
+              customPatterns: [{ id: 'secret', label: 'secret', regex: 'NEVER-MATCHES-XYZ' }],
+            },
+          },
+        },
+      },
+    };
+    const client = {
+      options: {},
+      sendMessage: jest.fn().mockRejectedValue(new Error(typedError)),
+    };
+    const initializeClient = jest.fn().mockResolvedValue({ client });
+
+    await AgentController(req, createResumableResponse(), jest.fn(), initializeClient, null);
+    await nextTick();
+
+    expect(mockSaveMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'user-123' }),
+      expect.objectContaining({ error: true, text: typedError }),
+      expect.any(Object),
+    );
   });
 
   it('publishes a safe image storage failure during generation and releases the request', async () => {
@@ -2781,7 +3663,9 @@ describe('ResumableAgentController resume metadata', () => {
     await nextTick();
 
     const safeError = new AttachmentStorageError();
-    expect(getDownloadStream).toHaveBeenCalledWith(req, file.storageKey);
+    expect(getDownloadStream).toHaveBeenCalledWith(req, file.storageKey, {
+      signal: expect.any(AbortSignal),
+    });
     expect(mockLogger.error).toHaveBeenCalledWith(
       '[ResumableAgentController] Generation error for conversation-123:',
       safeError,
@@ -2858,6 +3742,8 @@ describe('ResumableAgentController resume metadata', () => {
       streamId: 'conversation-123',
       conversationId: 'conversation-123',
       generationCreatedAt: 1000,
+      responseMessageId:
+        mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata.responseMessageId,
       status: 'started',
       generationProtocolVersion: 1,
     });
@@ -3047,6 +3933,23 @@ describe('ResumableAgentController resume metadata', () => {
       expect.objectContaining(DEFAULT_OWNED_CLAIM),
     );
     expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      '[ResumableAgentController] Generation predecessor changed before creation',
+      {
+        streamId: 'conversation-123',
+        conversationId: 'conversation-123',
+        continuation: false,
+        active: true,
+        expectedPredecessorCreatedAt: 1000,
+        currentCreatedAt: 2000,
+        currentStatus: 'running',
+      },
+    );
+    expect(
+      mockLogger.error.mock.calls.some((call) =>
+        String(call[0]).startsWith('[ResumableAgentController] Initialization error:'),
+      ),
+    ).toBe(false);
   });
 
   it('returns a finite fail-closed mismatch when predecessor evidence expired', async () => {
@@ -3225,7 +4128,7 @@ describe('ResumableAgentController resume metadata', () => {
         conversationId: 'conversation-123',
         endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
       },
-      config: {},
+      config: { endpoints: { agents: { promptCache: { stableContext: true } } } },
     };
 
     await AgentController(
@@ -3240,7 +4143,10 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockSaveMessage).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'user-123' }),
       userMessage,
-      expect.objectContaining({ context: expect.stringContaining('resumable user message') }),
+      expect.objectContaining({
+        context: expect.stringContaining('resumable user message'),
+        createdAtOnInsert: new Date(req.turnStartedAt),
+      }),
     );
     expect(mockGenerationJobManager.steering.consumeRecovered).not.toHaveBeenCalled();
     expect(mockGenerationJobManager.publishTerminalClaim).toHaveBeenCalledWith(
@@ -3294,7 +4200,7 @@ describe('ResumableAgentController resume metadata', () => {
         conversationId: 'conversation-123',
         endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
       },
-      config: {},
+      config: { endpoints: { agents: { promptCache: { stableContext: true } } } },
     };
 
     await AgentController(
@@ -3310,7 +4216,10 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockSaveMessage).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'user-123' }),
       userMessage,
-      expect.objectContaining({ context: expect.stringContaining('before HITL pause') }),
+      expect.objectContaining({
+        context: expect.stringContaining('before HITL pause'),
+        createdAtOnInsert: new Date(req.turnStartedAt),
+      }),
     );
     expect(mockGenerationJobManager.steering.consumeRecovered).not.toHaveBeenCalled();
     expect(failArgs).toEqual([
@@ -3480,6 +4389,70 @@ describe('ResumableAgentController resume metadata', () => {
       expect(mockGenerationJobManager.completeJob).not.toHaveBeenCalled();
     },
   );
+
+  it('verifies a reused protected parent without rewriting it when an edited reply pauses', async () => {
+    const userMessage = {
+      messageId: 'existing-user-message',
+      parentMessageId: 'previous-response',
+      conversationId: 'conversation-123',
+      text: 'Canonical user text',
+      isCreatedByUser: true,
+      privacyRevision: 'revision',
+    };
+    mockGetPersistedPrivateTextId.mockResolvedValueOnce('protected-row-id');
+    const client = {
+      options: {},
+      pendingApproval: { actionId: 'edited-pause' },
+      skipSaveUserMessage: false,
+      getSaveOptions: jest.fn(() => ({})),
+      saveMessageToDatabase: jest.fn(),
+      sendMessage: jest.fn(async (_text, options) => {
+        options.onStart(userMessage, 'response-msg');
+        return { messageId: 'response-msg', conversationId: userMessage.conversationId };
+      }),
+    };
+    await AgentController(
+      {
+        user: { id: 'user-123' },
+        config: {},
+        body: {
+          text: 'Edited response.',
+          messageId: userMessage.messageId,
+          responseMessageId: 'old-response',
+          parentMessageId: userMessage.parentMessageId,
+          overrideParentMessageId: userMessage.messageId,
+          editedContent: { index: 0, type: 'text', text: 'Edited response.' },
+          conversationId: userMessage.conversationId,
+          endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+        },
+      },
+      createResumableResponse(),
+      jest.fn(),
+      jest.fn().mockResolvedValue({ client }),
+      null,
+    );
+    await nextTick();
+    await nextTick();
+    expect(mockGetPersistedPrivateTextId).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'user-123',
+        messageId: userMessage.messageId,
+        text: userMessage.text,
+        privacyRevision: userMessage.privacyRevision,
+      }),
+    );
+    expect(client.saveMessageToDatabase).not.toHaveBeenCalled();
+    expect(mockSaveMessage).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        messageId: 'response-msg',
+        unfinished: true,
+      }),
+      expect.anything(),
+    );
+    expect(mockGenerationJobManager.approvals.finishPausePersistence).toHaveBeenCalled();
+    expect(mockGenerationJobManager.failPausePersistence).not.toHaveBeenCalled();
+  });
 
   it('does not let generic cleanup touch a newer generation after paused persistence loses ownership', async () => {
     let signalPauseFailed;
@@ -3681,6 +4654,95 @@ describe('ResumableAgentController resume metadata', () => {
       }
     }
 
+    it.each(['history', 'exact-model'])(
+      'does not persist a protected turn rejected by %s policy during terminal recovery',
+      async (boundary) => {
+        const api = jest.requireActual('@librechat/api');
+        const req = createFailedRequest({
+          text: 'alice@example.com',
+          clientRequestId: `private-error-${boundary}`,
+        });
+        req.path = '/';
+        const filters = {
+          messages: {
+            pii: {
+              action: 'redact',
+              fields: ['text'],
+              starterPatterns: [],
+              customPatterns: [
+                { id: 'email', label: 'Email', regex: 'alice@example\\.com', category: 'email' },
+              ],
+            },
+          },
+        };
+        const next = jest.fn();
+        api.createPrivateTextIngress({
+          getFilters: () => filters,
+          getLegacyPii: () => undefined,
+          getKey: () => 'ab'.repeat(32),
+        })(req, { status: jest.fn().mockReturnThis(), json: jest.fn() }, next);
+        expect(next).toHaveBeenCalledTimes(1);
+        const rejection = new api.ContentFilterError({
+          detectorId: 'pii-pattern',
+          ruleId: 'secret',
+          label: 'secret',
+          source: 'message',
+          field: 'text',
+          provenance: 'user',
+          fragmentId: boundary,
+          fragmentPath: '/text',
+        });
+        const client = {
+          options: {},
+          sendMessage: jest.fn(async () => {
+            throw rejection;
+          }),
+        };
+        await AgentController(
+          req,
+          createResumableResponse(),
+          jest.fn(),
+          jest.fn().mockResolvedValue({ client }),
+          null,
+        );
+        await flushBackgroundGeneration();
+        expect(client.sendMessage).toHaveBeenCalledTimes(1);
+        expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
+          conversationId,
+          rejection.message,
+          1000,
+          expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
+        );
+        expect(mockSaveMessage).not.toHaveBeenCalled();
+        expect(mockSaveConvo).not.toHaveBeenCalled();
+        expect(mockStampConvoLastResponse).not.toHaveBeenCalled();
+      },
+    );
+
+    it('does not persist an oversized raw identity after a post-ack initialization failure', async () => {
+      const req = createFailedRequest({
+        conversationId: undefined,
+        messageId: '_'.repeat(80_000) + 'X',
+      });
+      const res = createResumableResponse();
+      const initializeClient = jest.fn(async () => {
+        expect(res.json).toHaveBeenCalled();
+        throw new Error('The model "gpt-4o" is not available.');
+      });
+
+      await AgentController(req, res, jest.fn(), initializeClient, null);
+
+      expect(initializeClient).toHaveBeenCalledTimes(1);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
+        expect.any(String),
+        'The model "gpt-4o" is not available.',
+        1000,
+        expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
+      );
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+      expect(mockSaveConvo).not.toHaveBeenCalled();
+    });
+
     it('persists an initialization failure before terminal error publication', async () => {
       const events = [];
       mockSaveConvo.mockImplementation(async () => {
@@ -3814,6 +4876,172 @@ describe('ResumableAgentController resume metadata', () => {
       );
     });
 
+    it.each(['a'.repeat(256) + '_', 'a'.repeat(257)])(
+      'persists a failed compaction without overwriting a maximum-length anchor',
+      async (anchorId) => {
+        mockGetMessages.mockImplementation(async ({ messageId }) =>
+          messageId === anchorId ? [{ _id: 'persisted-anchor' }] : [],
+        );
+        const client = {
+          options: {},
+          sendMessage: jest.fn(async (_text, options) => {
+            options.onStart(
+              { messageId: anchorId, conversationId, text: '' },
+              'compaction-response',
+            );
+            throw new Error('compaction failed');
+          }),
+        };
+
+        await AgentController(
+          createFailedRequest({ compact: true, messageId: anchorId, parentMessageId: anchorId }),
+          createResumableResponse(),
+          jest.fn(),
+          jest.fn().mockResolvedValue({ client }),
+          null,
+        );
+        await flushBackgroundGeneration();
+
+        expect(client.sendMessage).toHaveBeenCalledTimes(1);
+        expect(mockSaveMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ userId: 'user-123' }),
+          expect.objectContaining({
+            messageId: 'compaction-response',
+            parentMessageId: anchorId,
+            error: true,
+          }),
+          expect.any(Object),
+        );
+        expect(mockSaveMessage.mock.calls.map(([, message]) => message.messageId)).not.toContain(
+          anchorId,
+        );
+        const { validateChatMessageIds } = jest.requireActual(
+          '../../../../../packages/api/src/middleware/messageIds',
+        );
+        const responseId = mockSaveMessage.mock.calls.find(([, message]) => message.error)[1]
+          .messageId;
+        const next = jest.fn();
+        const res = createResumableResponse();
+        validateChatMessageIds(
+          { body: { compact: true, messageId: responseId, parentMessageId: responseId } },
+          res,
+          next,
+        );
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(res.status).not.toHaveBeenCalledWith(400);
+      },
+    );
+
+    it('keeps repeated failed compactions admissible without rewriting their anchors', async () => {
+      let anchorId = 'a'.repeat(257);
+      const rows = new Map([[anchorId, { _id: 'original-anchor', messageId: anchorId }]]);
+      mockGetMessages.mockImplementation(async ({ messageId }) =>
+        rows.has(messageId) ? [rows.get(messageId)] : [],
+      );
+      mockSaveMessage.mockImplementation(async (_ctx, message) => {
+        rows.set(message.messageId, message);
+        return message;
+      });
+      const { validateChatMessageIds } = jest.requireActual(
+        '../../../../../packages/api/src/middleware/messageIds',
+      );
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const originalAnchor = rows.get(anchorId);
+        const request = createFailedRequest({
+          compact: true,
+          messageId: anchorId,
+          parentMessageId: anchorId,
+        });
+        const res = createResumableResponse();
+        const next = jest.fn();
+        validateChatMessageIds(request, res, next);
+        expect(next).toHaveBeenCalledTimes(1);
+        const client = {
+          options: {},
+          sendMessage: jest.fn(async (_text, options) => {
+            options.onStart(
+              { messageId: anchorId, conversationId, text: '' },
+              `compaction-response-${attempt}`,
+            );
+            throw new Error('compaction failed');
+          }),
+        };
+        await AgentController(
+          request,
+          res,
+          jest.fn(),
+          jest.fn().mockResolvedValue({ client }),
+          null,
+        );
+        await flushBackgroundGeneration();
+
+        const saved = mockSaveMessage.mock.calls.at(-1)[1];
+        expect(mockSaveMessage).toHaveBeenCalledTimes(attempt + 1);
+        expect(saved.messageId).not.toBe(anchorId);
+        expect(saved.messageId.length).toBeLessThanOrEqual(257);
+        expect(saved.parentMessageId).toBe(anchorId);
+        expect(rows.get(anchorId)).toBe(originalAnchor);
+        anchorId = saved.messageId;
+      }
+      expect(mockDecrementPendingRequest).toHaveBeenCalledTimes(3);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledTimes(3);
+    });
+
+    it('announces resolved skills at turn start and preserves them in resume metadata', async () => {
+      const skills = {
+        manualSkills: ['manual-skill'],
+        alwaysAppliedSkills: ['resolved-always-skill'],
+      };
+      const client = {
+        options: {},
+        sendMessage: jest.fn(async (_text, options) => {
+          options.onStart(
+            {
+              messageId: 'server-user',
+              conversationId,
+              text: 'Hello with skills',
+              isCreatedByUser: true,
+              ...skills,
+            },
+            'server-response',
+          );
+          throw new Error('stopped after start');
+        }),
+      };
+
+      await AgentController(
+        createFailedRequest({
+          manualSkills: ['unvalidated-manual'],
+          alwaysAppliedSkills: ['untrusted-always'],
+        }),
+        createResumableResponse(),
+        jest.fn(),
+        jest.fn().mockResolvedValue({ client }),
+        null,
+      );
+      await flushBackgroundGeneration();
+
+      expect(mockGenerationJobManager.emitChunk).toHaveBeenCalledWith(
+        conversationId,
+        expect.objectContaining({
+          created: true,
+          message: expect.objectContaining(skills),
+          /** A plain new turn states only the id its reply is stored under. */
+          turn: { responseMessageId: 'server-response' },
+        }),
+        expect.any(Object),
+      );
+      expect(mockGenerationJobManager.updateMetadata).toHaveBeenCalledWith(
+        conversationId,
+        expect.objectContaining({
+          responseMessageId: 'server-response',
+          userMessage: expect.objectContaining(skills),
+        }),
+        1000,
+      );
+    });
+
     it('uses the live user identity after generation starts', async () => {
       const serverUserMessage = {
         messageId: 'server-user',
@@ -3885,6 +5113,7 @@ describe('ResumableAgentController resume metadata', () => {
         messageId: 'server-user_',
         runId: 'server-response-uuid',
         runCreated: true,
+        isTemporary: false,
       });
       expect(errorRow).toMatchObject({ error: true, isCreatedByUser: false, ...traceFields });
     });
@@ -3967,7 +5196,70 @@ describe('ResumableAgentController resume metadata', () => {
       expect(mockSaveConvo).not.toHaveBeenCalled();
     });
 
-    it('creates the conversation row for a failed first turn', async () => {
+    it.each([false, true])(
+      'creates the conversation row for a failed first turn (authorized project: %s)',
+      async (hasAuthorizedProject) => {
+        const res = createResumableResponse();
+        mockGenerationJobManager.claimGeneration.mockImplementation(
+          async (_userId, _clientRequestId, streamId, claimedConversationId) =>
+            wonGenerationClaim({ streamId, conversationId: claimedConversationId }),
+        );
+        const req = createFailedRequest({
+          conversationId: undefined,
+          clientRequestId: 'failed-new-conversation',
+          agent_id: 'unverified-agent',
+          parentMessageId: '00000000-0000-0000-0000-000000000000',
+          endpointOption: {
+            endpoint: 'azureOpenAI',
+            agent_id: 'unverified-agent',
+            modelOptions: { model: 'gpt-4o' },
+            ...(hasAuthorizedProject && { chatProjectId: '507f1f77ebcf86cd799439011' }),
+          },
+        });
+        if (hasAuthorizedProject) {
+          req.chatProjectContext = {
+            projectId: '507f1f77bcf86cd799439012',
+            contextRevision: 0,
+            instructions: '',
+            file_ids: [],
+          };
+        }
+
+        await AgentController(
+          req,
+          res,
+          jest.fn(),
+          jest.fn().mockRejectedValue(new Error('model unavailable')),
+          null,
+        );
+
+        const mintedConversationId = res.json.mock.calls[0][0].conversationId;
+        expect(mockSaveMessage).toHaveBeenCalledWith(
+          expect.any(Object),
+          expect.objectContaining({
+            messageId: 'user-message_',
+            conversationId: mintedConversationId,
+          }),
+          expect.any(Object),
+        );
+        expect(mockSaveConvo).toHaveBeenCalledWith(
+          expect.objectContaining({ userId: 'user-123' }),
+          expect.objectContaining({
+            conversationId: mintedConversationId,
+            endpoint: 'azureOpenAI',
+            model: 'gpt-4o',
+          }),
+          expect.objectContaining({ initialAgentId: null }),
+        );
+        const savedConversation = mockSaveConvo.mock.calls[0][1];
+        if (hasAuthorizedProject) {
+          expect(savedConversation.chatProjectId).toBe('507f1f77bcf86cd799439012');
+        } else {
+          expect(savedConversation).not.toHaveProperty('chatProjectId');
+        }
+      },
+    );
+    it('persists the normalized code-environment decision on a failed first turn', async () => {
       const res = createResumableResponse();
       mockGenerationJobManager.claimGeneration.mockImplementation(
         async (_userId, _clientRequestId, streamId, claimedConversationId) =>
@@ -3975,14 +5267,13 @@ describe('ResumableAgentController resume metadata', () => {
       );
       const req = createFailedRequest({
         conversationId: undefined,
-        clientRequestId: 'failed-new-conversation',
+        clientRequestId: 'failed-code-environment',
         agent_id: 'unverified-agent',
         parentMessageId: '00000000-0000-0000-0000-000000000000',
         endpointOption: {
           endpoint: 'azureOpenAI',
           agent_id: 'unverified-agent',
           modelOptions: { model: 'gpt-4o' },
-          chatProjectId: '507f1f77bcf86cd799439011',
         },
         codeEnvironmentMode: 'attached',
         codeWorkspaces: [{ environmentId: 'personal-vm', workspaceId: 'project-a' }],
@@ -3998,21 +5289,10 @@ describe('ResumableAgentController resume metadata', () => {
       await AgentController(req, res, jest.fn(), initializeClient, null);
 
       const mintedConversationId = res.json.mock.calls[0][0].conversationId;
-      expect(mockSaveMessage).toHaveBeenCalledWith(
-        expect.any(Object),
-        expect.objectContaining({
-          messageId: 'user-message_',
-          conversationId: mintedConversationId,
-        }),
-        expect.any(Object),
-      );
       expect(mockSaveConvo).toHaveBeenCalledWith(
-        expect.objectContaining({ userId: 'user-123' }),
+        expect.any(Object),
         expect.objectContaining({
           conversationId: mintedConversationId,
-          endpoint: 'azureOpenAI',
-          model: 'gpt-4o',
-          chatProjectId: '507f1f77bcf86cd799439011',
           codeEnvironmentMode: 'attached',
           codeWorkspaces: [{ environmentId: 'personal-vm', workspaceId: 'project-a' }],
         }),
@@ -4082,6 +5362,128 @@ describe('ResumableAgentController resume metadata', () => {
       );
     });
   });
+  describe('agent project preflight', () => {
+    beforeEach(() => {
+      mockGenerationJobManager.claimGeneration.mockImplementation(
+        async (_userId, _clientRequestId, streamId, conversationId) =>
+          wonGenerationClaim({ streamId, conversationId }),
+      );
+    });
+
+    const createProjectRequest = ({ conversationId, clientRequestId = 'project-preflight' }) => ({
+      user: { id: 'user-123', tenantId: 'tenant-1' },
+      body: {
+        text: 'Use the selected project.',
+        messageId: 'project-user-message',
+        clientRequestId,
+        ...(conversationId !== undefined && { conversationId }),
+        endpointOption: {
+          endpoint: 'agents',
+          modelOptions: { model: 'gpt-4o' },
+          chatProjectId: 'project-1',
+        },
+      },
+      config: {},
+    });
+
+    it('rejects a new conversation whose requested project is missing before creating a job', async () => {
+      mockGetConvo.mockResolvedValue({ user: 'user-123', tenantId: 'tenant-1' });
+      mockGetChatProject.mockResolvedValue(null);
+      const initializeClient = jest.fn();
+      const res = createResumableResponse();
+
+      await AgentController(createProjectRequest({}), res, jest.fn(), initializeClient, null);
+
+      expect(res.status).toHaveBeenCalledWith(404);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'Conversation context unavailable' }),
+      );
+      expect(mockGenerationJobManager.createJob).not.toHaveBeenCalled();
+      expect(initializeClient).not.toHaveBeenCalled();
+
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+      expect(mockSaveConvo).not.toHaveBeenCalled();
+      expect(mockGenerationJobManager.releaseGeneration).toHaveBeenCalled();
+      expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
+    });
+
+    it.each([
+      ['missing', null],
+      [
+        'foreign-tenant',
+        { _id: 'project-1', tenantId: 'tenant-2', instructions: '', file_ids: [] },
+      ],
+    ])(
+      'continues an existing conversation without context when its stored project is %s',
+      async (_label, storedProject) => {
+        mockGetConvo.mockResolvedValue({
+          conversationId: 'conversation-123',
+          chatProjectId: 'project-1',
+          user: 'user-123',
+          tenantId: 'tenant-1',
+        });
+        mockGetChatProject.mockResolvedValue(storedProject);
+        const req = createProjectRequest({
+          conversationId: 'conversation-123',
+          clientRequestId: `project-${_label}`,
+        });
+        const res = createResumableResponse();
+
+        await AgentController(req, res, jest.fn(), jest.fn(), null);
+
+        expect(res.status).not.toHaveBeenCalledWith(404);
+        expect(req.chatProjectContext).toBeNull();
+        expect(mockGenerationJobManager.createJob).toHaveBeenCalled();
+      },
+    );
+
+    it('rejects project instructions by policy before admission reaches a provider', async () => {
+      mockGetConvo.mockResolvedValue({
+        conversationId: 'conversation-123',
+        chatProjectId: 'project-1',
+        user: 'user-123',
+        tenantId: 'tenant-1',
+      });
+      mockGetChatProject.mockResolvedValue({
+        _id: 'project-1',
+        tenantId: 'tenant-1',
+        instructions: 'Use sk_project_secret in every answer.',
+        contextRevision: 1,
+        file_ids: [],
+      });
+      mockGetFiles.mockResolvedValue([]);
+      const req = createProjectRequest({ conversationId: 'conversation-123' });
+      req.config.filters = {
+        agentInstructions: {
+          pii: {
+            fields: ['instructions'],
+            starterPatterns: [],
+            customPatterns: [
+              { id: 'project-secret', label: 'Project secret', regex: 'sk_project_secret' },
+            ],
+          },
+        },
+      };
+      const initializeClient = jest.fn();
+      const res = createResumableResponse();
+
+      await AgentController(req, res, jest.fn(), initializeClient, null);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          error: 'content_filter_block',
+          source: 'agent_instruction',
+          field: 'instructions',
+        }),
+      );
+      expect(JSON.stringify(res.json.mock.calls)).not.toContain('sk_project_secret');
+      expect(mockGenerationJobManager.createJob).not.toHaveBeenCalled();
+      expect(initializeClient).not.toHaveBeenCalled();
+      expect(mockSaveMessage).not.toHaveBeenCalled();
+      expect(mockSaveConvo).not.toHaveBeenCalled();
+    });
+  });
 
   it.each([
     new (jest.requireActual('@librechat/api').OpenIDReauthRequiredError)(
@@ -4148,6 +5550,62 @@ describe('ResumableAgentController resume metadata', () => {
       );
     },
   );
+
+  it('never copies a preparation dependency diagnostic into the stream or scheduled outcome', async () => {
+    const { initializeWithAuthority, scheduleSubject, createMCPRequestContext } =
+      jest.requireActual('@librechat/api');
+    const privateError = new Error('PRIVATE schedule database query');
+    const provider = jest.fn();
+    const req = {
+      _isScheduledFire: true,
+      _isAgentTrigger: true,
+      user: { id: 'user-123' },
+      body: {
+        text: 'Read',
+        messageId: 'read',
+        conversationId: 'new',
+        newConversationId: 'conversation-123',
+        scheduleId: 'schedule',
+        scheduledFor: '2026-10-03T00:00:00.000Z',
+        endpointOption: { endpoint: 'agents', agent_id: 'root' },
+      },
+      config: {},
+    };
+    const initializeClient = ({ signal }) =>
+      initializeWithAuthority(
+        { req, signal, context: createMCPRequestContext() },
+        [
+          scheduleSubject(() => ({
+            resolve: async () => {
+              throw privateError;
+            },
+          })),
+        ],
+        provider,
+      );
+    const res = createResumableResponse();
+    await AgentController(req, res, jest.fn(), initializeClient, null);
+    expect(provider).not.toHaveBeenCalled();
+    expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
+      'conversation-123',
+      expect.stringContaining('dependency_unavailable'),
+      1000,
+      expect.anything(),
+    );
+    expect(mockRecordScheduleOutcome).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'error',
+        error: expect.stringContaining('dependency_unavailable'),
+      }),
+    );
+    expect(
+      JSON.stringify([
+        mockGenerationJobManager.completeJob.mock.calls,
+        mockRecordScheduleOutcome.mock.calls,
+        res.json.mock.calls,
+      ]),
+    ).not.toContain('PRIVATE');
+  });
 
   it('finalizes the failed job before releasing the idempotency claim', async () => {
     mockGenerationJobManager.claimGeneration.mockResolvedValue(wonGenerationClaim());
@@ -4363,6 +5821,105 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockDisposeClient).toHaveBeenCalledWith(client);
   });
 
+  it.each([
+    ['a reply', [{ type: 'text', text: 'Done.' }], { status: 'success' }],
+    [
+      'a model failure shown as an error part',
+      [{ type: 'error', error: '{"type":"model_rate_limit","info":"PRIVATE gateway wording"}' }],
+      { status: 'error', error: 'Scheduled run ended with an error response' },
+    ],
+  ])(
+    'settles a scheduled run that ended in %s by its response',
+    async (_label, content, outcome) => {
+      const userMessage = {
+        messageId: 'user-msg',
+        parentMessageId: '00000000-0000-0000-0000-000000000000',
+        conversationId: 'conversation-123',
+        text: 'Run the scheduled digest.',
+      };
+      const terminalClaim = {
+        streamId: 'conversation-123',
+        createdAt: 1000,
+        status: 'complete',
+        persistencePending: true,
+        drainedSteers: [],
+      };
+      mockGenerationJobManager.getJob.mockResolvedValue({ createdAt: 1000, status: 'running' });
+      mockGenerationJobManager.claimTerminalJob.mockResolvedValue(terminalClaim);
+      let signalFinished;
+      const finished = new Promise((resolve) => {
+        signalFinished = resolve;
+      });
+      mockGenerationJobManager.finishTerminalJob.mockImplementation(async () => signalFinished());
+      const client = {
+        options: {},
+        savedMessageIds: new Set(),
+        skipSaveUserMessage: false,
+        sendMessage: jest.fn(async (_text, options) => {
+          options.onStart(userMessage, 'response-msg');
+          return {
+            messageId: 'response-msg',
+            parentMessageId: userMessage.messageId,
+            conversationId: 'conversation-123',
+            content,
+            databasePromise: Promise.resolve({
+              conversation: { conversationId: 'conversation-123', title: 'Existing' },
+            }),
+          };
+        }),
+      };
+      const req = {
+        _isScheduledFire: true,
+        _isAgentTrigger: true,
+        user: { id: 'user-123' },
+        body: {
+          text: userMessage.text,
+          messageId: userMessage.messageId,
+          parentMessageId: userMessage.parentMessageId,
+          conversationId: 'new',
+          newConversationId: 'conversation-123',
+          scheduleId: 'schedule-1',
+          scheduledFor: '2026-08-17T12:00:00.000Z',
+          endpointOption: { endpoint: 'agents', agent_id: 'agent-1' },
+        },
+        config: {},
+      };
+
+      await AgentController(
+        req,
+        createResumableResponse(),
+        jest.fn(),
+        jest.fn().mockResolvedValue({ client }),
+        null,
+      );
+      await finished;
+      await nextTick();
+
+      expect(mockRecordScheduleOutcome).toHaveBeenCalledTimes(1);
+      expect(mockRecordScheduleOutcome).toHaveBeenCalledWith({
+        scheduleId: 'schedule-1',
+        scheduledFor: '2026-08-17T12:00:00.000Z',
+        streamId: 'conversation-123',
+        jobCreatedAt: 1000,
+        conversationId: 'conversation-123',
+        clearConversationId: false,
+        ...outcome,
+      });
+      expect(JSON.stringify(mockRecordScheduleOutcome.mock.calls)).not.toContain('PRIVATE');
+      // The failed turn still completes its job: the error part is how it reports the failure.
+      expect(mockGenerationJobManager.claimTerminalJob).toHaveBeenCalledWith(
+        'conversation-123',
+        'complete',
+        undefined,
+        1000,
+        { persistencePending: true },
+      );
+      expect(mockRecordScheduleOutcome.mock.invocationCallOrder[0]).toBeLessThan(
+        mockGenerationJobManager.publishTerminalClaim.mock.invocationCallOrder[0],
+      );
+    },
+  );
+
   it('claims terminal ownership before FINAL and always finishes the winning claim', async () => {
     const userMessage = {
       messageId: 'user-msg',
@@ -4446,6 +6003,8 @@ describe('ResumableAgentController resume metadata', () => {
     );
     expect(mockGenerationJobManager.completeJob).not.toHaveBeenCalled();
     expect(mockGenerationJobManager.steering.closeAndDrain).not.toHaveBeenCalled();
+    // An ordinary turn has no schedule to settle, whatever its response holds.
+    expect(mockRecordScheduleOutcome).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -4551,6 +6110,271 @@ describe('ResumableAgentController resume metadata', () => {
     },
   );
 
+  it.each([false, true])(
+    'settles an escaped compaction failure before cleanup (required write fails: %s)',
+    async (failWrite) => {
+      const { GenerationJobManagerClass } = jest.requireActual('@librechat/api');
+      const manager = new GenerationJobManagerClass();
+      const store = manager.getJobStore();
+      const streamId = 'conversation-123';
+      const content = [{ type: 'think', think: 'Choosing what to summarize' }];
+      const anchor = { messageId: 'anchor', conversationId: streamId, text: 'Keep this' };
+      const rows = new Map([[anchor.messageId, anchor]]);
+      let job;
+      let registration;
+      let failedWriteRecord;
+      mockGenerationJobManager.createJob.mockImplementation(async (...args) => {
+        job = await manager.createJob(...args);
+        registration = jest.spyOn(job.emitter, 'on');
+        return job;
+      });
+      mockGenerationJobManager.getJobStore.mockReturnValue(store);
+      mockGenerationJobManager.getResumeState.mockImplementation(
+        manager.getResumeState.bind(manager),
+      );
+      mockGenerationJobManager.updateMetadata.mockImplementation(
+        manager.updateMetadata.bind(manager),
+      );
+      mockGenerationJobManager.completeJob.mockImplementation(manager.completeJob.bind(manager));
+      mockGetMessages.mockImplementation(async ({ messageId }) =>
+        rows.has(messageId) ? [rows.get(messageId)] : [],
+      );
+      mockSaveMessage.mockImplementation(async (_context, message, options) => {
+        if (failWrite && options.context.endsWith('finalize failed compaction turn')) {
+          failedWriteRecord = { ...(await store.getJob(streamId)) };
+          return undefined;
+        }
+        const saved = { ...rows.get(message.messageId), ...message };
+        rows.set(message.messageId, saved);
+        return saved;
+      });
+      const client = {
+        options: {},
+        sendMessage: jest.fn(async (_text, options) => {
+          options.onStart(anchor, 'response-msg');
+          await manager.updateMetadata(
+            streamId,
+            { responseMessageId: 'response-msg', userMessage: anchor },
+            job.createdAt,
+          );
+          manager.setContentParts(streamId, content);
+          const [, disconnect] = registration.mock.calls.find(
+            ([event]) => event === 'allSubscribersLeft',
+          );
+          await disconnect(content);
+          expect(rows.get('response-msg')).toMatchObject({ unfinished: true, error: false });
+          // The inner handler's stop check throws on this non-Error rejection.
+          throw null;
+        }),
+      };
+      const finish = jest.spyOn(manager, 'finishTerminalJob');
+      try {
+        await AgentController(
+          {
+            user: { id: 'user-123' },
+            body: {
+              text: '',
+              compact: true,
+              messageId: anchor.messageId,
+              parentMessageId: anchor.messageId,
+              conversationId: streamId,
+              endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+            },
+            config: {},
+          },
+          createResumableResponse(),
+          jest.fn(),
+          jest.fn().mockResolvedValue({ client }),
+          null,
+        );
+        await nextTick();
+
+        expect(mockLogger.error).toHaveBeenCalledWith(
+          expect.stringContaining('Unhandled error in background generation'),
+          { type: 'Error' },
+        );
+        if (failWrite) {
+          expect(failedWriteRecord).toMatchObject({
+            status: 'error',
+            terminalPersistencePending: true,
+          });
+        }
+        const record = await store.getJob(streamId);
+        expect(record).toMatchObject({ status: 'error' });
+        expect(record.terminalPersistencePending).not.toBe(true);
+        expect(JSON.parse(record.finalEvent)).toMatchObject({ final: true, reconcile: true });
+        expect(rows.get(anchor.messageId)).toBe(anchor);
+        expect(rows.get('response-msg')).toMatchObject({
+          messageId: 'response-msg',
+          parentMessageId: anchor.messageId,
+          unfinished: false,
+          error: true,
+          content: expect.arrayContaining([
+            expect.objectContaining({ type: 'error', initiatedBy: 'user' }),
+          ]),
+        });
+        const writes = mockSaveMessage.mock.calls;
+        const settled = writes.findIndex(
+          ([, message, options]) =>
+            message.unfinished === false &&
+            options.context.endsWith(
+              failWrite ? 'disconnect snapshot' : 'finalize failed compaction turn',
+            ),
+        );
+        expect(settled).toBeGreaterThan(0);
+        expect(finish).toHaveBeenCalledTimes(1);
+        expect(mockSaveMessage.mock.invocationCallOrder[settled]).toBeLessThan(
+          finish.mock.invocationCallOrder[0],
+        );
+        expect(mockDisposeClient).toHaveBeenCalledWith(client);
+        expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
+      } finally {
+        await manager.destroy({ settlementBudgetMs: 0 });
+      }
+    },
+  );
+
+  it('promotes a live compaction snapshot once its terminal write settles for reconciliation', async () => {
+    mockGetConvo.mockResolvedValue({
+      conversationId: 'conversation-123',
+      messageHistoryRevision: 'observed',
+    });
+    const userMessage = {
+      messageId: 'user-msg',
+      parentMessageId: 'parent-msg',
+      conversationId: 'conversation-123',
+      text: '',
+    };
+    const textPart = { type: 'text', text: 'Partial summary' };
+    let jobRecord = { createdAt: 1000, status: 'running' };
+    let allSubscribersLeftHandler;
+    mockGenerationJobManager.createJob.mockResolvedValue({
+      createdAt: 1000,
+      metadata: { providerExecutionId: 'provider-segment-1', providerDrained: true },
+      readyPromise: Promise.resolve(),
+      abortController: new AbortController(),
+      emitter: {
+        on: jest.fn((event, handler) => {
+          if (event === 'allSubscribersLeft') {
+            allSubscribersLeftHandler = handler;
+          }
+        }),
+      },
+    });
+    mockGenerationJobManager.getJobStore.mockReturnValue({
+      getJob: jest.fn(async () => jobRecord),
+      getContentParts: jest.fn(async () => ({ content: [textPart] })),
+    });
+    mockGenerationJobManager.getResumeState.mockResolvedValue({
+      conversationId: 'conversation-123',
+      responseMessageId: 'response-msg',
+      userMessage: { messageId: userMessage.messageId },
+    });
+    mockGenerationJobManager.publishTerminalClaim.mockImplementation(async (_claim, finalEvent) => {
+      if (finalEvent == null) {
+        jobRecord = {
+          createdAt: 1000,
+          status: 'complete',
+          finalEvent: JSON.stringify({ final: true, reconcile: true }),
+        };
+      }
+      return { finalEvent, persistenceFailed: finalEvent == null };
+    });
+    mockGetMessages.mockImplementation(async ({ messageId }) => {
+      if (messageId === userMessage.messageId) {
+        return [{ _id: 'anchor' }];
+      }
+      return messageId === 'response-msg' ? [{ _id: 'live-row', unfinished: true }] : [];
+    });
+    let signalPromoted;
+    const promoted = new Promise((resolve) => {
+      signalPromoted = resolve;
+    });
+    let signalFinished;
+    const finished = new Promise((resolve) => {
+      signalFinished = resolve;
+    });
+    mockGenerationJobManager.finishTerminalJob.mockImplementation(async () => signalFinished());
+    mockSaveMessage.mockImplementation(async (_reqCtx, message) => {
+      if (message?.messageId === userMessage.messageId) {
+        return {};
+      }
+      if (message?.unfinished === false && message?.error === false) {
+        signalPromoted(message);
+        return {};
+      }
+      /** The live snapshot lands; the completed response write does not. */
+      return message?.unfinished === true ? {} : undefined;
+    });
+    const client = {
+      options: {},
+      savedMessageIds: new Set(['response-msg']),
+      skipSaveUserMessage: false,
+      sendMessage: jest.fn(async (_text, options) => {
+        options.onStart(userMessage, 'response-msg');
+        await allSubscribersLeftHandler([textPart]);
+        return {
+          messageId: 'response-msg',
+          parentMessageId: userMessage.messageId,
+          conversationId: 'conversation-123',
+          content: [textPart],
+          databasePromise: Promise.resolve({
+            conversation: { conversationId: 'conversation-123', title: 'Existing' },
+          }),
+        };
+      }),
+    };
+    const req = {
+      user: { id: 'user-123' },
+      body: {
+        text: '',
+        compact: true,
+        messageId: userMessage.messageId,
+        parentMessageId: userMessage.messageId,
+        conversationId: 'conversation-123',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+      },
+      config: {},
+    };
+
+    await AgentController(
+      req,
+      createResumableResponse(),
+      jest.fn(),
+      jest.fn().mockResolvedValue({ client }),
+      null,
+    );
+    expect(mockGenerationJobManager.updateMetadata).toHaveBeenCalledWith(
+      'conversation-123',
+      { messageHistoryRevision: 'observed' },
+      1000,
+    );
+    const [promotedRow] = await Promise.all([promoted, finished]);
+
+    const snapshotWrites = mockSaveMessage.mock.calls
+      .map(([, message]) => message)
+      .filter((message) => message.messageId === 'response-msg' && message.unfinished != null);
+    expect(snapshotWrites[0]).toMatchObject({ unfinished: true, error: false });
+    expect(promotedRow).toMatchObject({
+      messageId: 'response-msg',
+      parentMessageId: userMessage.messageId,
+      unfinished: false,
+      error: false,
+    });
+    expect(mockGenerationJobManager.publishTerminalClaim).toHaveBeenCalledWith(
+      expect.anything(),
+      null,
+    );
+    /** Terminal cleanup releases the content and resume state the plan reads. */
+    const promotedOrder =
+      mockSaveMessage.mock.invocationCallOrder[
+        mockSaveMessage.mock.calls.findIndex(([, message]) => message === promotedRow)
+      ];
+    expect(promotedOrder).toBeLessThan(
+      mockGenerationJobManager.finishTerminalJob.mock.invocationCallOrder[0],
+    );
+  });
+
   it('suppresses the completed response write when Stop already won terminal ownership', async () => {
     const userMessage = {
       messageId: 'user-msg',
@@ -4641,6 +6465,97 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockGenerationJobManager.finishTerminalJob).not.toHaveBeenCalled();
   });
 
+  describe.each([
+    ['settles an event run that Stop ended', true],
+    ['leaves a replaced generation for its winner', false],
+  ])('when Stop or a replacement wins terminal ownership, it %s', (_name, stopped) => {
+    // Either winner aborts the turn's signal, as the real manager does: only the job left
+    // behind tells a Stop (this generation, aborted) from a replacement (a newer one).
+    it('records the outcome only for a stopped generation', async () => {
+      const settleTriggeredRun = require('~/server/services/Events/settle');
+      settleTriggeredRun.mockClear();
+      const abortController = new AbortController();
+      mockGenerationJobManager.createJob.mockResolvedValueOnce({
+        createdAt: 1000,
+        metadata: { checkpointNamespace: '1000' },
+        readyPromise: Promise.resolve(),
+        abortController,
+        emitter: { on: jest.fn() },
+      });
+      mockGenerationJobManager.claimTerminalJob.mockImplementation(async () => {
+        abortController.abort();
+        mockGenerationJobManager.getJob.mockResolvedValue(
+          stopped ? { createdAt: 1000, status: 'aborted' } : { createdAt: 2000, status: 'running' },
+        );
+        return null;
+      });
+      const userMessage = {
+        messageId: 'user-msg',
+        parentMessageId: 'parent-msg',
+        conversationId: 'conversation-123',
+        text: 'Stop me.',
+      };
+      const client = {
+        options: {},
+        savedMessageIds: new Set(),
+        skipSaveUserMessage: false,
+        sendMessage: jest.fn(async (_text, options) => {
+          options.onStart(userMessage, 'response-msg');
+          const response = {
+            messageId: 'response-msg',
+            parentMessageId: userMessage.messageId,
+            conversationId: 'conversation-123',
+            content: [{ type: 'text', text: 'Partial.' }],
+          };
+          await options.beforeResponsePersistence(response);
+          response.databasePromise = Promise.resolve({ persistenceSkipped: true });
+          return response;
+        }),
+      };
+      let signalSettled;
+      const settled = new Promise((resolve) => {
+        signalSettled = resolve;
+      });
+      mockDecrementPendingRequest.mockImplementationOnce(async () => signalSettled());
+      const req = {
+        user: { id: 'user-123' },
+        body: {
+          text: userMessage.text,
+          messageId: userMessage.messageId,
+          parentMessageId: userMessage.parentMessageId,
+          conversationId: 'conversation-123',
+          endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+        },
+        config: {},
+      };
+
+      await AgentController(
+        req,
+        createResumableResponse(),
+        jest.fn(),
+        jest.fn().mockResolvedValue({ client }),
+        null,
+      );
+      await settled;
+      await nextTick();
+
+      const outcomes = settleTriggeredRun.mock.calls.map(([, outcome]) => outcome);
+      if (stopped) {
+        expect(outcomes).toEqual([
+          expect.objectContaining({
+            status: 'interrupted',
+            error: 'Scheduled run was stopped',
+            conversationId: 'conversation-123',
+            jobCreatedAt: 1000,
+          }),
+        ]);
+      } else {
+        expect(outcomes).toEqual([]);
+      }
+      expect(mockRecordScheduleOutcome).not.toHaveBeenCalled();
+    });
+  });
+
   it('finishes a claimed request job when FINAL publication throws', async () => {
     const userMessage = {
       messageId: 'user-msg',
@@ -4699,16 +6614,29 @@ describe('ResumableAgentController resume metadata', () => {
     );
   });
 
-  it.each(['submitted', 'persisted', 'overridden'])(
+  it.each(['submitted', 'persisted', 'overridden', 'loaded'])(
     'preserves %s workspace selections in the runtime envelope',
     async (source) => {
       mockGenerationJobManager.claimGeneration.mockResolvedValue(wonGenerationClaim());
       const initializeClient = jest.fn().mockRejectedValue(new Error('stop before tool loading'));
       const codeWorkspaces = [{ environmentId: 'machine-a', workspaceId: 'project-b' }];
+      const persistedConversation = {
+        conversationId: 'conversation-123',
+        user: 'user-123',
+        codeWorkspaces,
+      };
+      let resolveStoredConversation;
+      if (source === 'loaded') {
+        mockGetConvo.mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolveStoredConversation = resolve;
+          }),
+        );
+      }
       const req = {
         user: { id: 'user-123' },
-        ...(source !== 'submitted'
-          ? { resolvedConversation: { conversationId: 'conversation-123', codeWorkspaces } }
+        ...(source === 'persisted' || source === 'overridden'
+          ? { resolvedConversation: persistedConversation }
           : {}),
         body: {
           ...(source === 'submitted' ? { codeWorkspaces } : {}),
@@ -4730,7 +6658,12 @@ describe('ResumableAgentController resume metadata', () => {
         set: jest.fn(),
       };
 
-      await AgentController(req, res, jest.fn(), initializeClient, null);
+      const controllerPromise = AgentController(req, res, jest.fn(), initializeClient, null);
+      if (source === 'loaded') {
+        await nextTick();
+        resolveStoredConversation(persistedConversation);
+      }
+      await controllerPromise;
 
       expect(initializeClient).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -4924,6 +6857,14 @@ describe('ResumableAgentController resume metadata', () => {
       occurredAt: new Date(event.occurredAt),
       expectedActionToolName: 'submit_ move',
     });
+    /** Beside it, from the run the server verified: the form every triggered turn records. */
+    const trigger = {
+      event: { type: 'chess. turn', occurredAt: new Date(event.occurredAt).toISOString() },
+    };
+    expect(req._messageTrigger).toEqual(trigger);
+    expect(
+      mockGenerationJobManager.createJob.mock.calls[0][3].initialMetadata.userMessage.trigger,
+    ).toEqual(trigger);
     expect(client).toMatchObject({
       checkpointNamespace: 'event-actor/fork',
       eventActorCheckpointId: 'checkpoint-base',
@@ -5910,6 +7851,11 @@ describe('ResumableAgentController resume metadata', () => {
     mockAcquireEventChildGenerationLease.mockResolvedValue(null);
     const req = {
       user: { id: 'user-123', tenantId: 'tenant-1' },
+      resolvedConversation: {
+        conversationId: 'child-conversation',
+        user: 'user-123',
+        tenantId: 'tenant-1',
+      },
       body: {
         text: 'This event arrived too late.',
         messageId: 'user-msg',
@@ -5995,8 +7941,86 @@ describe('ResumableAgentController resume metadata', () => {
     expect(mockGenerationJobManager.releaseGeneration).not.toHaveBeenCalled();
   });
 
+  describe('title admission at startup', () => {
+    const { Constants } = require('librechat-data-provider');
+    const { titleTasks } = require('~/test/helpers/titleTasks');
+    const { createTitleTasks } = jest.requireActual('@librechat/api');
+
+    it.each([
+      ['default-enabled', undefined, {}, 1],
+      ['globally disabled', 'false', {}, 0],
+      ['output protected', 'true', { config: { outputProtection: {} } }, 0],
+      ['unresolved backing endpoint', 'true', { endpoints: { agents: { titleConvo: false } } }, 1],
+    ])(
+      'makes the expected pre-ack title marker calls when %s',
+      async (_name, flag, config, count) => {
+        const env = process.env.TITLE_CONVO;
+        if (flag === undefined) delete process.env.TITLE_CONVO;
+        else process.env.TITLE_CONVO = flag;
+
+        const stored = new Map();
+        const markers = {
+          set: jest.fn(async (key, marker) => {
+            await nextTick();
+            return stored.set(key, marker);
+          }),
+          get: jest.fn(async (key) => stored.get(key)),
+          delete: jest.fn(async (key) => stored.delete(key)),
+        };
+        const tasks = createTitleTasks({
+          markers,
+          stream: { subscribe: () => ({ unsubscribe: jest.fn() }), settle: jest.fn() },
+          logger: { debug: jest.fn(), error: jest.fn() },
+        });
+        const original = titleTasks.admit;
+        const admit = (titleTasks.admit = jest.fn(tasks.admit));
+        const res = createResumableResponse();
+        const snapshots = [];
+        res.once('finish', () => {
+          snapshots.push({
+            writes: markers.set.mock.calls.length,
+            reads: markers.get.mock.calls.length,
+            deletes: markers.delete.mock.calls.length,
+            visible: stored.size,
+          });
+        });
+        const generate = jest.fn();
+        // End after the ack without invoking the provider. The enabled attempt is released.
+        const initialize = jest.fn().mockRejectedValue(new Error('fixture stops after startup'));
+        try {
+          await AgentController(
+            {
+              user: { id: 'user-123' },
+              body: {
+                text: 'First message',
+                messageId: 'user-msg',
+                parentMessageId: Constants.NO_PARENT,
+                conversationId: 'new',
+                endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+              },
+              config,
+            },
+            res,
+            jest.fn(),
+            initialize,
+            generate,
+          );
+          expect(res.status).toHaveBeenCalledWith(200);
+          expect(snapshots).toEqual([{ writes: count, reads: 0, deletes: 0, visible: count }]);
+          expect(admit).toHaveBeenCalledTimes(count);
+          expect(generate).not.toHaveBeenCalled();
+        } finally {
+          titleTasks.admit = original;
+          if (env === undefined) delete process.env.TITLE_CONVO;
+          else process.env.TITLE_CONVO = env;
+        }
+      },
+    );
+  });
+
   describe('immediate title persistence gate', () => {
     const { Constants } = require('librechat-data-provider');
+    const { titleAttempts } = require('~/test/helpers/titleTasks');
 
     /**
      * Starts a first turn that stays mid-run until the returned `release` is
@@ -6018,11 +8042,7 @@ describe('ResumableAgentController resume metadata', () => {
       });
 
       let convoReadyResolved = false;
-      const addTitle = jest.fn(async (_req, options) => {
-        void options?.convoReady?.then(() => {
-          convoReadyResolved = true;
-        });
-      });
+      const addTitle = jest.fn(async () => undefined);
 
       let turnConversationId;
       const client = {
@@ -6075,6 +8095,10 @@ describe('ResumableAgentController resume metadata', () => {
         jest.fn().mockResolvedValue({ client }),
         addTitle,
       );
+      /** The row gate the controller handed its title attempt. */
+      void titleAttempts.at(-1)?.ready?.then(() => {
+        convoReadyResolved = true;
+      });
       await nextTick();
       await nextTick();
 
@@ -6307,7 +8331,13 @@ describe('ResumableAgentController resume metadata', () => {
       getHaltReason: () => 'preempt_incomplete',
     };
 
-    const runFirstTurn = async ({ run, addTitle: suppliedAddTitle, clientOverrides } = {}) => {
+    const runFirstTurn = async ({
+      run,
+      addTitle: suppliedAddTitle,
+      clientOverrides,
+      databaseResult,
+      responseContent = [{ type: 'text', text: 'Truncated answer' }],
+    } = {}) => {
       let signalFinished;
       const finished = new Promise((resolve) => {
         signalFinished = resolve;
@@ -6339,10 +8369,12 @@ describe('ResumableAgentController resume metadata', () => {
             messageId: 'response-msg',
             parentMessageId: 'user-msg',
             conversationId: options.conversationId,
-            content: [{ type: 'text', text: 'Truncated answer' }],
-            databasePromise: Promise.resolve({
-              conversation: { conversationId: options.conversationId, title: null },
-            }),
+            content: responseContent,
+            databasePromise: Promise.resolve(
+              databaseResult ?? {
+                conversation: { conversationId: options.conversationId, title: null },
+              },
+            ),
           };
         }),
       };
@@ -6358,26 +8390,106 @@ describe('ResumableAgentController resume metadata', () => {
         config: {},
       };
 
-      await AgentController(
-        req,
-        createResumableResponse(),
-        jest.fn(),
-        jest.fn().mockResolvedValue({ client }),
-        addTitle,
-      );
+      const res = createResumableResponse();
+      await AgentController(req, res, jest.fn(), jest.fn().mockResolvedValue({ client }), addTitle);
       await finished;
       await nextTick();
       await nextTick();
 
-      return { addTitle, getTitleSignal: () => titleSignal };
+      return { addTitle, res, getTitleSignal: () => titleSignal };
     };
+
+    it('admits the title attempt before answering the start request', async () => {
+      const { titleTasks } = require('~/test/helpers/titleTasks');
+
+      const { res } = await runFirstTurn();
+
+      expect(titleTasks.admit).toHaveBeenCalledTimes(1);
+      expect(titleTasks.admit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-123',
+          conversationId: expect.any(String),
+          ctx: expect.objectContaining({ userId: 'user-123' }),
+        }),
+      );
+      expect(titleTasks.admit.mock.invocationCallOrder[0]).toBeLessThan(
+        res.json.mock.invocationCallOrder[0],
+      );
+    });
 
     it('skips deferred title generation when an empty preempt boundary truncates the first turn', async () => {
       resolveTitleTiming.mockReturnValueOnce('final');
+      const { titleAttempts } = require('~/test/helpers/titleTasks');
 
       const { addTitle } = await runFirstTurn({ run: preemptIncompleteRun });
 
       expect(addTitle).not.toHaveBeenCalled();
+      const attempt = titleAttempts.at(-1);
+      expect(attempt.run).not.toHaveBeenCalled();
+      expect(attempt.release).toHaveBeenCalled();
+    });
+    it('does not re-stamp an unfinished response already persisted by BaseClient', async () => {
+      const stampedAt = new Date('2026-09-07T12:00:00.000Z');
+
+      await runFirstTurn({
+        run: preemptIncompleteRun,
+        databaseResult: {
+          conversation: {
+            conversationId: 'new',
+            title: null,
+            lastResponseAt: stampedAt,
+          },
+        },
+      });
+
+      expect(mockStampConvoLastResponse).not.toHaveBeenCalled();
+      const finalEvent = mockGenerationJobManager.publishTerminalClaim.mock.calls.at(-1)[1];
+      expect(finalEvent.conversation.lastResponseAt).toEqual(stampedAt);
+    });
+
+    it('stamps and acknowledges the fallback conversation when BaseClient persistence is skipped', async () => {
+      const stampedAt = new Date('2026-09-07T12:00:00.000Z');
+      mockSaveMessage.mockImplementation(async (_ctx, message) => message);
+      mockGetConvo.mockResolvedValue({
+        conversationId: 'new',
+        title: null,
+        createdAt: '2026-06-07T00:00:00.000Z',
+        lastResponseAt: stampedAt,
+      });
+
+      await runFirstTurn({
+        run: preemptIncompleteRun,
+        databaseResult: {
+          persistenceSkipped: true,
+          conversation: {
+            conversationId: 'new',
+            title: null,
+            lastResponseAt: new Date('2026-09-07T11:59:00.000Z'),
+          },
+        },
+      });
+
+      expect(mockStampConvoLastResponse).toHaveBeenCalledTimes(1);
+      const finalEvent = mockGenerationJobManager.publishTerminalClaim.mock.calls.at(-1)[1];
+      expect(finalEvent.conversation.lastResponseAt).toEqual(stampedAt);
+    });
+
+    /* A preempted turn can persist its row before the model produced anything readable. A dot
+       raised for that row could never be acknowledged, because acknowledgement requires the
+       stamped reply to be on screen. */
+    it('does not stamp a skipped-persistence turn that persisted nothing to read', async () => {
+      mockSaveMessage.mockImplementation(async (_ctx, message) => message);
+
+      await runFirstTurn({
+        run: preemptIncompleteRun,
+        responseContent: [],
+        databaseResult: {
+          persistenceSkipped: true,
+          conversation: { conversationId: 'new', title: null },
+        },
+      });
+
+      expect(mockStampConvoLastResponse).not.toHaveBeenCalled();
     });
 
     it('still generates a deferred title for a completed first turn', async () => {
@@ -6386,13 +8498,15 @@ describe('ResumableAgentController resume metadata', () => {
       const { addTitle } = await runFirstTurn();
 
       expect(addTitle).toHaveBeenCalledTimes(1);
-      expect(addTitle).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ response: expect.anything() }),
+      const [, options] = addTitle.mock.calls[0];
+      expect(options).toEqual(
+        expect.objectContaining({ text: 'First message', client: expect.anything() }),
       );
+      expect(options.immediate).toBeUndefined();
     });
 
-    it('does not acknowledge provider drain until deferred title persistence settles', async () => {
+    /** A follow-up turn waits on this drain, so it must never wait for the title. */
+    it('acknowledges provider drain while a deferred title is still generating', async () => {
       resolveTitleTiming.mockReturnValueOnce('final');
       let resolveTitle;
       const titlePending = new Promise((resolve) => {
@@ -6401,19 +8515,16 @@ describe('ResumableAgentController resume metadata', () => {
       const addTitle = jest.fn(() => titlePending);
 
       await runFirstTurn({ addTitle });
+      await nextTick();
+      await nextTick();
 
       expect(addTitle).toHaveBeenCalledTimes(1);
-      expect(mockGenerationJobManager.markProviderExecutionDrained).not.toHaveBeenCalled();
-
-      resolveTitle();
-      await nextTick();
-      await nextTick();
-
       expect(mockGenerationJobManager.markProviderExecutionDrained).toHaveBeenCalledWith(
         expect.any(String),
         1000,
         'provider-segment-1',
       );
+      resolveTitle();
     });
 
     it('cancels an in-flight immediate title when the turn ends preempt-incomplete', async () => {

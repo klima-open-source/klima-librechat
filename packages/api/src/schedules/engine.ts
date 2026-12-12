@@ -1,9 +1,12 @@
 import { logger, runAsSystem } from '@librechat/data-schemas';
+import { projectScheduleMCPReceipt, readScheduleMCPReceipts } from 'librechat-data-provider';
 import type { IScheduleRun } from '@librechat/data-schemas';
 import type { ScheduleEngineDeps, JobState } from './types';
 import { hasAbortInFlight, hasResumeHandoffInFlight, retainedOutcome } from './types';
 import { isShutdownInProgress, registerShutdownTask } from '~/app/shutdown';
 import { fireSchedule, BALANCE_SKIP_DISABLE_THRESHOLD } from './fire';
+import { withDetachedTelemetry } from '~/protection/detached';
+import { cancelUnstartedFixedOccurrence } from './occurrence';
 import { computeNextRunAt } from './cadence';
 
 const TICK_MS = 30_000;
@@ -53,8 +56,17 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
    * `interrupted`; runs resumed elsewhere become `success` when the job store
    * still shows completion. Long-running generations are left alone.
    */
-  async function reconcile() {
+  const reconcile = withDetachedTelemetry(async (): Promise<void> => {
     try {
+      await runAsSystem(async () => deps.reconcileRetainedJobs?.()).catch((error) =>
+        logger.warn('[schedules] retained job recovery deferred:', error),
+      );
+      await runAsSystem(async () =>
+        deps.reconcileFixedHolds?.(
+          new Date(Date.now() - RECONCILE_MIN_RUN_AGE_MS),
+          RECONCILE_BATCH,
+        ),
+      ).catch((error) => logger.warn('[schedules] fixed hold release deferred:', error));
       const limits = await deps.getLimits();
       const runs = await runAsSystem(() =>
         deps.methods.getRunsForReconciliation(
@@ -69,6 +81,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
           // settles, so it has to make progress on the rest; the examined-at stamp
           // below then rotates failures behind rows this pass did not inspect.
           try {
+            if (run.fixedJob) continue; // Reconciled through the private provider receipt.
             let jobState: Awaited<ReturnType<typeof deps.getJobStatus>> | null = null;
             // Identity-fence the job lookup: a replacement user turn reuses this
             // conversationId but sheds the scheduleId/scheduledFor metadata. Only
@@ -85,26 +98,34 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
               : limits;
             // All transitions go through recordRunOutcome so the schedule's lastRun
             // (and the card's status chip) tracks the run, including the pause.
-            const finalize = (
+            const finalize = async (
               status: 'success' | 'interrupted' | 'error' | 'requires_action' | 'skipped_balance',
               error?: string,
               opts?: { omitConversationId?: boolean },
-            ) =>
-              deps.methods.recordRunOutcome({
+            ) => {
+              const projection = projectScheduleMCPReceipt(
+                { status, error, mcp: run.mcp },
+                jobIdentityMatches(jobState, run)
+                  ? [
+                      ...readScheduleMCPReceipts(jobState?.scheduleOutcomeError),
+                      ...(jobState?.scheduleMCPFailure ? [jobState.scheduleMCPFailure] : []),
+                    ]
+                  : [],
+              );
+              await deps.methods.recordRunOutcome({
                 scheduleId: run.scheduleId,
                 scheduledFor: run.scheduledFor,
-                status,
-                ...(status === 'requires_action' && jobState?.checkpointNamespace != null
+                ...projection,
+                ...(jobState?.fixedTerminal && { fixedTerminal: jobState.fixedTerminal }),
+                ...(projection.status === 'requires_action' && jobState?.checkpointNamespace != null
                   ? { checkpointNamespace: jobState.checkpointNamespace }
                   : {}),
-                // Pre-start aborts have a reserved id but no conversation was ever
-                // created; projecting it gives the card a link to a missing chat.
                 conversationId: opts?.omitConversationId ? undefined : run.conversationId,
                 clearConversationId: opts?.omitConversationId,
-                error,
-                ...(run.mcp ? { mcp: run.mcp } : {}),
                 autoDisableAfterFailures: runLimits.autoDisableAfterFailures,
               });
+              return projection;
+            };
             // Admission-only rows never reached the delivery or generation layers.
             // Their deterministic failure was stored with the reservation, so replay it
             // directly instead of waiting for the generic orphan timeout.
@@ -115,7 +136,8 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
               continue;
             }
             jobState = run.conversationId ? await deps.getJobStatus(run.conversationId) : null;
-            const jobStatus = jobIdentityMatches(jobState, run) ? jobState!.status : null;
+            if (!jobIdentityMatches(jobState, run)) jobState = null;
+            const jobStatus = jobState?.status ?? null;
             const ageMs = Date.now() - (run.firedAt?.getTime() ?? 0);
             // The clear runs AFTER finalize (the retained job is the only evidence if
             // the finalize write fails), which means a clear that keeps failing has no
@@ -141,6 +163,14 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
             if (jobStatus === 'running') {
               continue;
             }
+            if (
+              jobStatus != null &&
+              (jobState?.terminalPersistencePending === true ||
+                jobState?.providerDrained === false ||
+                jobState?.terminalHostActionPending === true)
+            )
+              continue;
+
             // Surface a pause on the card (lastRun → requires_action). Also re-invoked for
             // a row ALREADY `requires_action`: recordRunOutcome flips the row before
             // projecting the card, so a crash between the two leaves the pause invisible
@@ -157,7 +187,26 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
               if (run.status === 'started' && hasResumeHandoffInFlight(run, Date.now())) {
                 continue;
               }
-              await finalize('requires_action');
+              const denied =
+                projectScheduleMCPReceipt(
+                  { status: 'requires_action', mcp: run.mcp },
+                  readScheduleMCPReceipts(jobState?.scheduleOutcomeError),
+                ).status === 'error';
+              if (
+                denied &&
+                !(await deps.abortScheduledJob(
+                  run.conversationId as string,
+                  {
+                    scheduleId: run.scheduleId,
+                    scheduledFor: run.scheduledFor,
+                    createdAt: jobState?.createdAt,
+                  },
+                  { preserve: true },
+                ))
+              )
+                continue;
+              const projection = await finalize('requires_action');
+              if (projection.status === 'error') await clearRetainedJob();
               continue;
             }
             // A retained terminal job whose inline outcome hook failed transiently —
@@ -240,6 +289,13 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
                 deliveryStatus === 'leased'
               ) {
                 // Admission is still live; the delivery will fire or dead-letter later.
+                continue;
+              }
+              if (
+                (deliveryStatus === 'dead' || ageMs > ORPHAN_RUN_AGE_MS) &&
+                run.fixedScheduleTarget != null &&
+                !(await cancelUnstartedFixedOccurrence(run, deps.methods.cancelFixedScheduleRun))
+              ) {
                 continue;
               }
               if (deliveryStatus === 'dead') {
@@ -357,7 +413,18 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
       await runAsSystem(async () => {
         const deleting = await deps.methods.getDeletingSchedules(RECONCILE_BATCH);
         for (const schedule of deleting) {
-          await deps.methods.eraseScheduleIfDrained(schedule.id).catch(() => undefined);
+          if (schedule.target === 'fixed' && deps.drainFixedRun) {
+            for (const run of await deps.methods.getActiveRunsForSchedule(schedule.id)) {
+              if (run.fixedJob || run.fixedScheduleTarget) {
+                await deps.drainFixedRun(run, String(schedule.user));
+              }
+            }
+          }
+          await (
+            deps.eraseSettledSchedule
+              ? deps.eraseSettledSchedule(schedule.id)
+              : deps.methods.eraseScheduleIfDrained(schedule.id)
+          ).catch(() => undefined);
         }
         // Rotate the window (never-attempted first) so a batch of undrainable rows
         // cannot re-fill it every pass and starve the rows behind them.
@@ -407,7 +474,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
     } catch (error) {
       logger.error('[schedules] run reconciliation failed:', error);
     }
-  }
+  }, 'schedule');
 
   /**
    * One claim/fire pass. Claims and cross-tenant reconciliation run in a system
@@ -415,7 +482,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
    * otherwise throw on the unscoped query). The fire itself re-enters the
    * owner's context via `runInTenantContext`.
    */
-  async function runTick(): Promise<number> {
+  const runTick = withDetachedTelemetry(async (): Promise<number> => {
     // GLOBAL kill switch: stop claiming entirely. This is the operator's hard stop
     // (SCHEDULES_DISABLED, or `interface.schedules: false` in the BASE config), which
     // no principal override can widen — distinct from per-principal availability below.
@@ -584,7 +651,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
       throw rejected.reason;
     }
     return fired;
-  }
+  }, 'schedule');
 
   const scheduleNext = () => {
     if (stopped) {
@@ -596,7 +663,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
 
   let activePass: Promise<void> | null = null;
 
-  async function tick() {
+  const tick = withDetachedTelemetry(async (): Promise<void> => {
     if (stopped) {
       return;
     }
@@ -616,7 +683,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
     activePass = pass;
     await pass;
     scheduleNext();
-  }
+  }, 'schedule');
 
   void reconcile();
   scheduleNext();

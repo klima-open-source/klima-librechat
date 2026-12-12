@@ -1,4 +1,9 @@
-export { defaultTheme } from './default';
-export { darkTheme } from './dark';
-export { highContrastDarkTheme, highContrastLightTheme } from './highContrast';
-export { KLIMA_THEME_NAME, klimaTheme } from './klima';
+export {
+  darkTheme,
+  defaultTheme,
+  highContrastDarkTheme,
+  highContrastLightTheme,
+} from 'librechat-data-provider';
+export { clickHouseDarkTheme, clickHouseLightTheme, clickHouseTheme } from './clickhouse';
+export { KLIMA_THEME_NAME, klimaDarkTheme, klimaLightTheme, klimaTheme } from './klima';
+export { bundledThemes, resolveDeploymentTheme } from './deployment';

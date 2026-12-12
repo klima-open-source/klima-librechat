@@ -3,51 +3,58 @@ const { logger, getTenantId } = require('@librechat/data-schemas');
 const { Providers, Constants: AgentConstants } = require('@librechat/agents');
 const {
   sendEvent,
+  resolveMCPConnectionStatus,
+  createMCPToolApprovalMetadata,
   PENDING_STALE_MS,
   MCPOAuthHandler,
   MCPTokenStorage,
   isMCPDomainAllowed,
   splitMCPToolKey,
   normalizeServerName,
-  normalizeMCPToolKey,
   stripServerNamePrefix,
   stripServerNamePrefixes,
   buildServerNameAliases,
-  findShadowedServerNames,
-  getAssistantToolDefinitions: loadAssistantToolDefinitions,
-  toProviderToolDefinition,
   resolveMCPServerContext,
   normalizeJsonSchema,
   GenerationJobManager,
   resolveJsonSchemaRefs,
   sanitizeGeminiSchema,
-  buildMCPAuthStepId,
-  buildMCPAuthToolCall,
   processMCPEnv,
+  createAgentMCPTool,
+  reuseMCPAdmission,
   preProcessGraphTokens,
-  buildMCPAuthRunStepEvent,
-  buildMCPAuthRunStepDeltaEvent,
-  buildMCPAuthRunStepEndDeltaEvent,
+  createMCPReauthenticationPrompt,
+  createMCPInitializationOAuthPrompts,
+  createMCPAuthStepEmitter,
+  createMCPAuthDeltaEmitter,
+  createMCPAuthEndEmitter,
+  createOAuthCallback,
   isUserSourced,
   hasCustomUserVars,
   checkAccessWithRequestCache,
   getMissingCustomUserVars,
-  getUserMCPAuthMap,
   getServerCustomUserVars,
   requiresEphemeralUserConnection,
   requiresOAuthMachinery,
-  hasRuntimeUrlPlaceholders,
   containsGraphTokenPlaceholder,
-  createAuthIdentityContext,
   isOAuthServer,
   isAbortError,
   isDirectOpenIDBearerRecoveryEnabled,
+  bindScheduledMCPBearerInvocation,
+  createMCPPermissionDeniedError,
+  createMCPStructuredTool,
   buildMCPDomainValidationConfig,
   OpenIDReauthRequiredError,
   OpenIDExchangedTokenRequiredError,
   MCPAuthenticationRefreshError,
   MCPAuthenticationRejectedError,
-  prepareMCPAuthorizationMutation,
+  ScheduledMCPBearerError,
+  createMCPOAuthCredentialsChanging,
+  resolveMCPClientCapabilityProfile,
+  getMCPConnectionPoolKey,
+  getMCPUserConnectionPoolKey,
+  bindRunGrantInvocation,
+  RunGrantPolicyError,
 } = require('@librechat/api');
 const {
   Time,
@@ -55,7 +62,7 @@ const {
   Constants,
   Permissions,
   PermissionTypes,
-  isAssistantsEndpoint,
+  resolveMCPAppsPolicy,
 } = require('librechat-data-provider');
 const {
   getOAuthReconnectionManager,
@@ -64,19 +71,12 @@ const {
   getMCPManager,
 } = require('~/config');
 const db = require('~/models');
-const { findToken, createToken, updateToken, deleteTokens, findPluginAuthsByKeys } = db;
+const { findToken, createToken, updateToken, deleteTokens } = db;
 const { getGraphApiToken } = require('./GraphTokenService');
 const { exchangeOboToken } = require('./OboTokenService');
 const { createOboTrustChecker } = require('./OboPolicyService');
-const { createOpenIDSessionTokenProvider } = require('./OpenIDSessionRefresh');
 const { reinitMCPServer } = require('./Tools/mcp');
-const {
-  getAppConfig,
-  getCachedTools,
-  getMCPServerTools,
-  cacheMCPServerTools,
-  invalidateCachedTools,
-} = require('./Config');
+const { getAppConfig, invalidateCachedTools } = require('./Config');
 const { getLogStores } = require('~/cache');
 const {
   clearMCPAuthorizationFenceRetry,
@@ -232,9 +232,7 @@ async function resolveMcpServerContext(req) {
 /**
  * Names of every MCP server the user can reach (operator config + user DB),
  * for legacy-key healing: collision detection in `initializeAgent` (consulted
- * when a configured server name needs normalization) and the assistants heal
- * in `healMcpToolNames` (always, since assistants reference user-owned
- * servers too).
+ * when a configured server name needs normalization).
  * @param {string} [userId]
  * @param {string} [role]
  * @returns {Promise<string[]>}
@@ -245,201 +243,6 @@ async function getAccessibleMcpServerNames(userId, role) {
     role != null ? { id: userId, role } : { id: userId },
   );
   return Object.keys(configs ?? {});
-}
-
-/**
- * Heals legacy raw-keyed MCP tool names in an assistant payload to the
- * current normalized cache keys. Cached tool definitions are keyed
- * `${toolName}${mcp_delimiter}${normalizeServerName(server)}`, while an
- * assistant saved before that convention resubmits the raw-suffixed string
- * on every edit — the controllers' exact-only lookup would then silently
- * drop the tool from the assistant. SHADOWED raw names (normalized slot
- * claimed by another configured server) stay raw and fail closed, mirroring
- * the runtime heal, with the shadow set built from the FULL accessible
- * audit (cross-tier collisions included) and healing skipped outright when
- * that audit cannot complete. Config names are read only when a
- * delimiter-bearing name actually misses the cache; config-read failures
- * propagate (write path) rather than silently dropping the tool. Healed
- * string entries dedupe order-preserving so a payload carrying both
- * spellings can't submit duplicate function names.
- * @param {object} params
- * @param {ServerRequest} params.req
- * @param {Array<string | object>} [params.tools]
- * @param {Record<string, unknown>} params.toolDefinitions
- * @returns {Promise<Array<string | object>>}
- */
-async function healMcpToolNames({ req, tools, toolDefinitions, accessibleServerNames }) {
-  const list = tools ?? [];
-  const needsHeal = list.some(
-    (tool) =>
-      typeof tool === 'string' &&
-      tool.includes(Constants.mcp_delimiter) &&
-      toolDefinitions[tool] == null,
-  );
-  if (!needsHeal) {
-    return list;
-  }
-  /** Cross-tier shadowing (DB `foo` vs operator `foo!`) is invisible to
-   *  operator names alone — the shadow set must come from the FULL
-   *  accessible audit: assistants reference user-owned servers too (the
-   *  definitions loader resolves them), so their pre-strip keys must heal
-   *  against the same catalog. Callers holding the loader's snapshot pass
-   *  it to avoid repeating the app-config and registry reads on the write
-   *  path; without one, the audit is fetched here, and when it cannot
-   *  complete healing is skipped entirely (the raw key stays raw and fails
-   *  closed). */
-  let auditNames = accessibleServerNames;
-  if (auditNames == null) {
-    const rawServerNames = await resolveMcpConfigNames(req);
-    try {
-      const accessible = await getAccessibleMcpServerNames(req.user?.id, req.user?.role);
-      auditNames = [...new Set([...accessible, ...rawServerNames])];
-    } catch (error) {
-      logger.warn(
-        '[healMcpToolNames] Accessible-server audit unavailable; skipping legacy-key healing:',
-        error,
-      );
-      return list;
-    }
-  }
-  const shadowed = findShadowedServerNames(auditNames);
-  /** A pre-strip key persisted AFTER server-name normalization carries the
-   *  NORMALIZED suffix, which the raw config names cannot match — the
-   *  boundary must resolve against both spellings and map back to the raw
-   *  name for the shadow and membership guards. */
-  const serverNameAliases = buildServerNameAliases(auditNames);
-  const boundaryNames = [...new Set([...auditNames, ...serverNameAliases.keys()])];
-  const seen = new Set();
-  const healedList = [];
-  for (const tool of list) {
-    let healedTool = tool;
-    if (
-      typeof tool === 'string' &&
-      tool.includes(Constants.mcp_delimiter) &&
-      toolDefinitions[tool] == null
-    ) {
-      const [, parsedServerName] = splitMCPToolKey(tool, boundaryNames);
-      let rawServerName;
-      if (parsedServerName != null && auditNames.includes(parsedServerName)) {
-        rawServerName = parsedServerName;
-      } else if (parsedServerName != null) {
-        const aliased = serverNameAliases.get(parsedServerName);
-        /** A normalized spelling on a CONTESTED slot is ambiguous between the
-         *  tie-break winner and its shadowed rivals — rewriting persisted
-         *  data must fail closed here, mirroring the raw-spelling shadow
-         *  guard, rather than bind the reference to the winner. */
-        const contested =
-          aliased != null &&
-          auditNames.some(
-            (name) => name !== aliased && normalizeServerName(name) === parsedServerName,
-          );
-        rawServerName = contested ? undefined : aliased;
-      }
-      if (rawServerName != null && !shadowed.has(rawServerName)) {
-        const healed = normalizeMCPToolKey(tool, auditNames);
-        if (toolDefinitions[healed] != null) {
-          healedTool = healed;
-        } else {
-          /** Catalog keys built after redundant-prefix stripping no longer
-           *  match a pre-strip persisted key — without this second candidate
-           *  the exact-lookup below silently drops the tool from the
-           *  assistant. The rewrite only lands when the stripped key actually
-           *  exists in the loaded definitions, so an unstripped catalog
-           *  (collision guard kept the raw name) never heals into a phantom. */
-          const keyServerName = normalizeServerName(rawServerName);
-          const [healedToolName] = splitMCPToolKey(healed, [keyServerName]);
-          const strippedName = stripServerNamePrefix(healedToolName, keyServerName);
-          const strippedKey = `${strippedName}${Constants.mcp_delimiter}${keyServerName}`;
-          /** Rewrite only when the stripped entry PROVES the same upstream
-           *  identity — a stale key for a removed tool must not be healed
-           *  onto a different sibling that kept its raw name. */
-          if (
-            strippedName !== healedToolName &&
-            toolDefinitions[strippedKey]?.serverToolName === healedToolName
-          ) {
-            healedTool = strippedKey;
-          }
-        }
-      }
-    }
-    /** A payload carrying both spellings collapses to one entry after the
-     *  heal — duplicate function names make providers reject the save. */
-    if (typeof healedTool === 'string') {
-      if (seen.has(healedTool)) {
-        continue;
-      }
-      seen.add(healedTool);
-    }
-    healedList.push(healedTool);
-  }
-  return healedList;
-}
-
-/**
- * Loads static and MCP function definitions used by assistant create/update writes. MCP catalogs
- * are stored per server and effective config, so assistant writers must resolve the referenced
- * server slices instead of relying on the static aggregate cache.
- * @param {object} params
- * @param {ServerRequest} params.req
- * @param {ServerResponse} [params.res]
- * @param {Array<string | object>} [params.tools]
- * @returns {Promise<object>}
- */
-async function getAssistantToolDefinitions({ req, res, tools }) {
-  const registry = getMCPServersRegistry();
-  const appConfig = await getAppConfigForRequest(req);
-  const oboIdentityContext = createAuthIdentityContext({
-    user: req.user,
-    tenantId: getTenantId(),
-  });
-  const upstreamTokenProvider = createOpenIDSessionTokenProvider({
-    req,
-    res: res ?? req.res,
-    user: req.user,
-    identityContext: oboIdentityContext,
-    tokenPreference: 'access_token',
-  });
-  return await loadAssistantToolDefinitions(
-    {
-      user: req.user,
-      tools,
-      staticTools: (await getCachedTools()) ?? {},
-      mcpConfig: appConfig?.mcpConfig ?? {},
-    },
-    {
-      ensureConfigServers: (mcpConfig) => registry.ensureConfigServers(mcpConfig),
-      getAllServerConfigs: (userId, configServers, role) =>
-        registry.getAllServerConfigs(userId, configServers, role),
-      getMCPServerTools,
-      getServerToolFunctionsSnapshot: async (userId, serverName, serverConfig, options) =>
-        (await getMCPManager()?.getServerToolFunctionsSnapshot(
-          userId,
-          serverName,
-          serverConfig,
-          options,
-        )) ?? {
-          tools: null,
-        },
-      recoverServerTools: async (serverName, serverConfig) => {
-        const userMCPAuthMap = await getUserMCPAuthMap({
-          userId: req.user.id,
-          servers: [serverName],
-          findPluginAuthsByKeys,
-        });
-        const result = await reinitMCPServer({
-          user: req.user,
-          serverName,
-          serverConfig,
-          userMCPAuthMap,
-          upstreamTokenProvider,
-          oboIdentityContext,
-          recoveryPolicy: appConfig?.mcpSettings?.catalogRecovery,
-        });
-        return result?.availableTools ?? null;
-      },
-      cacheMCPServerTools,
-    },
-  );
 }
 
 /**
@@ -501,11 +304,12 @@ async function resolveAllMcpConfigs(userId, user) {
   } catch {
     logger.warn('[resolveAllMcpConfigs] Config server resolution failed; continuing without');
   }
+  const lookup = { idOnTheSource: user?.idOnTheSource };
   if (user?.role) {
-    return await registry.getAllServerConfigs(userId, configServers, user.role);
+    return await registry.getAllServerConfigs(userId, configServers, user.role, lookup);
   }
 
-  return await registry.getAllServerConfigs(userId, configServers);
+  return await registry.getAllServerConfigs(userId, configServers, undefined, lookup);
 }
 
 /**
@@ -588,22 +392,8 @@ function isEmptyObjectSchema(jsonSchema) {
  * @param {string | null} [params.streamId] - The stream ID for resumable mode.
  * @param {number} [params.jobCreatedAt] - The generation epoch that owns emitted events.
  */
-function createRunStepDeltaEmitter({ res, stepId, toolCall, streamId = null, jobCreatedAt }) {
-  /**
-   * @param {string} authURL - The URL to redirect the user for OAuth authentication.
-   * @param {{ expiresAt?: number }} [options]
-   * @returns {Promise<void>}
-   */
-  return async function (authURL, options) {
-    const eventData = buildMCPAuthRunStepDeltaEvent({ authURL, stepId, toolCall, options });
-    if (streamId) {
-      await GenerationJobManager.emitChunk(streamId, eventData, {
-        expectedCreatedAt: jobCreatedAt,
-      });
-    } else {
-      sendEvent(res, eventData);
-    }
-  };
+function createRunStepDeltaEmitter(options) {
+  return createMCPAuthDeltaEmitter({ ...options, sendEvent, jobs: GenerationJobManager, logger });
 }
 
 /**
@@ -617,25 +407,8 @@ function createRunStepDeltaEmitter({ res, stepId, toolCall, streamId = null, job
  * @param {number} [params.jobCreatedAt] - The generation epoch that owns emitted events.
  * @returns {() => Promise<void>}
  */
-function createRunStepEmitter({
-  res,
-  runId,
-  stepId,
-  toolCall,
-  index,
-  streamId = null,
-  jobCreatedAt,
-}) {
-  return async function () {
-    const eventData = buildMCPAuthRunStepEvent({ runId, stepId, toolCall, index });
-    if (streamId) {
-      await GenerationJobManager.emitChunk(streamId, eventData, {
-        expectedCreatedAt: jobCreatedAt,
-      });
-    } else {
-      sendEvent(res, eventData);
-    }
-  };
+function createRunStepEmitter(options) {
+  return createMCPAuthStepEmitter({ ...options, sendEvent, jobs: GenerationJobManager, logger });
 }
 
 /**
@@ -691,18 +464,8 @@ function createOAuthStart({ flowId, flowManager, callback }) {
  * @param {string | null} [params.streamId] - The stream ID for resumable mode.
  * @param {number} [params.jobCreatedAt] - The generation epoch that owns emitted events.
  */
-function createOAuthEnd({ res, stepId, toolCall, streamId = null, jobCreatedAt }) {
-  return async function () {
-    const eventData = buildMCPAuthRunStepEndDeltaEvent({ stepId, toolCall });
-    if (streamId) {
-      await GenerationJobManager.emitChunk(streamId, eventData, {
-        expectedCreatedAt: jobCreatedAt,
-      });
-    } else {
-      sendEvent(res, eventData);
-    }
-    logger.debug('Sent OAuth login success to client');
-  };
+function createOAuthEnd(options) {
+  return createMCPAuthEndEmitter({ ...options, sendEvent, jobs: GenerationJobManager, logger });
 }
 
 /**
@@ -711,12 +474,6 @@ function createOAuthEnd({ res, stepId, toolCall, streamId = null, jobCreatedAt }
  * @param {(authURL: string, options?: { expiresAt?: number }) => Promise<void>} params.runStepDeltaEmitter
  * @returns {(authURL: string, options?: { expiresAt?: number }) => Promise<void>}
  */
-function createOAuthCallback({ runStepEmitter, runStepDeltaEmitter }) {
-  return async function (authURL, options) {
-    await runStepEmitter();
-    await runStepDeltaEmitter(authURL, options);
-  };
-}
 
 function resolveToolCallUserId({ effectiveUser, capturedUser, invocationUserId, serverConfig }) {
   const identityBoundCredential =
@@ -757,6 +514,7 @@ function resolveToolCallUserId({ effectiveUser, capturedUser, invocationUserId, 
  * @param {Record<string, Record<string, string>>} [params.userMCPAuthMap]
  * @param {import('@librechat/api').RequestScopedMCPConnectionStore} [params.requestScopedConnections]
  * @param {import('@librechat/api').ParsedServerConfig} [params.serverConfig] - Used to bypass reconnect throttling for request-scoped servers.
+ * @param {import('librechat-data-provider').TMCPAppsPolicy} [params.mcpApps]
  * @returns { Promise<Array<typeof tool | { _call: (toolInput: Object | string) => unknown}>> } An object with `_call` method to execute the tool input.
  */
 async function reconnectServer({
@@ -775,8 +533,11 @@ async function reconnectServer({
   oboIdentityContext,
   streamId = null,
   jobCreatedAt,
+  unattended,
   recoveryPolicy,
+  mcpApps,
 }) {
+  const capabilityProfile = resolveMCPClientCapabilityProfile(mcpApps);
   logger.debug('[MCP][reconnectServer] Starting reconnect', {
     userId: user?.id,
     hasUserMCPAuthMap: Boolean(userMCPAuthMap),
@@ -786,7 +547,7 @@ async function reconnectServer({
   // would stub out healthy tools for messages sent within the throttle window.
   const requestScoped = serverConfig ? requiresEphemeralUserConnection(serverConfig) : false;
   if (!requestScoped) {
-    const throttleKey = `${user.id}:${serverName}`;
+    const throttleKey = getMCPUserConnectionPoolKey(user.id, serverName, capabilityProfile);
     const now = Date.now();
     const lastAttempt = lastReconnectAttempts.get(throttleKey) ?? 0;
     if (now - lastAttempt < RECONNECT_THROTTLE_MS) {
@@ -797,58 +558,49 @@ async function reconnectServer({
     evictStale(lastReconnectAttempts, RECONNECT_THROTTLE_MS);
   }
 
-  const runId = Constants.USE_PRELIM_RESPONSE_MESSAGE_ID;
   const flowId = `${user.id}:${serverName}:${Date.now()}`;
   const flowManager = getFlowStateManager(getLogStores(CacheKeys.FLOWS));
-  const stepId = buildMCPAuthStepId(serverName);
-  const toolCall = buildMCPAuthToolCall({
-    id: flowId,
-    serverName,
-  });
-
-  const runStepEmitter = createRunStepEmitter({
+  const oauthPrompt = createMCPInitializationOAuthPrompts({
+    userId: user.id,
     res,
-    index,
-    runId,
-    stepId,
-    toolCall,
+    sendEvent,
+    jobs: GenerationJobManager,
     streamId,
     jobCreatedAt,
-  });
-  const runStepDeltaEmitter = createRunStepDeltaEmitter({
-    res,
-    stepId,
-    toolCall,
-    streamId,
-    jobCreatedAt,
-  });
-  const callback = createOAuthCallback({ runStepEmitter, runStepDeltaEmitter });
+    unattended,
+    logger,
+  }).forServer(serverName, index);
   const oauthStart = createOAuthStart({
     res,
     flowId,
-    callback,
+    callback: oauthPrompt.start,
     flowManager,
   });
-  return await reinitMCPServer({
-    user,
-    signal,
-    serverName,
-    configServers,
-    oauthStart,
-    flowManager,
-    userMCPAuthMap,
-    requestBody,
-    requestScopedConnections,
-    upstreamTokenProvider,
-    upstreamTokenProviderResolver,
-    recoveryPolicy,
-    oboIdentityContext,
-    streamId,
-    jobCreatedAt,
-    forceNew: true,
-    returnOnOAuth: false,
-    connectionTimeout: Time.THIRTY_SECONDS,
-  });
+  return await oauthPrompt.run(() =>
+    reinitMCPServer({
+      user,
+      signal,
+      serverName,
+      configServers,
+      oauthStart,
+      oauthEnd: oauthPrompt.end,
+      flowManager,
+      userMCPAuthMap,
+      requestBody,
+      requestScopedConnections,
+      upstreamTokenProvider,
+      upstreamTokenProviderResolver,
+      recoveryPolicy,
+      mcpApps,
+      oboIdentityContext,
+      streamId,
+      jobCreatedAt,
+      unattended,
+      forceNew: true,
+      returnOnOAuth: false,
+      connectionTimeout: Time.THIRTY_SECONDS,
+    }),
+  );
 }
 
 /**
@@ -875,9 +627,16 @@ async function reconnectServer({
  * @param {import('@librechat/api').UpstreamTokenProvider} [params.upstreamTokenProvider] - Live upstream-token closure for OBO, built at the request boundary.
  * @param {import('@librechat/api').UpstreamTokenProviderResolver} [params.upstreamTokenProviderResolver]
  * @param {import('@librechat/api').AuthIdentityContext} [params.oboIdentityContext] - Non-template-visible OBO identity context built from the real request user.
+ * @param {import('librechat-data-provider').TMCPAppsPolicy} [params.mcpApps] - Request-admitted MCP Apps policy.
+ * @param {readonly string[]} [params.imageInputMimeTypes] - Image MIME types the request's endpoint accepts as input.
  * @returns { Promise<Array<typeof tool | { _call: (toolInput: Object | string) => unknown}>> } An object with `_call` method to execute the tool input.
  */
-async function createMCPTools({
+function createMCPTools(params) {
+  return createAgentMCPTool(params, createMCPToolsImpl);
+}
+
+async function createMCPToolsImpl({
+  agentId,
   res,
   mcpPermissionContext,
   user,
@@ -893,12 +652,24 @@ async function createMCPTools({
   upstreamTokenProvider,
   upstreamTokenProviderResolver,
   oboIdentityContext,
+  mcpApps,
+  imageInputMimeTypes,
   streamId = null,
   jobCreatedAt,
+  unattended,
 }) {
   let recoveryPolicy;
   const serverConfig =
-    config ?? (await getMCPServersRegistry().getServerConfig(serverName, user?.id, configServers));
+    config ??
+    (await getMCPServersRegistry().getServerConfig(
+      serverName,
+      user?.id,
+      configServers,
+      user?.role,
+      {
+        idOnTheSource: user?.idOnTheSource,
+      },
+    ));
 
   if (serverConfig?.url) {
     const appConfig = await getAppConfig({
@@ -940,7 +711,9 @@ async function createMCPTools({
     oboIdentityContext,
     streamId,
     jobCreatedAt,
+    unattended,
     recoveryPolicy,
+    mcpApps,
   });
   if (result === null) {
     logger.debug('[MCP] Reconnect throttled; skipping tool creation');
@@ -959,6 +732,7 @@ async function createMCPTools({
   );
   for (const tool of result.tools) {
     const toolInstance = await createMCPTool({
+      agentId,
       res,
       mcpPermissionContext,
       user,
@@ -967,9 +741,11 @@ async function createMCPTools({
       configServers,
       streamId,
       jobCreatedAt,
+      unattended,
       recoveryPolicy,
       availableTools: result.availableTools,
       serverName,
+      domainAdmitted: true,
       /** Model-facing key: matches the normalized `availableTools` keys and
        *  the instance name `createToolInstance` will assign. */
       toolKey: `${keyToolNames.get(tool.name) ?? tool.name}${Constants.mcp_delimiter}${keyServerName}`,
@@ -978,6 +754,8 @@ async function createMCPTools({
       upstreamTokenProvider,
       upstreamTokenProviderResolver,
       oboIdentityContext,
+      mcpApps,
+      imageInputMimeTypes,
       config: serverConfig,
     });
     if (toolInstance) {
@@ -1008,12 +786,21 @@ async function createMCPTools({
  * @param {import('@librechat/api').UpstreamTokenProvider} [params.upstreamTokenProvider] - Live upstream-token closure for OBO, built at the request boundary.
  * @param {import('@librechat/api').UpstreamTokenProviderResolver} [params.upstreamTokenProviderResolver]
  * @param {import('@librechat/api').AuthIdentityContext} [params.oboIdentityContext] - Non-template-visible OBO identity context built from the real request user.
+ * @param {import('librechat-data-provider').TMCPAppsPolicy} [params.mcpApps] - Request-admitted MCP Apps policy.
+ * @param {readonly string[]} [params.imageInputMimeTypes] - Image MIME types the request's endpoint accepts as input.
  * @param {string} [params.serverName] - Resolved raw MCP server name from tool loading.
  * @param {(availableTools: LCAvailableTools) => void} [params.onAvailableTools]
  * @param {number} [params.jobCreatedAt] - The generation epoch that owns emitted events.
+ * @param {boolean} [params.domainAdmitted] - The caller already admitted this server's domain for this call.
  * @returns { Promise<typeof tool | { _call: (toolInput: Object | string) => unknown}> } An object with `_call` method to execute the tool input.
  */
-async function createMCPTool({
+function createMCPTool(params) {
+  return createAgentMCPTool(params, createMCPToolImpl);
+}
+
+async function createMCPToolImpl({
+  invokeTool,
+  agentId,
   res,
   mcpPermissionContext,
   user,
@@ -1030,12 +817,16 @@ async function createMCPTool({
   upstreamTokenProvider,
   upstreamTokenProviderResolver,
   oboIdentityContext,
+  mcpApps,
   serverName: resolvedServerName,
   onAvailableTools,
   streamId = null,
   jobCreatedAt,
+  unattended,
   recoveryPolicy,
+  domainAdmitted = false,
 }) {
+  const capabilityProfile = resolveMCPClientCapabilityProfile(mcpApps);
   /** `loadTools` already resolved the server for this key; parsing is the fallback. */
   const [parsedToolName, parsedServerName] = splitMCPToolKey(
     toolKey,
@@ -1049,8 +840,16 @@ async function createMCPTool({
   let serverName = resolvedServerName ?? parsedServerName;
   const toolName = parsedToolName;
 
+  const lookup = { idOnTheSource: user?.idOnTheSource };
   let serverConfig =
-    config ?? (await getMCPServersRegistry().getServerConfig(serverName, user?.id, configServers));
+    config ??
+    (await getMCPServersRegistry().getServerConfig(
+      serverName,
+      user?.id,
+      configServers,
+      user?.role,
+      lookup,
+    ));
   /** DIRECT-FIRST alias fallback: only when the parsed name resolves to no
    *  server is it treated as the normalized spelling of a raw config name —
    *  a user-DB server named like an operator server's normalized form must
@@ -1064,6 +863,8 @@ async function createMCPTool({
         aliasedName,
         user?.id,
         configServers,
+        user?.role,
+        lookup,
       );
       if (serverConfig) {
         serverName = aliasedName;
@@ -1072,6 +873,7 @@ async function createMCPTool({
   }
   const requestScopedTools = serverConfig ? requiresEphemeralUserConnection(serverConfig) : false;
   const useMissingToolCache = !requestScopedTools;
+  const missingToolCacheKey = getMCPConnectionPoolKey(toolKey, capabilityProfile);
 
   if (serverConfig?.url) {
     const appConfig = await getAppConfig({
@@ -1082,22 +884,24 @@ async function createMCPTool({
     recoveryPolicy ??= appConfig?.mcpSettings?.catalogRecovery;
     const allowedDomains = appConfig?.mcpSettings?.allowedDomains;
     const allowedAddresses = appConfig?.mcpSettings?.allowedAddresses;
-    const isDomainAllowed = await isEarlyDomainAllowed({
-      serverConfig,
-      user,
-      requestBody,
-      userMCPAuthMap,
-      serverName,
-      allowedDomains,
-      allowedAddresses,
-    });
+    const isDomainAllowed = await reuseMCPAdmission(domainAdmitted, () =>
+      isEarlyDomainAllowed({
+        serverConfig,
+        user,
+        requestBody,
+        userMCPAuthMap,
+        serverName,
+        allowedDomains,
+        allowedAddresses,
+      }),
+    );
     if (!isDomainAllowed) {
       logger.warn('[MCP] Domain no longer allowed; skipping tool creation');
       return undefined;
     }
   }
 
-  /** Legacy keys persisted pre-normalization (assistants, direct tool
+  /** Legacy keys persisted pre-normalization (direct tool
    *  calls) carry the RAW server name, while `availableTools` is keyed by
    *  the canonical normalized key — look up both spellings. Keys are also
    *  built after redundant server-name-prefix stripping now, so a persisted
@@ -1142,7 +946,7 @@ async function createMCPTool({
   /** @type {LCFunctionTool | undefined} */
   let toolEntry = findToolEntry(availableTools);
   if (!toolEntry) {
-    const cachedAt = useMissingToolCache ? missingToolCache.get(toolKey) : undefined;
+    const cachedAt = useMissingToolCache ? missingToolCache.get(missingToolCacheKey) : undefined;
     if (cachedAt && Date.now() - cachedAt < MISSING_TOOL_TTL_MS) {
       logger.debug('[MCP] Tool is in negative cache; returning unavailable stub');
       return createUnavailableToolStub(toolName, serverName);
@@ -1165,7 +969,9 @@ async function createMCPTool({
       oboIdentityContext,
       streamId,
       jobCreatedAt,
+      unattended,
       ...(recoveryPolicy && { recoveryPolicy }),
+      mcpApps,
     });
     if (result?.availableTools) {
       onAvailableTools?.(result.availableTools);
@@ -1173,7 +979,7 @@ async function createMCPTool({
     toolEntry = findToolEntry(result?.availableTools);
 
     if (!toolEntry && useMissingToolCache) {
-      missingToolCache.set(toolKey, Date.now());
+      missingToolCache.set(missingToolCacheKey, Date.now());
       evictStale(missingToolCache, MISSING_TOOL_TTL_MS);
     }
   }
@@ -1186,6 +992,13 @@ async function createMCPTool({
   }
 
   return createToolInstance({
+    invokeTool,
+    scheduledBearerInvocation: bindScheduledMCPBearerInvocation(
+      requestScopedConnections,
+      agentId,
+      toolName,
+    ),
+    scheduledMCPInvocation: bindRunGrantInvocation(requestScopedConnections, agentId, toolName),
     res,
     mcpPermissionContext,
     user,
@@ -1205,17 +1018,23 @@ async function createMCPTool({
     currentToolName: matchedToolKey === strippedToolKey ? strippedToolName : undefined,
     serverName,
     serverConfig,
+    customUserVars: userMCPAuthMap?.[`${Constants.mcp_prefix}${serverName}`],
     toolDefinition: toolEntry['function'],
     upstreamTokenProvider,
     upstreamTokenProviderResolver,
     oboIdentityContext,
+    mcpApps,
     streamId,
     jobCreatedAt,
+    unattended,
     recoveryPolicy,
   });
 }
 
 function createToolInstance({
+  invokeTool,
+  scheduledBearerInvocation,
+  scheduledMCPInvocation,
   res,
   mcpPermissionContext,
   user: capturedUser = null,
@@ -1226,13 +1045,16 @@ function createToolInstance({
   currentToolName,
   serverName,
   serverConfig: capturedServerConfig,
+  customUserVars: capturedCustomUserVars,
   toolDefinition,
   provider: capturedProvider,
   upstreamTokenProvider: capturedUpstreamTokenProvider = null,
   upstreamTokenProviderResolver: capturedUpstreamTokenProviderResolver = null,
   oboIdentityContext: capturedOboIdentityContext = null,
+  mcpApps: capturedMCPApps,
   streamId = null,
   jobCreatedAt,
+  unattended,
   recoveryPolicy,
 }) {
   /** @type {LCTool} */
@@ -1278,7 +1100,11 @@ function createToolInstance({
         ? await mcpPermissionContext.canUseServers(permissionUser)
         : await userCanUseMCPServers(permissionUser);
       if (!canUseMCP) {
-        throw new Error('Forbidden: Insufficient MCP server permissions');
+        throw createMCPPermissionDeniedError(
+          scheduledBearerInvocation,
+          serverName,
+          capturedServerConfig,
+        );
       }
       const flowsCache = getLogStores(CacheKeys.FLOWS);
       const flowManager = getFlowStateManager(flowsCache);
@@ -1287,24 +1113,36 @@ function createToolInstance({
 
       const { args: _args, stepId, ...toolCall } = config.toolCall ?? {};
       const flowId = `${serverName}:oauth_login:${config.metadata.thread_id}:${config.metadata.run_id}`;
-      const runStepDeltaEmitter = createRunStepDeltaEmitter({
-        res,
+      const oauthPrompt = createMCPReauthenticationPrompt({
+        serverName,
+        logger,
+        toolCallId: toolCall.id,
         stepId,
-        toolCall,
-        streamId,
-        jobCreatedAt,
+        runId: config.metadata.run_id,
+        createStart: (step) =>
+          createOAuthCallback({
+            runStepEmitter: createRunStepEmitter({
+              res,
+              runId: config.metadata.run_id,
+              ...step,
+              streamId,
+              jobCreatedAt,
+              unattended,
+            }),
+            runStepDeltaEmitter: createRunStepDeltaEmitter({
+              res,
+              ...step,
+              streamId,
+              jobCreatedAt,
+              unattended,
+            }),
+          }),
+        createEnd: (step) => createOAuthEnd({ res, ...step, streamId, jobCreatedAt, unattended }),
       });
       const oauthStart = createOAuthStart({
         flowId,
         flowManager,
-        callback: runStepDeltaEmitter,
-      });
-      const oauthEnd = createOAuthEnd({
-        res,
-        stepId,
-        toolCall,
-        streamId,
-        jobCreatedAt,
+        callback: oauthPrompt.start,
       });
 
       const customUserVars =
@@ -1321,53 +1159,51 @@ function createToolInstance({
        * is required for OBO since the grant sends the access token to the IdP
        * as the jwt-bearer assertion.
        */
-      const result = await mcpManager.callTool({
-        serverName,
-        serverConfig: capturedServerConfig,
-        /** The upstream server never sees stripped names — a key that dropped
-         *  a redundant server-name prefix calls the ORIGINAL tool. */
-        toolName: serverToolName,
-        provider,
-        toolArguments,
-        options: {
-          signal: derivedSignal,
-        },
-        user: effectiveUser,
-        requestBody: config?.configurable?.requestBody ?? capturedRequestBody,
-        requestScopedConnections:
-          config?.configurable?.requestScopedConnections ?? capturedRequestScopedConnections,
-        customUserVars,
-        flowManager,
-        tokenMethods: {
-          findToken,
-          createToken,
-          updateToken,
-          deleteTokens,
-        },
-        onOAuthCredentialsChanging: (scope) =>
-          prepareMCPAuthorizationMutation(scope, {
+      return await oauthPrompt.run(() =>
+        invokeTool(mcpManager, {
+          scheduledBearerInvocation,
+          scheduledMCPInvocation,
+          serverName,
+          serverConfig: capturedServerConfig,
+          /** The upstream server never sees stripped names — a key that dropped
+           *  a redundant server-name prefix calls the ORIGINAL tool. */
+          toolName: serverToolName,
+          provider,
+          toolArguments,
+          options: {
+            signal: derivedSignal,
+          },
+          user: effectiveUser,
+          requestBody: config?.configurable?.requestBody ?? capturedRequestBody,
+          requestScopedConnections:
+            config?.configurable?.requestScopedConnections ?? capturedRequestScopedConnections,
+          customUserVars,
+          flowManager,
+          tokenMethods: {
+            findToken,
+            createToken,
+            updateToken,
+            deleteTokens,
+          },
+          onOAuthCredentialsChanging: createMCPOAuthCredentialsChanging(mcpManager, {
             invalidateRecoveryGeneration: invalidateCachedTools,
             persistPublicationRetry: persistMCPAuthorizationFenceRetry,
             clearPublicationRetry: clearMCPAuthorizationFenceRetry,
-            clearLocalRecovery: (userId, changedServerName) =>
-              mcpManager.clearCatalogRecoveryState?.(userId, changedServerName),
             retryDelaysMs: recoveryPolicy?.authorizationFenceRetryMs,
             attemptTimeoutMs: recoveryPolicy?.authorizationFenceTimeoutMs,
           }),
-        oauthStart,
-        oauthEnd,
-        graphTokenResolver: getGraphApiToken,
-        oboTokenResolver: exchangeOboToken,
-        oboTrustChecker: createOboTrustChecker(),
-        upstreamTokenProvider: capturedUpstreamTokenProvider,
-        upstreamTokenProviderResolver: capturedUpstreamTokenProviderResolver,
-        oboIdentityContext: capturedOboIdentityContext,
-      });
-
-      if (isAssistantsEndpoint(provider) && Array.isArray(result)) {
-        return result[0];
-      }
-      return result;
+          oauthStart,
+          oauthEnd: oauthPrompt.end,
+          unattended,
+          graphTokenResolver: getGraphApiToken,
+          oboTokenResolver: exchangeOboToken,
+          oboTrustChecker: createOboTrustChecker(),
+          upstreamTokenProvider: capturedUpstreamTokenProvider,
+          upstreamTokenProviderResolver: capturedUpstreamTokenProviderResolver,
+          oboIdentityContext: capturedOboIdentityContext,
+          mcpApps: capturedMCPApps,
+        }),
+      );
     } catch (error) {
       /** A user Stop aborts every in-flight call at once, and that rejection is
        *  the cancellation working, so it must not reach error-level operational
@@ -1393,6 +1229,7 @@ function createToolInstance({
       // recording a durable tool failure; other tool errors are a cheap no-op.
       await require('~/server/services/Schedules').recordMCPToolAuthFailure({
         error,
+        identity: scheduledMCPInvocation?.identity ?? scheduledBearerInvocation?.identity,
         streamId,
         jobCreatedAt,
         userId,
@@ -1401,6 +1238,8 @@ function createToolInstance({
 
       /** Carries the actionable re-auth message; the substring heuristic below would misreport it as an OAuth configuration problem */
       if (
+        error instanceof ScheduledMCPBearerError ||
+        error instanceof RunGrantPolicyError ||
         error instanceof OpenIDReauthRequiredError ||
         error instanceof OpenIDExchangedTokenRequiredError ||
         error instanceof MCPAuthenticationRefreshError ||
@@ -1440,7 +1279,7 @@ function createToolInstance({
     }
   };
 
-  const toolInstance = tool(_call, {
+  const toolInstance = createMCPStructuredTool(_call, {
     schema,
     name: normalizedToolKey,
     description: description || '',
@@ -1448,6 +1287,17 @@ function createToolInstance({
   });
   toolInstance.mcp = true;
   toolInstance.mcpRawServerName = serverName;
+  createMCPToolApprovalMetadata().bindInstance(toolInstance, {
+    serverName,
+    config: capturedServerConfig,
+    user: capturedUser,
+    body: capturedRequestBody,
+    customUserVars: capturedCustomUserVars,
+    currentToolName,
+    upstreamName: serverToolName,
+    parameters,
+    description,
+  });
   if (serverToolName !== toolName) {
     /** Upstream identity for stripped keys — lets the options aliasing in
      *  `buildToolClassification` heal legacy `tool_options` spellings. */
@@ -1477,18 +1327,30 @@ function createToolInstance({
  * Get MCP setup data including config, connections, and OAuth servers.
  * Resolves config-source servers from admin Config overrides when tenant context is available.
  * @param {string} userId - The user ID
- * @param {{ role?: string, tenantId?: string, appConfig?: object }} [options] - Optional request context
+ * @param {{ role?: string, idOnTheSource?: string | null, tenantId?: string, appConfig?: object }} [options] - Optional request context
  * @returns {Object} Object containing mcpConfig, appConnections, userConnections, and oauthServers
  */
 async function getMCPSetupData(userId, options = {}) {
   const registry = getMCPServersRegistry();
-  const { role, tenantId } = options;
+  const { role, tenantId, idOnTheSource } = options;
 
   const appConfig = options.appConfig ?? (await getAppConfig({ role, tenantId, userId }));
+  const capabilityProfile = resolveMCPClientCapabilityProfile(
+    resolveMCPAppsPolicy(
+      appConfig?.mcpSettings?.apps,
+      undefined,
+      appConfig?.mcpAppSandbox?.maxPersistedAppBytes,
+      appConfig?.mcpAppSandbox?.maxAdmissionRequestsPerMinute,
+      appConfig?.mcpAppSandbox?.url,
+      appConfig?.mcpAppSandbox?.maxActiveViews,
+      appConfig?.mcpAppSandbox?.maxActionPreviewChars,
+      appConfig?.mcpAppSandbox?.operationLimits,
+    ),
+  );
   const configServers = await registry.ensureConfigServers(appConfig?.mcpConfig || {});
-  const mcpConfig = role
-    ? await registry.getAllServerConfigs(userId, configServers, role)
-    : await registry.getAllServerConfigs(userId, configServers);
+  const mcpConfig = await registry.getAllServerConfigs(userId, configServers, role || undefined, {
+    idOnTheSource,
+  });
   const mcpManager = getMCPManager(userId);
   /** @type {Map<string, import('@librechat/api').MCPConnection>} */
   let appConnections = new Map();
@@ -1496,11 +1358,11 @@ async function getMCPSetupData(userId, options = {}) {
     // Use getLoaded() instead of getAll() to avoid forcing connection creation.
     // getAll() creates connections for all servers, which is problematic for servers
     // that require user context (e.g., those with {{LIBRECHAT_USER_ID}} placeholders).
-    appConnections = (await mcpManager.appConnections?.getLoaded()) || new Map();
+    appConnections = await mcpManager.getLoadedAppConnections(capabilityProfile);
   } catch (error) {
     logger.error(`[MCP][User: ${userId}] Error getting app connections:`, error);
   }
-  const userConnections = mcpManager.getUserConnections(userId) || new Map();
+  const userConnections = mcpManager.getUserConnections(userId, capabilityProfile) || new Map();
   const oauthServers = new Set(
     Object.entries(mcpConfig)
       .filter(([, config]) => isOAuthServer(config))
@@ -1650,22 +1512,7 @@ async function getMCPUserConfigurationState(serverName, config, runtimeContext =
     : 'configured';
 }
 
-function canDetectMCPRuntimeOAuth(config) {
-  return config.requiresOAuth == null && config.apiKey == null && hasRuntimeUrlPlaceholders(config);
-}
-
-/**
- * Get connection status for a specific MCP server
- * @param {string} userId - The user ID
- * @param {string} serverName - The server name
- * @param {import('@librechat/api').ParsedServerConfig} config - The server configuration
- * @param {Map<string, import('@librechat/api').MCPConnection>} appConnections - App-level connections
- * @param {Map<string, import('@librechat/api').MCPConnection>} userConnections - User-level connections
- * @param {Set} oauthServers - Set of OAuth servers
- * @param {{ user?: Partial<IUser>, userMCPAuthMap?: Record<string, Record<string, string>>, loadUserMCPAuthMap?: () => Promise<Record<string, Record<string, string>> | undefined>, loadMCPAllowlists?: () => Promise<{ allowedDomains?: string[] | null, allowedAddresses?: string[] | null }> }} [runtimeContext]
- * @returns {Object} Object containing requiresOAuth, requestScoped, connectionState, and authorizationState
- */
-async function getServerConnectionStatus(
+function getServerConnectionStatus(
   userId,
   serverName,
   config,
@@ -1674,71 +1521,27 @@ async function getServerConnectionStatus(
   oauthServers,
   runtimeContext = {},
 ) {
-  const connection = appConnections.get(serverName) || userConnections.get(serverName);
-  const isStaleOrDoNotExist = connection ? connection?.isStale(config.updatedAt) : true;
-  const configuredOAuth = oauthServers.has(serverName);
-  const liveConnectionOAuth = connection?.usesOAuth?.() === true;
-  const runtimeOAuthCandidate = canDetectMCPRuntimeOAuth(config);
-  const effectiveOAuth = configuredOAuth || liveConnectionOAuth;
-  const requestScoped = requiresEphemeralUserConnection(config);
-  const configurationState = requestScoped
-    ? await getMCPUserConfigurationState(serverName, config, runtimeContext)
-    : undefined;
-
-  const baseConnectionState = isStaleOrDoNotExist
-    ? 'disconnected'
-    : connection?.connectionState || 'disconnected';
-  let finalConnectionState = baseConnectionState;
-  let requiresOAuth = effectiveOAuth;
-  let authorizationState = effectiveOAuth ? 'needs_authorization' : 'not_required';
-
-  // connection state overrides specific to OAuth servers
-  if (effectiveOAuth && baseConnectionState === 'connected') {
-    authorizationState = 'authorized';
-  } else if (effectiveOAuth && baseConnectionState === 'connecting') {
-    authorizationState = 'authorizing';
-  } else if (effectiveOAuth && baseConnectionState === 'error') {
-    authorizationState = 'error';
-  } else if (baseConnectionState === 'disconnected' && (effectiveOAuth || runtimeOAuthCandidate)) {
-    // check if server is actively being reconnected
-    const oauthReconnectionManager = getOAuthReconnectionManager();
-    if (oauthReconnectionManager.isReconnecting(userId, serverName)) {
-      requiresOAuth = true;
-      finalConnectionState = 'connecting';
-      authorizationState = 'authorizing';
-    } else {
-      const { hasActiveFlow, hasFailedFlow } = await checkOAuthFlowStatus(userId, serverName);
-
-      if (hasFailedFlow) {
-        requiresOAuth = true;
-        finalConnectionState = 'error';
-        authorizationState = 'error';
-      } else if (hasActiveFlow) {
-        requiresOAuth = true;
-        finalConnectionState = 'connecting';
-        authorizationState = 'authorizing';
-      } else if (await hasDurableMCPAuthorization(userId, serverName, config, runtimeContext)) {
-        /** OAuth readiness is durable even when this pod has no live connection. */
-        requiresOAuth = true;
-        finalConnectionState = 'connected';
-        authorizationState = 'authorized';
-      }
-    }
-  }
-
-  return {
-    requiresOAuth,
-    ...(requestScoped && { requestScoped: true }),
-    ...(configurationState && { configurationState }),
-    connectionState: finalConnectionState,
-    authorizationState,
-  };
+  return resolveMCPConnectionStatus(
+    userId,
+    serverName,
+    config,
+    appConnections,
+    userConnections,
+    oauthServers,
+    {
+      getConfigurationState: (name, options) =>
+        getMCPUserConfigurationState(name, options, runtimeContext),
+      isReconnecting: (id, name) => getOAuthReconnectionManager().isReconnecting(id, name),
+      getOAuthFlowStatus: checkOAuthFlowStatus,
+      hasAuthorization: (id, name, options) =>
+        hasDurableMCPAuthorization(id, name, options, runtimeContext),
+    },
+  );
 }
 
 module.exports = {
   createMCPTool,
   createMCPTools,
-  toProviderToolDefinition,
   createMCPPermissionContext,
   userCanUseMCPServers,
   getMCPSetupData,
@@ -1746,8 +1549,6 @@ module.exports = {
   resolveMcpServerNames,
   resolveMcpServerContext,
   getAccessibleMcpServerNames,
-  healMcpToolNames,
-  getAssistantToolDefinitions,
   resolveCollisionAuditNames,
   resolveMcpConfigNames,
   resolveAllMcpConfigs,

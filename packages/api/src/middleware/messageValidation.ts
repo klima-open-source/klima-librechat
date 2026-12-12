@@ -1,3 +1,4 @@
+import type { IConversation } from '@librechat/data-schemas';
 import type { NextFunction, Response } from 'express';
 
 type MessageValidationUser = {
@@ -25,10 +26,17 @@ export type MessageValidationRequest = {
   messageRequestValidation?: MessageRequestValidation;
 };
 
-type ConversationRecord = {
-  user?: string;
-  subagentThread?: unknown;
-} | null;
+type Publication = Pick<
+  IConversation,
+  'messageHistoryRevision' | 'playgroundSequence' | 'playgroundPublication'
+>;
+
+type ConversationRecord =
+  | ({
+      user?: string;
+      subagentThread?: unknown;
+    } & Publication)
+  | null;
 
 type PendingActionRecord = unknown;
 
@@ -44,6 +52,7 @@ type GenerationJobRecord = {
 export type MessageValidationResult =
   | {
       ok: true;
+      publication?: Publication;
     }
   | {
       ok: false;
@@ -60,6 +69,15 @@ export type MessageRequestValidation = {
   promise: Promise<MessageValidationResult>;
 };
 
+export function historyOwnership(
+  validation: MessageRequestValidation,
+): Promise<Publication | null> {
+  return validation.promise.then(
+    (result) => (result.ok ? (result.publication ?? {}) : null),
+    () => null,
+  );
+}
+
 type MessageValidationLogger = {
   warn: (message: string, error: unknown) => void;
 };
@@ -71,12 +89,25 @@ export type MessageValidationDeps = {
   logger: MessageValidationLogger;
 };
 
+export type MessageRequestValidationOptions = {
+  /**
+   * The route reads one stored message of the conversation (a tool-call part) rather than
+   * addressing a message for mutation, so a conversation that is still only an active job
+   * before its first save stays readable to the job's owner, as the conversation read is.
+   */
+  activeJobMessageRead?: boolean;
+};
+
 export type MessageRequestMiddleware = {
   canReadActiveJobConversation: (
     req: MessageValidationRequest,
     conversationId?: string,
+    options?: MessageRequestValidationOptions,
   ) => Promise<boolean>;
-  createMessageRequestValidation: (req: MessageValidationRequest) => MessageRequestValidation;
+  createMessageRequestValidation: (
+    req: MessageValidationRequest,
+    options?: MessageRequestValidationOptions,
+  ) => MessageRequestValidation;
   prepareMessageRequestValidation: (
     req: MessageValidationRequest,
     res: Response,
@@ -105,8 +136,12 @@ export function createMessageRequestMiddleware(
   async function canReadActiveJobConversation(
     req: MessageValidationRequest,
     conversationId?: string,
+    options?: MessageRequestValidationOptions,
   ): Promise<boolean> {
-    if (!isPublicReadMethod(req.method) || req.params?.messageId) {
+    if (!isPublicReadMethod(req.method)) {
+      return false;
+    }
+    if (req.params?.messageId && options?.activeJobMessageRead !== true) {
       return false;
     }
 
@@ -143,11 +178,12 @@ export function createMessageRequestMiddleware(
   async function validateConversationAccess(
     req: MessageValidationRequest,
     conversationId?: string,
+    options?: MessageRequestValidationOptions,
   ): Promise<MessageValidationResult> {
     const conversation = await deps.getConvo(req.user.id, conversationId);
 
     if (!conversation) {
-      if (await canReadActiveJobConversation(req, conversationId)) {
+      if (await canReadActiveJobConversation(req, conversationId, options)) {
         return { ok: true };
       }
 
@@ -169,10 +205,22 @@ export function createMessageRequestMiddleware(
       return { ok: false, status: 404, body: { error: 'Conversation not found' } };
     }
 
-    return { ok: true };
+    return conversation.playgroundSequence || conversation.playgroundPublication
+      ? {
+          ok: true,
+          publication: {
+            messageHistoryRevision: conversation.messageHistoryRevision,
+            playgroundSequence: conversation.playgroundSequence,
+            playgroundPublication: conversation.playgroundPublication,
+          },
+        }
+      : { ok: true };
   }
 
-  function createMessageRequestValidation(req: MessageValidationRequest): MessageRequestValidation {
+  function createMessageRequestValidation(
+    req: MessageValidationRequest,
+    options?: MessageRequestValidationOptions,
+  ): MessageRequestValidation {
     const body = req.body ?? {};
     const paramConversationId = req.params?.conversationId;
     const bodyConversationId = body.conversationId;
@@ -207,7 +255,7 @@ export function createMessageRequestMiddleware(
     return {
       conversationId,
       shouldFetchMessages: true,
-      promise: validateConversationAccess(req, conversationId),
+      promise: validateConversationAccess(req, conversationId, options),
     };
   }
 
@@ -237,6 +285,7 @@ export function createMessageRequestMiddleware(
     if (!result.ok) {
       return sendValidationResponse(res, result);
     }
+    req.messageRequestValidation = validation;
     next();
   }
 

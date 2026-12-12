@@ -20,8 +20,15 @@ const {
   mapAgentManagementError,
   restoreTenantContextFromReq,
   resolveToolRoleGrants,
+  toUpdatableAgent,
 } = require('@librechat/api');
-const { checkBan, configMiddleware, createFileLimiters } = require('~/server/middleware');
+const {
+  checkBan,
+  configMiddleware,
+  strictConfigMiddleware,
+  createFileLimiters,
+  requireTermsAcceptance,
+} = require('~/server/middleware');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
 const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
 const { createMulterInstance } = require('~/server/routes/files/multer');
@@ -42,14 +49,14 @@ const readHandlers = createAgentManagementReadHandlers({
 });
 const createHandler = createAgentManagementCreateHandler({
   getRoleByName: db.getRoleByName,
-  createAgent: v1.createAgent,
+  createAgent: v1.createAgentForRequest,
 });
 const updateHandler = createAgentManagementUpdateHandler({
   getRoleByName: db.getRoleByName,
-  getAgentWithVersionCount: db.getAgentWithVersionCount,
+  getAgentWithVersionCount: (search) => db.getAgentWithVersionCount(search).then(toUpdatableAgent),
   checkPermission,
   hasCapability,
-  updateAgent: v1.updateAgent,
+  updateAgent: v1.updateAgentForRequest,
 });
 const deleteHandler = createAgentManagementDeleteHandler({
   getRoleByName: db.getRoleByName,
@@ -148,9 +155,10 @@ const handleUploadError = (error, _req, res, _next) => {
 };
 
 router.use(requireAgentManagementAuth);
+router.use(requireTermsAcceptance);
 router.use(checkBan);
 
-router.post('/', configMiddleware, createHandler);
+router.post('/', strictConfigMiddleware, createHandler);
 router.get('/', readHandlers.list);
 router.post(
   '/:id/files',
@@ -166,7 +174,7 @@ router.post(
 router.get('/:id/files', fileHandlers.list);
 router.delete('/:id/files/:fileId', fileHandlers.remove);
 router.get('/:id', readHandlers.get);
-router.patch('/:id', configMiddleware, updateHandler);
+router.patch('/:id', strictConfigMiddleware, updateHandler);
 router.delete('/:id', deleteHandler);
 
 router.use((_req, res) => {

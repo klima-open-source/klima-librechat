@@ -2,12 +2,11 @@ import axios from 'axios';
 import { logger, encryptV2 } from '@librechat/data-schemas';
 import { TokenExchangeMethodEnum } from 'librechat-data-provider';
 import type { IToken, TokenMethods } from '@librechat/data-schemas';
-import type { AxiosError } from 'axios';
+import { getSafeErrorMetadata, outboundRequestBudget, DEFAULT_OUTBOUND_TIMEOUTS_MS } from '~/utils';
 import { DEFAULT_OAUTH_TOKEN_TTL_SECONDS, normalizeExpiresIn } from './expiry';
 import { validateActionOAuthEndpoint } from './validation';
 import { decryptSensitiveValue } from '~/actions/crypto';
 import { createSSRFSafeAgents } from '~/auth';
-import { logAxiosError } from '~/utils';
 
 const actionOAuthAgents = createSSRFSafeAgents();
 const actionOAuthAgentsByAddress = new Map<string, ReturnType<typeof createSSRFSafeAgents>>();
@@ -113,7 +112,7 @@ async function processAccessTokens(
 ) {
   const { access_token, expires_in = 3600, refresh_token, refresh_token_expires_in } = tokenData;
   if (!access_token) {
-    logger.error('Access token not found: ', tokenData);
+    logger.error('Access token not found');
     throw new Error('Access token not found');
   }
   const handleOAuthToken = createHandleOAuthToken({
@@ -162,6 +161,8 @@ export async function refreshAccessToken(
     encrypted_oauth_client_id,
     encrypted_oauth_client_secret,
     allowedAddresses,
+    allowedDomains,
+    timeout = DEFAULT_OUTBOUND_TIMEOUTS_MS.actionsMs,
   }: {
     userId: string;
     client_url: string;
@@ -171,6 +172,10 @@ export async function refreshAccessToken(
     encrypted_oauth_client_id: string;
     encrypted_oauth_client_secret: string;
     allowedAddresses?: string[] | null;
+    /** `actions.allowedDomains`; the token endpoint must match it when it is set. */
+    allowedDomains?: string[] | null;
+    /** Milliseconds before the token request is abandoned. */
+    timeout?: number;
   },
   {
     findToken,
@@ -187,7 +192,7 @@ export async function refreshAccessToken(
   refresh_token?: string;
   refresh_token_expires_in?: number;
 }> {
-  await validateActionOAuthEndpoint(client_url, 'client_url', allowedAddresses);
+  await validateActionOAuthEndpoint(client_url, 'client_url', allowedAddresses, allowedDomains);
 
   try {
     const oauth_client_id = await decryptSensitiveValue(encrypted_oauth_client_id);
@@ -218,6 +223,7 @@ export async function refreshAccessToken(
       maxRedirects: 0,
       httpsAgent: getActionOAuthAgents(allowedAddresses).httpsAgent,
       data: params.toString(),
+      ...outboundRequestBudget(timeout, 'actionsMs'),
     });
     await processAccessTokens(
       response.data,
@@ -235,12 +241,8 @@ export async function refreshAccessToken(
     return response.data;
   } catch (error) {
     const message = 'Error refreshing OAuth tokens';
-    throw new Error(
-      logAxiosError({
-        message,
-        error: error as AxiosError,
-      }),
-    );
+    logger.error(message, getSafeErrorMetadata(error));
+    throw new Error(message);
   }
 }
 
@@ -267,6 +269,8 @@ export async function getAccessToken(
     encrypted_oauth_client_id,
     encrypted_oauth_client_secret,
     allowedAddresses,
+    allowedDomains,
+    timeout = DEFAULT_OUTBOUND_TIMEOUTS_MS.actionsMs,
   }: {
     code: string;
     userId: string;
@@ -277,6 +281,10 @@ export async function getAccessToken(
     encrypted_oauth_client_id: string;
     encrypted_oauth_client_secret: string;
     allowedAddresses?: string[] | null;
+    /** `actions.allowedDomains`; the token endpoint must match it when it is set. */
+    allowedDomains?: string[] | null;
+    /** Milliseconds before the token request is abandoned. */
+    timeout?: number;
   },
   {
     findToken,
@@ -293,7 +301,7 @@ export async function getAccessToken(
   refresh_token?: string;
   refresh_token_expires_in?: number;
 }> {
-  await validateActionOAuthEndpoint(client_url, 'client_url', allowedAddresses);
+  await validateActionOAuthEndpoint(client_url, 'client_url', allowedAddresses, allowedDomains);
 
   const oauth_client_id = await decryptSensitiveValue(encrypted_oauth_client_id);
   const oauth_client_secret = await decryptSensitiveValue(encrypted_oauth_client_secret);
@@ -325,6 +333,7 @@ export async function getAccessToken(
       maxRedirects: 0,
       httpsAgent: getActionOAuthAgents(allowedAddresses).httpsAgent,
       data: params.toString(),
+      ...outboundRequestBudget(timeout, 'actionsMs'),
     });
 
     await processAccessTokens(
@@ -343,11 +352,7 @@ export async function getAccessToken(
     return response.data;
   } catch (error) {
     const message = 'Error exchanging OAuth code';
-    throw new Error(
-      logAxiosError({
-        message,
-        error: error as AxiosError,
-      }),
-    );
+    logger.error(message, getSafeErrorMetadata(error));
+    throw new Error(message);
   }
 }

@@ -1,18 +1,7 @@
-import {
-  getEndpointField,
-  isAssistantsEndpoint,
-  isAgentsEndpoint,
-  ProviderId,
-} from 'librechat-data-provider';
-import type {
-  TPreset,
-  TConversation,
-  TAgentsMap,
-  TAssistantsMap,
-  TEndpointsConfig,
-} from 'librechat-data-provider';
-import { getAgentAvatarUrl, getIconEndpoint, cn } from '~/utils';
+import { getEndpointField, isAgentsEndpoint } from 'librechat-data-provider';
+import type { TPreset, TConversation, TAgentsMap, TEndpointsConfig } from 'librechat-data-provider';
 import ConvoIconURL from '~/components/Endpoints/ConvoIconURL';
+import { getAgentAvatarUrl, getIconEndpoint } from '~/utils';
 import MinimalIcon from '~/components/Endpoints/MinimalIcon';
 import { resolveProviderIcon } from '~/hooks/Endpoint';
 import { isImageURL } from '~/utils/icons';
@@ -22,8 +11,7 @@ const emptyEndpointsConfig = {} as TEndpointsConfig;
 export default function EndpointIcon({
   conversation,
   endpointsConfig = emptyEndpointsConfig,
-  className = 'mr-0',
-  assistantMap,
+  className = 'me-0',
   agentsMap,
   context,
   size = 20,
@@ -32,7 +20,6 @@ export default function EndpointIcon({
   endpointsConfig: TEndpointsConfig;
   containerClassName?: string;
   context?: 'message' | 'nav' | 'landing' | 'menu-item';
-  assistantMap?: TAssistantsMap;
   agentsMap?: TAgentsMap;
   className?: string;
   size?: number;
@@ -46,29 +33,20 @@ export default function EndpointIcon({
   const { provider } = resolveProviderIcon({ endpoint, endpointsConfig });
 
   const agent = isAgentsEndpoint(endpoint) ? agentsMap?.[conversation?.agent_id ?? ''] : null;
-  const assistant = isAssistantsEndpoint(endpoint)
-    ? assistantMap?.[endpoint]?.[conversation?.assistant_id ?? '']
-    : null;
   const agentAvatar = getAgentAvatarUrl(agent) ?? '';
   const agentName = agent?.name ?? '';
-  const assistantAvatar = (assistant && (assistant.metadata?.avatar as string)) || '';
-  const assistantName = assistant && (assistant.name ?? '');
-  const entityAvatar = agentAvatar || assistantAvatar;
-  const entityName = agentName || assistantName || '';
   const hasCustomIcon =
     isImageURL(convoIconURL) || (convoIconURL !== '' && convoIconURL !== originalEndpoint);
 
-  const iconURL = hasCustomIcon ? convoIconURL : entityAvatar || convoIconURL;
+  const iconURL = hasCustomIcon ? convoIconURL : agentAvatar || convoIconURL;
 
   if (isImageURL(iconURL)) {
     return (
       <ConvoIconURL
         iconURL={iconURL}
-        modelLabel={entityName || conversation?.chatGptLabel || conversation?.modelLabel || ''}
+        modelLabel={agentName || conversation?.chatGptLabel || conversation?.modelLabel || ''}
         provider={provider}
         context={context}
-        assistantAvatar={assistantAvatar}
-        assistantName={assistantName ?? ''}
         agentAvatar={agentAvatar}
         agentName={agentName}
       />
@@ -82,7 +60,7 @@ export default function EndpointIcon({
       endpointsConfig={endpointsConfig}
       model={conversation?.model}
       error={false}
-      className={cn(className, context === 'landing' && provider === ProviderId.cohere && 'p-2')}
+      className={className}
       size={size}
       isCreatedByUser={false}
       chatGptLabel={undefined}
