@@ -5800,7 +5800,7 @@ export type TOpenIdTokenExchangeConfig = z.infer<typeof openIdTokenExchangeSchem
 /** Maps SSO access codes in a userinfo claim to existing local groups kept in sync at login. */
 export const openIdGroupSyncSchema = z.object({
   claim: z.string().min(1).default('accesses'),
-  groups: z.record(z.string().min(1)),
+  groups: z.record(z.string(), z.string().min(1)),
 });
 
 export type TOpenIdGroupSyncConfig = z.infer<typeof openIdGroupSyncSchema>;

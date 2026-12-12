@@ -959,11 +959,7 @@ function validateCustomHeaders(
 
 /** Raw header maps are server-managed: UI input declares headers through `customHeaders`. */
 const rawHeaderMapRejected = (field: string) =>
-  z
-    .never({
-      errorMap: () => ({ message: `${field} cannot be set from the UI; use customHeaders` }),
-    })
-    .optional();
+  z.never({ error: `${field} cannot be set from the UI; use customHeaders` }).optional();
 
 const RAW_HEADER_MAP_FIELDS = new Set(['headers', 'requestHeaders']);
 
@@ -971,11 +967,7 @@ const MCPServerUserInputVariants = [
   userManagedServerFields(WebSocketOptionsSchema).extend({
     url: userUrlSchema(isWsProtocol, 'WebSocket URL must use ws:// or wss://'),
     customHeaders: z
-      .never({
-        errorMap: () => ({
-          message: 'customHeaders require an SSE or Streamable HTTP transport',
-        }),
-      })
+      .never({ error: 'customHeaders require an SSE or Streamable HTTP transport' })
       .optional(),
   }),
   userManagedServerFields(SSEOptionsSchema).extend({
