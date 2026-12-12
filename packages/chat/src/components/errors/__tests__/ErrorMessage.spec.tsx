@@ -68,8 +68,7 @@ describe('an error with no host members', () => {
 
     expect(
       screen.getByText(
-        /* Klima's copy names no unit, so it reads the same in credits and in currency. */
-        'You do not have enough balance for this request. It needs 2,500 and your balance is 1,000.',
+        'You do not have enough token credits for this request. It needs 2,500 credits and your balance is 1,000.',
       ),
     ).toBeInTheDocument();
   });
