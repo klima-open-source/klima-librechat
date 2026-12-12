@@ -17,6 +17,7 @@ import {
 } from './oidc';
 import {
   isOpenIDExchangedTokenSource,
+  copyOpenIDExchangedTokenBinding,
   resolveOpenIDExchangedTokenPlaceholder,
 } from '~/mcp/exchanged';
 import { getAdminApiKeyHeader, getCustomHeaderMap } from '~/mcp/headers';
@@ -151,6 +152,7 @@ export function createSafeUser(
     safeUser.federatedTokens = user.federatedTokens;
   }
 
+  copyOpenIDExchangedTokenBinding(user, safeUser);
   return safeUser;
 }
 
@@ -423,8 +425,10 @@ function processSingleValue({
     if (agent) value = processAgentPlaceholders(value, agent);
   }
 
-  /** Before any user-controlled substitution, so only the operator's template can name it. */
+  /** Before any user-controlled substitution, so only the operator's template can name it.
+   *  The projection hook runs first so a review-only pass masks the token instead of reading it. */
   if (exchangedTokenAllowed && !dbSourced) {
+    value = beforeCredentialResolution?.(value) ?? value;
     value = resolveOpenIDExchangedTokenPlaceholder(value, user);
   }
 
@@ -497,7 +501,8 @@ export function processMCPEnv(params: {
   body?: RequestBody;
   /** When true, only resolve customUserVars — skip env vars, user/OpenID/body placeholders (for DB-stored servers) */
   dbSourced?: boolean;
-  /** Trusted projection hook, after substitutions and before credential resolution. */
+  /** Trusted projection hook, after substitutions and before credential resolution. Operator
+   *  header values also pass through it before the exchanged OpenID token resolves. */
   beforeCredentialResolution?: (value: string) => string;
 }): MCPOptions {
   const { options, user, body, beforeCredentialResolution } = params;

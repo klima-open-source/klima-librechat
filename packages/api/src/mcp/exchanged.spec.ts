@@ -1,9 +1,19 @@
 import { ErrorTypes } from 'librechat-data-provider';
+import { digestMCPAuthorityValue } from '@librechat/data-schemas';
 import type { MCPOptions } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
+import type { ParsedServerConfig } from './types';
 import { attachOpenIDExchangedToken, OpenIDExchangedTokenRequiredError } from './exchanged';
-import { processMCPEnv, resolveHeaders } from '~/utils/env';
+import { processMCPEnv, resolveHeaders, createSafeUser } from '~/utils/env';
+import { createMCPToolApprovalMetadata } from '~/agents/hitl/metadata';
+import { getToolReviewAuthority } from '~/tools/approval';
+import { buildMCPToolReviewAuthority } from './approval';
 import { isMCPInitializationError } from './errors';
+
+jest.mock('@librechat/data-schemas', () => {
+  const actual = jest.requireActual('@librechat/data-schemas');
+  return { ...actual, digestMCPAuthorityValue: jest.fn(actual.digestMCPAuthorityValue) };
+});
 
 type ServerConfig = MCPOptions & { source?: string; dbId?: string };
 
@@ -126,6 +136,68 @@ describe('exchanged OpenID token for MCP servers', () => {
       expect(authorization(processMCPEnv({ options: serverConfig() }))).toBe(
         `Bearer ${PLACEHOLDER}`,
       );
+    });
+  });
+
+  describe('copies of the authenticated user', () => {
+    it('resolves for spread and safe-user copies of the user the token was attached to', async () => {
+      const user = await userWithToken();
+      expect(authorization(processMCPEnv({ options: serverConfig(), user: { ...user } }))).toBe(
+        `Bearer ${TOKEN}`,
+      );
+      expect(
+        authorization(processMCPEnv({ options: serverConfig(), user: createSafeUser(user) })),
+      ).toBe(`Bearer ${TOKEN}`);
+    });
+
+    it("never resolves another user's token", async () => {
+      const user = await userWithToken();
+      const relabeled = { ...user, id: 'user-2' } as IUser;
+      expect(() => processMCPEnv({ options: serverConfig(), user: relabeled })).toThrow(
+        OpenIDExchangedTokenRequiredError,
+      );
+      const other = { id: 'user-2', provider: 'openid' } as IUser;
+      expect(() => processMCPEnv({ options: serverConfig(), user: { ...other } })).toThrow(
+        OpenIDExchangedTokenRequiredError,
+      );
+    });
+  });
+
+  describe('tool approval review authority', () => {
+    const input = (user?: IUser) => ({
+      serverName: 'solarverso',
+      config: serverConfig() as ParsedServerConfig,
+      user,
+    });
+
+    it('builds metadata from the real approval path without resolving the token', async () => {
+      const digest = jest.mocked(digestMCPAuthorityValue);
+      digest.mockClear();
+      const user = await userWithToken();
+      const metadata = createMCPToolApprovalMetadata();
+      expect(() => metadata.capture(input(user))).not.toThrow();
+      const instance = metadata.bindInstance(
+        { name: 'search_mcp_solarverso' },
+        { ...input(user), upstreamName: 'search' },
+      );
+      expect(getToolReviewAuthority(instance)).toEqual(expect.any(String));
+      expect(digest).toHaveBeenCalled();
+      for (const [value] of digest.mock.calls) {
+        expect(JSON.stringify(value)).not.toContain(TOKEN);
+      }
+    });
+
+    it('masks the exchanged token so rotating or losing it keeps the authority stable', async () => {
+      const user = await userWithToken();
+      const before = buildMCPToolReviewAuthority(input(user));
+      await attachOpenIDExchangedToken({
+        user,
+        config: serverConfig(),
+        load: async () => ({ accessToken: 'rotated-token', expiresAt: Date.now() + 3_600_000 }),
+      });
+      expect(buildMCPToolReviewAuthority(input(user))).toBe(before);
+      const unloaded = { id: 'user-1', provider: 'openid' } as IUser;
+      expect(buildMCPToolReviewAuthority(input(unloaded))).toBe(before);
     });
   });
 });

@@ -3,6 +3,7 @@ import type * as t from '~/mcp/types';
 import { MCPServersInitializer } from '~/mcp/registry/MCPServersInitializer';
 import { OpenIDExchangedTokenRequiredError } from '~/mcp/exchanged';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
+import { MCP_APPS_CAPABILITY_PROFILE } from '~/mcp/capabilities';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPManager } from '~/mcp/MCPManager';
 
@@ -65,8 +66,40 @@ function fakeConnection() {
   };
 }
 
+const appBindingCodec = { create: jest.fn(() => 'binding'), verify: jest.fn(() => true) };
+
 async function createManager(load: jest.Mock) {
-  return MCPManager.createInstance({}, { loadOpenIDExchangedToken: load });
+  return MCPManager.createInstance({}, { loadOpenIDExchangedToken: load, appBindingCodec });
+}
+
+function appConnection() {
+  return {
+    capabilityProfile: MCP_APPS_CAPABILITY_PROFILE,
+    isConnected: jest.fn().mockResolvedValue(true),
+    getLastConnectionCheckError: jest.fn(),
+    isOAuthAuthenticationError: jest.fn().mockReturnValue(false),
+    usesOAuth: jest.fn().mockReturnValue(false),
+    setRequestHeaders: jest.fn(),
+    getMCPAppRuntimeTarget: jest.fn(() => ({
+      type: 'streamable-http',
+      url: 'https://solarverso.example.com/mcp',
+    })),
+    timeout: 30000,
+    client: { readResource: jest.fn().mockResolvedValue({ contents: [] }) },
+  };
+}
+
+function appContext(config: t.ParsedServerConfig) {
+  return {
+    serverName,
+    serverBinding: 'binding',
+    /** Fresh per request, so no binding from an earlier test can satisfy the lookup. */
+    user: { id: 'user-1', provider: 'openid', openidId: 'subject-1' } as IUser & { id: string },
+    connectionTarget: { serverConfig: config, connectionOwner: 'operator' as const },
+    allowlists: { allowedDomains: null, allowedAddresses: null, useSSRFProtection: false },
+    flowManager,
+    onOAuthCredentialsChanging: jest.fn(async () => async () => undefined),
+  };
 }
 
 const flowManager = {} as Parameters<MCPManager['callTool']>[0]['flowManager'];
@@ -169,5 +202,63 @@ describe('MCPManager exchanged OpenID token', () => {
     );
     expect(MCPConnectionFactory.create).not.toHaveBeenCalled();
     expect(MCPConnectionFactory.discoverTools).not.toHaveBeenCalled();
+  });
+
+  describe('MCP App requests', () => {
+    const fresh = () => ({ accessToken: TOKEN, expiresAt: Date.now() + 3_600_000 });
+
+    it('sends the exchanged token through a reused connection', async () => {
+      const load = jest.fn().mockResolvedValue(fresh());
+      const connection = appConnection();
+      const manager = await createManager(load);
+      jest
+        .spyOn(manager, 'getConnection')
+        .mockResolvedValue(connection as unknown as MCPConnection);
+
+      await manager.readResource({ ...appContext(serverConfig()), uri: 'ui://plants' });
+      await expect(manager.validateAppBinding(appContext(serverConfig()))).resolves.toEqual({
+        valid: true,
+      });
+
+      expect(load).toHaveBeenCalledWith('user-1');
+      expect(connection.setRequestHeaders).toHaveBeenCalledWith({
+        Authorization: `Bearer ${TOKEN}`,
+      });
+      expect(connection.client.readResource).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks the user to sign in again when the token is missing', async () => {
+      const connection = appConnection();
+      const manager = await createManager(jest.fn().mockResolvedValue(null));
+      jest
+        .spyOn(manager, 'getConnection')
+        .mockResolvedValue(connection as unknown as MCPConnection);
+
+      await expect(
+        manager.readResource({ ...appContext(serverConfig()), uri: 'ui://plants' }),
+      ).rejects.toBeInstanceOf(OpenIDExchangedTokenRequiredError);
+      await expect(manager.validateAppBinding(appContext(serverConfig()))).rejects.toBeInstanceOf(
+        OpenIDExchangedTokenRequiredError,
+      );
+      expect(connection.client.readResource).not.toHaveBeenCalled();
+    });
+
+    it('never loads the token for a server without the placeholder', async () => {
+      const load = jest.fn().mockResolvedValue(null);
+      const connection = appConnection();
+      const manager = await createManager(load);
+      jest
+        .spyOn(manager, 'getConnection')
+        .mockResolvedValue(connection as unknown as MCPConnection);
+      const config = serverConfig({ headers: { 'X-Plant': 'all' } });
+
+      await manager.readResource({ ...appContext(config), uri: 'ui://plants' });
+      await expect(manager.validateAppBinding(appContext(config))).resolves.toEqual({
+        valid: true,
+      });
+
+      expect(load).not.toHaveBeenCalled();
+      expect(connection.setRequestHeaders).toHaveBeenCalledWith({ 'X-Plant': 'all' });
+    });
   });
 });

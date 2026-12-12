@@ -38,8 +38,36 @@ interface ExchangedTokenConfig {
   requestHeaders?: Record<string, string>;
 }
 
-/** Request-local: keyed by the request's user object so the token is never serialized with it. */
-const attachedTokens = new WeakMap<object, OpenIDExchangedToken>();
+interface ExchangedTokenBinding {
+  userId: string;
+  token: OpenIDExchangedToken;
+}
+
+/**
+ * The user object carries only an opaque key under this symbol: spread copies of the request's
+ * user (tool approval, app requests) keep the binding, while JSON, `structuredClone` and logs
+ * never see the token. Bindings live as long as the user object and its copies, not past them.
+ */
+const BINDING_KEY = Symbol('librechat.openidExchangedToken');
+const bindings = new WeakMap<object, ExchangedTokenBinding>();
+
+function getUserId(user: object): string | undefined {
+  const { id, _id } = user as { id?: unknown; _id?: { toString?: () => string } | string };
+  if (typeof id === 'string' && id.length > 0) {
+    return id;
+  }
+  return typeof _id === 'string' ? _id : _id?.toString?.();
+}
+
+/** The binding only resolves for the user it was attached to, so a relabeled copy never does. */
+function getBoundToken(user: object): OpenIDExchangedToken | undefined {
+  const key = (user as { [BINDING_KEY]?: object })[BINDING_KEY];
+  const binding = bindings.get(user) ?? (key != null ? bindings.get(key) : undefined);
+  if (binding == null || binding.userId !== getUserId(user)) {
+    return undefined;
+  }
+  return binding.token;
+}
 
 function containsPlaceholder(value: unknown): boolean {
   if (typeof value !== 'string') {
@@ -73,8 +101,8 @@ export function usesOpenIDExchangedToken(config: object): boolean {
 }
 
 /**
- * Loads the exchanged token for a server that needs it and binds it to `user` for this request,
- * so the synchronous `processMCPEnv` pass can resolve it. Rejects with
+ * Loads the exchanged token for a server that needs it and binds it to `user` (and copies of it)
+ * for this request, so the synchronous `processMCPEnv` pass can resolve it. Rejects with
  * `OpenIDExchangedTokenRequiredError` instead of letting a missing token reach the server.
  */
 export async function attachOpenIDExchangedToken({
@@ -93,7 +121,33 @@ export async function attachOpenIDExchangedToken({
   if (!isUsable(token)) {
     throw new OpenIDExchangedTokenRequiredError();
   }
-  attachedTokens.set(user, token);
+  const binding = { userId: user.id, token };
+  bindings.set(user, binding);
+  if (!Object.isExtensible(user)) {
+    return;
+  }
+  const key = Object.freeze({});
+  bindings.set(key, binding);
+  Object.defineProperty(user, BINDING_KEY, {
+    value: key,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/** Carries the binding onto a field-filtered copy of `source` (see `createSafeUser`). */
+export function copyOpenIDExchangedTokenBinding(source: object, target: object): void {
+  const key = (source as { [BINDING_KEY]?: object })[BINDING_KEY];
+  if (key == null || !Object.isExtensible(target)) {
+    return;
+  }
+  Object.defineProperty(target, BINDING_KEY, {
+    value: key,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
 }
 
 /**
@@ -105,7 +159,7 @@ export function resolveOpenIDExchangedTokenPlaceholder(value: string, user?: obj
   if (user == null || !PLACEHOLDER_PATTERN.test(value)) {
     return value;
   }
-  const token = attachedTokens.get(user);
+  const token = getBoundToken(user);
   if (!isUsable(token)) {
     throw new OpenIDExchangedTokenRequiredError();
   }

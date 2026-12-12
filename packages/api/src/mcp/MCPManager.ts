@@ -2643,6 +2643,8 @@ Please follow these instructions when using tools from the respective MCP server
     const { signal } = context;
     const logPrefix = `[MCP][User: ${user.id}][${serverName}]`;
     const config = this.getAppServerConfig(context);
+    /** A reused connection skips the connect-time attach, and every pass below re-resolves headers. */
+    await attachOpenIDExchangedToken({ user, config, load: this.loadOpenIDExchangedToken });
     const directBearerRecovery = usesDirectOpenIDBearerRecovery(config);
     const directBearerRecoveryState: t.DirectBearerRecoveryState = { attempted: false };
     let oauthRecoveryAttempted = false;
@@ -2912,6 +2914,11 @@ Please follow these instructions when using tools from the respective MCP server
   async validateAppBinding(context: MCPAppValidationContext): Promise<{ valid: true }> {
     context.signal?.throwIfAborted();
     const config = this.getAppServerConfig(context);
+    await attachOpenIDExchangedToken({
+      user: context.user,
+      config,
+      load: this.loadOpenIDExchangedToken,
+    });
     const currentOptions = processMCPEnv({
       user: context.user,
       dbSourced: isUserSourced(config),

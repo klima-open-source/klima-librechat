@@ -73,7 +73,7 @@ export function buildMCPToolReviewAuthority({
   if (!config) return undefined;
   config = projectMCPApprovalAuthority(applyRequestHeaders(config));
   const renewableMarker =
-    /\{\{LIBRECHAT_(?:OPENID_(?:(?:ACCESS|ID)_)?TOKEN|GRAPH_ACCESS_TOKEN)\}\}/g;
+    /\{\{LIBRECHAT_(?:OPENID_(?:(?:ACCESS|ID|EXCHANGED)_)?TOKEN|GRAPH_ACCESS_TOKEN)\}\}/g;
   const mask = (value: string): string =>
     value.replace(renewableMarker, 'review-only-renewable-bearer');
   const resolved = processMCPEnv({
