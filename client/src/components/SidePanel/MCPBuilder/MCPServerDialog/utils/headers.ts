@@ -70,7 +70,7 @@ const ERROR_MESSAGE_KEYS: Record<string, TranslationKeys> = {
   [MCPCustomHeaderErrorCodes.RESERVED_NAME]: 'com_ui_mcp_custom_header_error_reserved_name',
   [MCPCustomHeaderErrorCodes.DUPLICATE_NAME]: 'com_ui_mcp_custom_header_error_duplicate_name',
   [MCPCustomHeaderErrorCodes.AUTH_CONFLICT]: 'com_ui_mcp_custom_header_error_auth_conflict',
-  [MCPCustomHeaderErrorCodes.TOO_MANY]: 'com_ui_mcp_custom_headers_error_too_many',
+  [MCPCustomHeaderErrorCodes.TOO_MANY]: 'com_ui_mcp_custom_headers_error_limit',
   [MCPCustomHeaderErrorCodes.VALUE_TOO_LONG]: 'com_ui_mcp_custom_header_error_too_long',
   [MCPCustomHeaderErrorCodes.INVALID_VALUE]: 'com_ui_mcp_custom_header_error_invalid_value',
   [MCPCustomHeaderErrorCodes.PLACEHOLDER_NOT_ALLOWED]: 'com_ui_mcp_custom_header_error_placeholder',

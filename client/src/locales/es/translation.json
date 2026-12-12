@@ -4978,7 +4978,7 @@
   "com_ui_mcp_custom_headers": "Encabezados personalizados",
   "com_ui_mcp_custom_headers_description": "Se envían en cada solicitud a este servidor, por ejemplo una clave de API o un ID de organización.",
   "com_ui_mcp_custom_headers_empty": "Aún no hay encabezados personalizados.",
-  "com_ui_mcp_custom_headers_error_too_many": "Hay demasiados encabezados personalizados. Quita algunos e inténtalo de nuevo.",
+  "com_ui_mcp_custom_headers_error_limit": "Hay demasiados encabezados personalizados. Quita algunos e inténtalo de nuevo.",
   "com_ui_mcp_custom_headers_invalid": "Algunos encabezados personalizados necesitan cambios. Revisa los campos resaltados.",
   "com_ui_mcp_custom_headers_legacy": "Los encabezados configurados fuera de este formulario se conservan, pero no se pueden editar aquí: {{0}}",
   "com_ui_mcp_custom_headers_max": "Puedes agregar hasta {{0}} encabezados."

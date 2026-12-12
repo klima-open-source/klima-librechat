@@ -5225,7 +5225,7 @@
   "com_ui_mcp_custom_headers": "Custom headers",
   "com_ui_mcp_custom_headers_description": "Sent with every request to this server, for example an API key or a tenant ID.",
   "com_ui_mcp_custom_headers_empty": "No custom headers yet.",
-  "com_ui_mcp_custom_headers_error_too_many": "There are too many custom headers. Remove some and try again.",
+  "com_ui_mcp_custom_headers_error_limit": "There are too many custom headers. Remove some and try again.",
   "com_ui_mcp_custom_headers_invalid": "Some custom headers need changes. Check the highlighted fields.",
   "com_ui_mcp_custom_headers_legacy": "Headers configured outside this form are kept; they can't be edited here: {{0}}",
   "com_ui_mcp_custom_headers_max": "You can add up to {{0}} headers.",
