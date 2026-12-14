@@ -19,6 +19,7 @@ import type {
 import type {
   CodeEnvironmentUserConfigSchema,
   CodeEnvironmentUserSettings,
+  TAnnouncementConfig,
   TAgentsEndpoint,
 } from './config';
 import type { BalanceRefillMode, RefillIntervalUnit } from './balance';
@@ -1376,6 +1377,17 @@ export type TUserTermsResponse = {
 export type TAcceptTermsResponse = {
   message: string;
   termsAcceptedAt: Date | string;
+};
+
+/** A pending announcement as the client receives it; dates stay on the server. */
+export type TAnnouncement = Pick<TAnnouncementConfig, 'id' | 'title' | 'content' | 'buttonText'>;
+
+export type TAnnouncementsResponse = {
+  announcements: TAnnouncement[];
+};
+
+export type TAcknowledgeAnnouncementResponse = {
+  id: string;
 };
 
 export type TBannerResponse = Pick<TBanner, 'bannerId' | 'message' | 'persistable'> | null;

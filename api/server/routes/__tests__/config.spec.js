@@ -484,6 +484,23 @@ describe('GET /api/config', () => {
       expect(anonymous.body).not.toHaveProperty('ragEnabled');
     });
 
+    it('flags active announcements after login without exposing their content', async () => {
+      mockGetAppConfig.mockResolvedValue(baseAppConfig);
+      const off = await request(createApp(mockUser)).get('/api/config');
+      expect(off.body.announcementsEnabled).toBe(false);
+
+      mockGetAppConfig.mockResolvedValue({
+        ...baseAppConfig,
+        announcements: [{ id: 'launch', title: 'New models', content: 'secret-body' }],
+      });
+      const on = await request(createApp(mockUser)).get('/api/config');
+      expect(on.body.announcementsEnabled).toBe(true);
+      expect(JSON.stringify(on.body)).not.toContain('secret-body');
+
+      const anonymous = await request(createApp()).get('/api/config');
+      expect(anonymous.body).not.toHaveProperty('announcementsEnabled');
+    });
+
     it('drops a policy link that would run script and keeps the rest of the interface', async () => {
       mockGetAppConfig.mockResolvedValue({
         ...baseAppConfig,

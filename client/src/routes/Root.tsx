@@ -61,6 +61,7 @@ import EditorHost from '~/components/Workspace/Editor/Host';
 import useSidebarState from '~/hooks/Nav/useSidebarState';
 import { TermsAndConditionsModal } from '~/components/ui';
 import useDrawerSwipe from '~/hooks/Nav/useDrawerSwipe';
+import Announcements from '~/components/Announcements';
 import ChatSettingsProvider from './ChatSettings';
 import { useHealthCheck } from '~/data-provider';
 import Settings from '~/components/Nav/Settings';
@@ -180,9 +181,12 @@ function RootLayout() {
   const effectiveShowLabels = resolveSidebarLabels(sidebarLabelsPreference, configuredLabels);
   const workspaceMode = resolvedPresentation === 'workspace';
   const sidebarConfigSettled = isConfigResolved || configError != null;
+  const termsRequired = config?.interface?.termsOfService?.modalAcceptance === true;
   const { data: termsData } = useUserTermsQuery({
-    enabled: isAuthenticated && config?.interface?.termsOfService?.modalAcceptance === true,
+    enabled: isAuthenticated && termsRequired,
   });
+  /** Announcements wait until the terms are settled, so the two modals never stack. */
+  const termsSettled = !termsRequired || (termsData?.termsAccepted === true && !showTerms);
   const highlightThrottleMs = normalizeCodeHighlightThrottleMs(
     config?.interface?.codeHighlightThrottleMs,
   );
@@ -302,14 +306,15 @@ function RootLayout() {
               consentRequired={config?.interface?.analyticsConsent !== false}
             />
           </AgentsMapContext.Provider>
-          {config?.interface?.termsOfService?.modalAcceptance === true && (
+          <Announcements enabled={config?.announcementsEnabled === true && termsSettled} />
+          {termsRequired && (
             <TermsAndConditionsModal
               open={showTerms}
               onOpenChange={setShowTerms}
               onAccept={handleAcceptTerms}
               onDecline={handleDeclineTerms}
-              title={config.interface.termsOfService.modalTitle}
-              modalContent={config.interface.termsOfService.modalContent}
+              title={config?.interface?.termsOfService?.modalTitle}
+              modalContent={config?.interface?.termsOfService?.modalContent}
             />
           )}
         </FileMapContext.Provider>

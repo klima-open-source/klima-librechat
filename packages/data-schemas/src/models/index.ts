@@ -16,6 +16,7 @@ import { createAgentTriggerDeliveryModel } from './triggerDelivery';
 import { createAgentEventSubscriptionModel } from './subscription';
 import { createToolApprovalGrantModel } from './toolApprovalGrant';
 import { createSkillUploadIntentModel } from './skillUploadIntent';
+import { createAnnouncementReceiptModel } from './announcement';
 import { createAgentEventConnectionModel } from './connection';
 import { createSubagentContentModel } from './subagentContent';
 import { createChannelIdentityModel } from './channelIdentity';
@@ -119,6 +120,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
   ToolCall: ReturnType<typeof createToolCallModel>;
   MemoryEntry: ReturnType<typeof createMemoryModel>;
   ToolFavorite: ReturnType<typeof createToolFavoriteModel>;
+  AnnouncementReceipt: ReturnType<typeof createAnnouncementReceiptModel>;
   AccessRole: ReturnType<typeof createAccessRoleModel>;
   AclEntry: ReturnType<typeof createAclEntryModel>;
   SystemGrant: ReturnType<typeof createSystemGrantModel>;
@@ -189,6 +191,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
     ToolCall: createToolCallModel(mongoose),
     MemoryEntry: createMemoryModel(mongoose),
     ToolFavorite: createToolFavoriteModel(mongoose),
+    AnnouncementReceipt: createAnnouncementReceiptModel(mongoose),
     AccessRole: createAccessRoleModel(mongoose),
     AclEntry: createAclEntryModel(mongoose),
     SystemGrant: createSystemGrantModel(mongoose),

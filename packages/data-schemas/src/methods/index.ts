@@ -22,6 +22,7 @@ export type {
   SubagentContentAppendResult,
 } from './subagentContent';
 import type { ToolApprovalGrantStorage } from 'librechat-data-provider';
+import type { AnnouncementReceiptMethods } from '~/types/announcement';
 import type { ClearFileCodeEnvRefsParams } from '~/types/file';
 import type { FileStorageMethods } from './fileStorage';
 import { createToolApprovalGrantMethods } from './toolApprovalGrant';
@@ -89,6 +90,8 @@ import {
   MAX_TOOL_FAVORITES,
   type ToolFavoriteMethods,
 } from './favorite';
+/* Announcements */
+import { createAnnouncementReceiptMethods } from './announcement';
 /* Agent Categories */
 import { createAgentCategoryMethods, type AgentCategoryMethods } from './agentCategory';
 /* Agent API Keys */
@@ -380,6 +383,7 @@ export type AllMethods = {
   FileStorageMethods &
   MemoryMethods &
   ToolFavoriteMethods &
+  AnnouncementReceiptMethods &
   AgentCategoryMethods &
   AgentApiKeyMethods &
   AgentChannelMethods &
@@ -652,6 +656,7 @@ export function createMethods(
     ...createFileStorageMethods(mongoose),
     ...createMemoryMethods(mongoose),
     ...(deps.toolFavorites ?? createToolFavoriteMethods(mongoose)),
+    ...createAnnouncementReceiptMethods(mongoose),
     ...createAgentCategoryMethods(mongoose),
     ...createAgentApiKeyMethods(mongoose),
     ...createAgentChannelMethods(mongoose, deps.getChannelStorageConfig),
@@ -832,3 +837,4 @@ export type { CursorSortField, DecodedFileCursor } from './fileCursor';
 export type { ListFilesPageOptions } from './file';
 export type { ListTrashedFilesOptions } from './fileTrash';
 export { createToolFavoriteMethods } from './favorite';
+export { createAnnouncementReceiptMethods } from './announcement';

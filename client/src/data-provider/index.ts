@@ -22,6 +22,7 @@ export * from './Tools';
 export * from './Traces';
 export * from './connection';
 export * from './Favorites';
+export * from './Announcements';
 export * from './CodeEnvironments';
 export * from './mutations';
 export * from './prompts';

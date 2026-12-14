@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
 import { OGDialog, Button, OGDialogTemplate, useToastContext } from '@librechat/client';
 import type { TTermsOfService } from 'librechat-data-provider';
-import MarkdownLite from '~/components/Chat/Messages/Content/MarkdownLite';
 import { useAcceptTermsMutation } from '~/data-provider';
+import DialogMarkdown from './DialogMarkdown';
 import { useLocalize } from '~/hooks';
 
 const TermsAndConditionsModal = ({
@@ -69,21 +69,11 @@ const TermsAndConditionsModal = ({
         showCloseButton={false}
         showCancelButton={false}
         main={
-          <section
-            // Motivation: This is a dialog, so its content should be focusable
-
-            tabIndex={0}
-            className="max-h-[60vh] overflow-y-auto p-4"
-            aria-label={localize('com_ui_terms_and_conditions')}
-          >
-            <div className="prose !text-text-primary w-full max-w-none">
-              {content !== '' ? (
-                <MarkdownLite content={content} />
-              ) : (
-                <p>{localize('com_ui_no_terms_content')}</p>
-              )}
-            </div>
-          </section>
+          <DialogMarkdown
+            content={content}
+            label={localize('com_ui_terms_and_conditions')}
+            fallback={localize('com_ui_no_terms_content')}
+          />
         }
         buttons={
           <>

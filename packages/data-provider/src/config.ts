@@ -4024,6 +4024,49 @@ const termsOfServiceSchema = z.object({
 
 export type TTermsOfService = z.infer<typeof termsOfServiceSchema>;
 
+/** An acknowledgement was refused because no configured announcement has that id. */
+export const ANNOUNCEMENT_NOT_FOUND_CODE = 'announcement_not_found' as const;
+
+/**
+ * An ISO 8601 date (`2026-12-14`, midnight UTC) or date-time with offset. An unquoted YAML date
+ * arrives as a `Date`, so it is normalized to its ISO string before validation.
+ */
+const announcementDateSchema = z.preprocess(
+  (value) => (value instanceof Date ? value.toISOString() : value),
+  z.union([z.iso.date(), z.iso.datetime({ offset: true })]),
+);
+
+export const announcementSchema = z.object({
+  /** Stable, unique id; a user acknowledges it once, so changing it shows the card again. */
+  id: z.string().trim().min(1).max(128),
+  title: z.string().min(1),
+  /** Markdown, rendered like `interface.termsOfService.modalContent`. */
+  content: z.string().min(1),
+  /** Shown from this instant; unset means immediately. */
+  startDate: announcementDateSchema.optional(),
+  /** Hidden from this instant; unset means until acknowledged. */
+  endDate: announcementDateSchema.optional(),
+  /** Label of the acknowledgement button; the client localizes a default when unset. */
+  buttonText: z.string().min(1).max(64).optional(),
+});
+
+export type TAnnouncementConfig = z.infer<typeof announcementSchema>;
+
+/** One-time cards, shown in order, each to every user once until they acknowledge it. */
+export const announcementsSchema = z.array(announcementSchema).superRefine((items, ctx) => {
+  const seen = new Set<string>();
+  items.forEach((item, index) => {
+    if (seen.has(item.id)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Duplicate announcement id "${item.id}"`,
+        path: [index, 'id'],
+      });
+    }
+    seen.add(item.id);
+  });
+});
+
 export const mcpRefreshDefaults = {
   toolsRefreshInterval: 5 * 60 * 1000,
   statusRefreshInterval: 30 * 1000,
@@ -5045,6 +5088,8 @@ export type TStartupConfig = {
   twoFactorAuthenticationRequired?: boolean;
   emailEnabled: boolean;
   allowNameChange?: boolean;
+  /** Lets the client skip the pending-announcements request when none is active. */
+  announcementsEnabled?: boolean;
   allowEmailChange: boolean;
   showBirthdayIcon: boolean;
   helpAndFaqURL: string;
@@ -6300,6 +6345,8 @@ export const configSchema = z.object({
     })
     .default({ socialLogins: defaultSocialLogins }),
   nameChange: z.object({ enabled: z.boolean().optional() }).optional(),
+  /** One-time announcement cards; absent or empty shows none. */
+  announcements: announcementsSchema.optional(),
   /** Changing the registered email address. An unset field falls back to its env var, then the
    *  documented default, so an existing deployment keeps the behavior it has today. */
   emailChange: z

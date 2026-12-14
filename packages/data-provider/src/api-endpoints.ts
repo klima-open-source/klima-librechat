@@ -785,6 +785,9 @@ export const addTagToConversation = (conversationId: string) =>
 
 export const userTerms = () => `${BASE_URL}/api/user/terms`;
 export const acceptUserTerms = () => `${BASE_URL}/api/user/terms/accept`;
+export const announcements = () => `${BASE_URL}/api/user/announcements`;
+export const acknowledgeAnnouncement = (id: string) =>
+  `${BASE_URL}/api/user/announcements/${encodeURIComponent(id)}/acknowledge`;
 export const banner = () => `${BASE_URL}/api/banner`;
 
 // Message Feedback

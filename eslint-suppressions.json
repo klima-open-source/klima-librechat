@@ -42,6 +42,11 @@
       "count": 1
     }
   },
+  "client/src/components/Brand/KlimaLogo.tsx": {
+    "shadcn/no-raw-colors": {
+      "count": 1
+    }
+  },
   "client/src/components/Chat/BackgroundTasks/Button.tsx": {
     "design/disabled-recipe": {
       "count": 1
@@ -251,6 +256,17 @@
     },
     "shadcn/require-static-classes": {
       "count": 3
+    }
+  },
+  "client/src/components/Mascot/Dog.tsx": {
+    "shadcn/no-inline-styles": {
+      "count": 1
+    },
+    "shadcn/no-raw-colors": {
+      "count": 47
+    },
+    "shadcn/no-unknown-classes": {
+      "count": 60
     }
   },
   "client/src/components/Messages/Content/Mermaid/Export.tsx": {
@@ -577,6 +593,11 @@
   "client/src/components/SidePanel/MCPBuilder/MCPServerDialog/sections/AuthSection.tsx": {
     "shadcn/no-restyle": {
       "count": 2
+    }
+  },
+  "client/src/components/SidePanel/MCPBuilder/MCPServerDialog/sections/HeadersSection.tsx": {
+    "shadcn/no-restyle": {
+      "count": 4
     }
   },
   "client/src/components/SidePanel/MCPBuilder/MCPServerDialog/sections/TrustSection.tsx": {

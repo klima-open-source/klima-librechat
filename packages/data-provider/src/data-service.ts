@@ -2345,6 +2345,14 @@ export function acceptTerms(): Promise<t.TAcceptTermsResponse> {
   return request.post(endpoints.acceptUserTerms());
 }
 
+export function getAnnouncements(): Promise<t.TAnnouncementsResponse> {
+  return request.get(endpoints.announcements());
+}
+
+export function acknowledgeAnnouncement(id: string): Promise<t.TAcknowledgeAnnouncementResponse> {
+  return request.post(endpoints.acknowledgeAnnouncement(id));
+}
+
 export function getBanner(): Promise<t.TBannerResponse> {
   return request.get(endpoints.banner());
 }

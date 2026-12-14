@@ -623,6 +623,26 @@ interface:
 # nameChange:
 #   enabled: false
 
+# One-time announcement cards. Each signed-in user sees every active card once, in this
+# order, in a dialog styled like the terms modal (after the terms, when those are required),
+# until they press its button. Omitted or empty, no card is shown.
+# - id: stable and unique; acknowledgements are stored per id, so a new id shows the card again
+# - title, content: content is markdown, rendered like termsOfService.modalContent
+# - startDate / endDate (optional): ISO 8601 date (midnight UTC) or date-time with offset;
+#   shown from startDate (inclusive) until endDate (exclusive)
+# - buttonText (optional): defaults to a localized "Got it"
+# announcements:
+#   - id: '2026-12-new-models'
+#     title: 'New models available'
+#     startDate: '2026-12-15'
+#     endDate: '2027-01-31'
+#     buttonText: 'Got it'
+#     content: |
+#       Two new models are now in the **model selector**:
+#
+#       - **Model A**: suited to long, careful reasoning.
+#       - **Model B**: fast answers for everyday tasks.
+
 # Example Registration Object Structure (optional)
 # Changing the registered email address from Settings > Account.
 # Omitted, these fall back to ALLOW_EMAIL_CHANGE and a 15-minute link.

@@ -117,6 +117,7 @@ export * from './schedules';
 export * from './schedules/service';
 export * from './skills';
 export * from './favorites';
+export * from './announcements';
 /* User */
 export * from './user';
 /* Agent Plugins */

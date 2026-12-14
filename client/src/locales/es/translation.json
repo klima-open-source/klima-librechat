@@ -1922,6 +1922,7 @@
   "com_ui_analytics_consent_setting_description": "Permite que este sitio cargue Google Tag Manager. Si lo desactivas, el cambio se aplica del todo al recargar la página.",
   "com_ui_announcement_banner": "Anuncio",
   "com_ui_answer_questions_above": "Responde a las preguntas de arriba",
+  "com_ui_announcement_acknowledge": "Entendido",
   "com_ui_any": "Cualquiera",
   "com_ui_any_time": "Cualquier momento",
   "com_ui_api_key_create_error": "No se pudo crear la clave de API",

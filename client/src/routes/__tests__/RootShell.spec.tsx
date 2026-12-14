@@ -403,4 +403,46 @@ describe('Root shell integration (real UnifiedSidebar and Banner)', () => {
       'root-shell-banner-1',
     );
   });
+
+  it('holds announcements until the terms are accepted, so the two modals never stack', async () => {
+    const user = userEvent.setup();
+    const get = setupHttpMocks({
+      configResponse: {
+        ...makeStartupConfig({
+          termsOfService: { modalAcceptance: true, modalTitle: 'Terms', modalContent: 'Rules' },
+        }),
+        announcementsEnabled: true,
+      },
+    });
+    const base = get.getMockImplementation();
+    get.mockImplementation(async (url: string, ...rest: unknown[]) => {
+      const pathname = url.split('?')[0];
+      if (pathname === '/api/user/terms') {
+        return { data: { termsAccepted: false, termsAcceptedAt: null } };
+      }
+      if (pathname === '/api/user/announcements') {
+        return { data: { announcements: [{ id: 'models', title: 'New models', content: 'Hi' }] } };
+      }
+      return base?.(url, ...(rest as []));
+    });
+    jest.spyOn(axios, 'post').mockImplementation(async (url: string) => {
+      if (url === '/api/user/terms/accept') {
+        return { data: { message: 'ok', termsAcceptedAt: '2026-12-14T00:00:00Z' } };
+      }
+      return { data: {} };
+    });
+    const requested = () =>
+      get.mock.calls.some(([url]) => String(url).startsWith('/api/user/announcements'));
+
+    renderRealRoot({ initialPath: '/c/new' });
+
+    await screen.findByRole('dialog', { name: 'Terms' });
+    expect(requested()).toBe(false);
+    expect(screen.queryByRole('dialog', { name: 'New models' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'I accept' }));
+
+    expect(await screen.findByRole('dialog', { name: 'New models' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Terms' })).not.toBeInTheDocument();
+  });
 });

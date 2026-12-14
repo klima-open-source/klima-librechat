@@ -4641,3 +4641,32 @@ it('requires an explicit opt-in for session sends', () => {
   expect(agentsEndpointSchema.parse({}).sessionSend).toBe(false);
   expect(agentsEndpointSchema.parse({ sessionSend: true }).sessionSend).toBe(true);
 });
+
+describe('announcements', () => {
+  const base = { id: 'launch', title: 'New', content: '**Hi**' };
+
+  it('is optional, so an absent section keeps announcements off', () => {
+    expect(configSchema.parse({ version: '1.0.0' }).announcements).toBeUndefined();
+  });
+
+  it('accepts ISO dates, date-times with offset, and YAML-parsed Date values', () => {
+    const result = configSchema.parse({
+      version: '1.0.0',
+      announcements: [
+        { ...base, startDate: '2026-12-01', endDate: '2027-01-31T23:59:59Z' },
+        { ...base, id: 'yaml', startDate: new Date('2026-12-01T00:00:00Z') },
+      ],
+    });
+    expect(result.announcements?.[0].endDate).toBe('2027-01-31T23:59:59Z');
+    expect(result.announcements?.[1].startDate).toBe('2026-12-01T00:00:00.000Z');
+  });
+
+  it('rejects duplicate ids, unparseable dates and missing content', () => {
+    const parse = (announcements: unknown) =>
+      configSchema.safeParse({ version: '1.0.0', announcements }).success;
+    expect(parse([base, { ...base }])).toBe(false);
+    expect(parse([{ ...base, startDate: 'next week' }])).toBe(false);
+    expect(parse([{ id: 'x', title: 'Title' }])).toBe(false);
+    expect(parse([{ ...base, id: '  ' }])).toBe(false);
+  });
+});

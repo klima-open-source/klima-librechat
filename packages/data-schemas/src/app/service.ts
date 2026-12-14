@@ -239,6 +239,7 @@ export const AppService = async (params?: {
     projects,
     registration,
     nameChange: config.nameChange,
+    announcements: config.announcements,
     emailChange,
     passkeys: config.passkeys,
     twoFactor: config.twoFactor,

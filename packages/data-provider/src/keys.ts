@@ -99,6 +99,7 @@ export enum QueryKeys {
   conversationTags = 'conversationTags',
   health = 'health',
   userTerms = 'userTerms',
+  announcements = 'announcements',
   banner = 'banner',
   /* Memories */
   memories = 'memories',
@@ -185,6 +186,7 @@ export const DynamicQueryKeys = {
 } as const;
 
 export enum MutationKeys {
+  acknowledgeAnnouncement = 'acknowledgeAnnouncement',
   resumeFixedSchedule = 'resumeFixedSchedule',
   stopFixedSchedule = 'stopFixedSchedule',
   discordBindingChange = 'discordBindingChange',
