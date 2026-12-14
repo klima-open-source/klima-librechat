@@ -20,7 +20,17 @@ import {
   copyOpenIDExchangedTokenBinding,
   resolveOpenIDExchangedTokenPlaceholder,
 } from '~/mcp/exchanged';
-import { getAdminApiKeyHeader, getCustomHeaderMap } from '~/mcp/headers';
+import {
+  getBoundUserApiKeyVariable,
+  hasSameUserApiKeyBinding,
+  userApiKeyHeader,
+} from '~/mcp/registry/binding';
+import {
+  getCustomHeaderMap,
+  getAdminApiKeyHeader,
+  filterUserApiKeyHeaders,
+  isGeneratedUserApiKeyVariable,
+} from '~/mcp/headers';
 
 /**
  * Provenance marker for MCP servers contributed by an Agent Plugins package.
@@ -528,20 +538,44 @@ export function processMCPEnv(params: {
   /** Derive dbSourced from explicit param OR from dbId on the options (failsafe for callers that forget the flag) */
   const dbSourced = params.dbSourced === true || !!options.dbId || options.source === 'user';
 
-  /** A shared-server editor can inject old auth-field names into any template. Only
-   *  server-declared variables may resolve, including destination-bound API key fields. */
-  const userManaged = dbSourced || !!options.dbId || options.source === 'user';
   const customUserVars =
-    userManaged && params.customUserVars
+    dbSourced && params.customUserVars
       ? Object.fromEntries(
-          Object.entries(params.customUserVars).filter(([name]) =>
-            Object.prototype.hasOwnProperty.call(options.customUserVars ?? {}, name),
+          Object.entries(params.customUserVars).filter(
+            ([name]) =>
+              !isGeneratedUserApiKeyVariable(name) &&
+              Object.prototype.hasOwnProperty.call(options.customUserVars ?? {}, name),
           ),
         )
       : params.customUserVars;
 
   const exchangedTokenAllowed = !dbSourced && isOpenIDExchangedTokenSource(options);
   const newObj: MCPOptions = structuredClone(options);
+  const variable = dbSourced ? getBoundUserApiKeyVariable(options) : undefined;
+  const boundHeader = variable ? userApiKeyHeader(options, variable) : undefined;
+  const boundValue =
+    variable &&
+    params.customUserVars &&
+    Object.prototype.hasOwnProperty.call(params.customUserVars, variable)
+      ? params.customUserVars[variable]
+      : undefined;
+  if (dbSourced) {
+    if (newObj.customUserVars) {
+      for (const name of Object.keys(newObj.customUserVars)) {
+        if (name !== variable && isGeneratedUserApiKeyVariable(name))
+          delete newObj.customUserVars[name];
+      }
+    }
+    if ('headers' in newObj && newObj.headers) {
+      newObj.headers = filterUserApiKeyHeaders(newObj.headers, boundHeader);
+    }
+    if ('oauth_headers' in newObj && newObj.oauth_headers) {
+      newObj.oauth_headers = filterUserApiKeyHeaders(newObj.oauth_headers);
+    }
+    if ('requestHeaders' in newObj && newObj.requestHeaders) {
+      newObj.requestHeaders = filterUserApiKeyHeaders(newObj.requestHeaders);
+    }
+  }
 
   /** Custom headers join the header map here and leave the resolved config: shared values
    *  replace a same-named raw header (case-insensitive), user values resolve below through
@@ -610,6 +644,14 @@ export function processMCPEnv(params: {
   if ('headers' in newObj && newObj.headers) {
     const processedHeaders: Record<string, string> = {};
     for (const [key, originalValue] of Object.entries(newObj.headers)) {
+      if (
+        boundHeader &&
+        key.toLowerCase() === boundHeader.name &&
+        originalValue === boundHeader.value
+      ) {
+        processedHeaders[key] = originalValue;
+        continue;
+      }
       processedHeaders[key] = processSingleValue({
         agent,
         user,
@@ -682,6 +724,20 @@ export function processMCPEnv(params: {
       }
     }
     newObj.oauth = processedOAuth;
+  }
+
+  if (boundHeader && 'headers' in newObj && newObj.headers) {
+    // Resolve ordinary variables first so the credential never follows a dynamic destination.
+    const sameBinding = hasSameUserApiKeyBinding(options, newObj);
+    for (const [key, value] of Object.entries(newObj.headers)) {
+      if (key.toLowerCase() !== boundHeader.name || value !== boundHeader.value) continue;
+      if (!sameBinding) {
+        delete newObj.headers[key];
+      } else if (boundValue != null) {
+        newObj.headers[key] = value.replace(`{{${variable}}}`, () => boundValue);
+      }
+    }
+    if (!sameBinding && variable && newObj.customUserVars) delete newObj.customUserVars[variable];
   }
 
   return newObj;

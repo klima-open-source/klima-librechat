@@ -2573,6 +2573,60 @@ describe('configSchema langfuse', () => {
       expect(result.data.langfuse?.privacy?.redactionText).toBe('[private]');
     }
   });
+
+  it('accepts the protected trace modes and leaves the mode unset by default', () => {
+    const parse = (protectedTraces?: object) =>
+      configSchema.safeParse({ version: '1.3.7', langfuse: { protectedTraces } });
+
+    for (const mode of ['masked', 'tenant', 'off']) {
+      expect(parse({ mode }).success).toBe(true);
+    }
+    const limits = parse({ maxCharacters: 262_144, maxSpanCharacters: 16_777_216 });
+    expect(limits.success).toBe(true);
+    if (limits.success) {
+      expect(limits.data.langfuse?.protectedTraces).toEqual({
+        maxCharacters: 262_144,
+        maxSpanCharacters: 16_777_216,
+      });
+    }
+    expect(parse({}).success).toBe(true);
+  });
+
+  it.each([
+    ['an unknown mode', { mode: 'full' }],
+    ['an unknown field', { mode: 'masked', central: false }],
+    ['a value limit above the maximum', { maxCharacters: 262_145 }],
+    ['a value limit of zero', { maxCharacters: 0 }],
+    ['a fractional value limit', { maxCharacters: 1.5 }],
+    ['a span limit above the maximum', { maxSpanCharacters: 16_777_217 }],
+  ])('rejects protected traces with %s', (_name, protectedTraces) => {
+    expect(
+      configSchema.safeParse({ version: '1.3.7', langfuse: { protectedTraces } }).success,
+    ).toBe(false);
+  });
+});
+
+describe('endpointSchema models.filter', () => {
+  const base = {
+    name: 'MyGateway',
+    apiKey: 'gateway-key',
+    baseURL: 'https://gateway.example.com/v1',
+  };
+
+  it('parses filter when declared and leaves it undefined otherwise', () => {
+    const declared = endpointSchema.safeParse({
+      ...base,
+      models: { default: ['claude-sonnet-5'], fetch: true, filter: true },
+    });
+    const undeclared = endpointSchema.safeParse({
+      ...base,
+      models: { default: ['claude-sonnet-5'], fetch: true },
+    });
+
+    expect(declared.success && declared.data.models.filter).toBe(true);
+    expect(undeclared.success).toBe(true);
+    expect(undeclared.success && undeclared.data.models.filter).toBeUndefined();
+  });
 });
 
 describe('interface.traceViewer', () => {

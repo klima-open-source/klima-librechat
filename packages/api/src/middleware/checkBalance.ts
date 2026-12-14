@@ -15,8 +15,6 @@ import type {
   BalanceConfig,
   IBalance,
 } from '@librechat/data-schemas';
-import type { Response } from 'express';
-import type { ServerRequest } from '~/types/http';
 import { buildBalanceUpdateFields } from './balance';
 
 interface TxData {
@@ -227,7 +225,8 @@ function buildInitialBalance(user: string, config?: BalanceConfig): IBalanceUpda
  * Throws with the balance info if the credits are insufficient.
  */
 export async function checkBalance(
-  { req, res, txData }: { req: ServerRequest; res: Response; txData: TxData },
+  /** `req` and `res` only reach `logViolation`. */
+  { req, res, txData }: { req: unknown; res: unknown; txData: TxData },
   deps: CheckBalanceDeps,
 ): Promise<BalanceReservation> {
   const { user, model, endpoint, valueKey, tokenType, amount, endpointTokenConfig } = txData;
