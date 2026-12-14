@@ -193,6 +193,7 @@ export enum MutationKeys {
   discordGuildDisconnect = 'discordGuildDisconnect',
   discordRegister = 'discordRegister',
   discordConfigure = 'discordConfigure',
+  discordRemove = 'discordRemove',
   discordGuildInstall = 'discordGuildInstall',
   trashFile = 'trashFile',
   restoreFile = 'restoreFile',

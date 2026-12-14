@@ -8,15 +8,27 @@ describe('diffMCPServerFields', () => {
   it('returns sorted names of changed user-input fields only', () => {
     expect(
       diffMCPServerFields(
-        { url: 'https://a', title: 'T', headers: { A: '1' }, dbId: 'x' },
-        { url: 'https://b', title: 'T', headers: { A: '2' }, dbId: 'y' },
+        { url: 'https://a', title: 'T', customHeaders: [{ name: 'X-Tenant' }], dbId: 'x' },
+        { url: 'https://b', title: 'T', customHeaders: [{ name: 'X-Org' }], dbId: 'y' },
       ),
-    ).toEqual(['headers', 'url']);
+    ).toEqual(['customHeaders', 'url']);
+  });
+
+  it('ignores server-managed raw header maps', () => {
+    expect(
+      diffMCPServerFields(
+        { headers: { A: '1' }, requestHeaders: { B: '1' } },
+        { headers: { A: '2' }, requestHeaders: { B: '2' } },
+      ),
+    ).toEqual([]);
   });
 
   it('ignores key order inside record fields', () => {
     expect(
-      diffMCPServerFields({ headers: { A: '1', B: '2' } }, { headers: { B: '2', A: '1' } }),
+      diffMCPServerFields(
+        { oauth: { client_id: 'a', scope: 'read' } },
+        { oauth: { scope: 'read', client_id: 'a' } },
+      ),
     ).toEqual([]);
   });
 
