@@ -203,3 +203,6 @@ scripts/activity-labels/results/
 
 # Mutation testing sandboxes
 .stryker-tmp/
+
+# Engram memory sync exports (private notes and prompts)
+.engram/

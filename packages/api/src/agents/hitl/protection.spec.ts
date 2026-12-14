@@ -5,16 +5,16 @@ import type {
   ResumeRuntimeContentProtectionDependencies,
 } from './protection';
 import {
-  assertResumeContentAllowed,
-  getUserFacingResumeError,
-  assertResumeRuntimeContentAllowed,
-} from './protection';
-import {
   assertAgentAttachmentLimits,
   AgentAttachmentLimitError,
   AgentAttachmentPolicyError,
   isModelBoundAttachmentFile,
 } from '../attachments';
+import {
+  assertResumeContentAllowed,
+  getUserFacingResumeError,
+  assertResumeRuntimeContentAllowed,
+} from './protection';
 import { RunGrantPolicyError } from '~/agents/authority/policy';
 import { RunRefusal } from '~/agents/events/subject';
 
@@ -1060,7 +1060,7 @@ describe('getUserFacingResumeError', () => {
   });
 });
 
-describe('getUserFacingResumeError', () => {
+describe('getUserFacingResumeError for attachment errors', () => {
   it('types an attachment limit error so the client can localize it', () => {
     const text = getUserFacingResumeError(
       new AgentAttachmentLimitError('count', 11, 10),
