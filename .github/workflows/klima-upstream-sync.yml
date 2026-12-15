@@ -1,0 +1,175 @@
+# Weekly sync of Klima Chat with the latest stable LibreChat release.
+#
+# - Merges the release into a new branch created from origin/dev and opens a PR to dev.
+# - Clean merge + passing typecheck: merges that PR and opens (or refreshes) a PR from dev to main.
+# - Conflicts or failing checks: leaves the PR open and assigns NOTIFY, who gets an email from GitHub.
+#
+# Requires the repository secret SYNC_TOKEN (contents, pull requests and workflows: write).
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: '0 11 * * 1' # Mondays 11:00 UTC (06:00 Bogota)
+  workflow_dispatch: {}
+
+concurrency: upstream-sync
+
+env:
+  UPSTREAM_REPO: LibreChat-AI/LibreChat
+  NOTIFY: juanesr628 # comma-separated GitHub users assigned to every sync PR
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Find a new upstream release
+        id: prep
+        run: |
+          set -euo pipefail
+          tag=$(git ls-remote --tags --refs "https://github.com/${UPSTREAM_REPO}.git" 'v*' \
+            | awk -F/ '{print $3}' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V | tail -n 1)
+          [ -n "$tag" ] || { echo "::error::No stable release tag found"; exit 1; }
+          branch="integracion/upstream-${tag}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${tag}:refs/tags/upstream-${tag}"
+          if git merge-base --is-ancestor "upstream-${tag}" HEAD; then
+            echo "dev already contains ${tag}"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "${branch} already exists; its PR is pending"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Merge the release
+        id: merge
+        if: steps.prep.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.prep.outputs.tag }}
+          BRANCH: ${{ steps.prep.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "klima-sync-bot"
+          git config user.email "klima-sync-bot@users.noreply.github.com"
+          drop_upstream_workflows() {
+            git ls-files .github/workflows | sort -u | { grep -v '/klima-' || true; } \
+              | xargs -r git rm -rfq --ignore-unmatch --
+          }
+
+          git switch -c "$BRANCH"
+          git merge "upstream-${TAG}" --no-commit --no-ff || true
+          drop_upstream_workflows
+          git diff --name-only --diff-filter=U > conflicts.txt
+
+          if [ ! -s conflicts.txt ]; then
+            git commit -m "chore: merge upstream LibreChat ${TAG} into Klima Chat"
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Conflicts: publish the release itself (minus upstream workflows) so the PR to dev
+          # shows the conflicts and can be resolved by merging dev into this branch.
+          git merge --abort
+          git switch dev
+          git branch -D "$BRANCH"
+          git switch -c "$BRANCH" "upstream-${TAG}"
+          drop_upstream_workflows
+          git commit -m "chore: drop upstream workflows from LibreChat ${TAG}"
+          echo "status=conflict" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.merge.outputs.status == 'clean'
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Build and typecheck
+        id: checks
+        if: steps.merge.outputs.status == 'clean'
+        continue-on-error: true
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:packages
+          (cd packages/api && npx tsc --noEmit)
+          (cd packages/data-schemas && npx tsc --noEmit)
+          (cd client && npx tsc --noEmit)
+
+      - name: Publish
+        if: steps.prep.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.prep.outputs.tag }}
+          BRANCH: ${{ steps.prep.outputs.branch }}
+          STATUS: ${{ steps.merge.outputs.status }}
+          CHECKS: ${{ steps.checks.outcome }}
+        run: |
+          set -euo pipefail
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          notes="https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}"
+          git push -u origin "$BRANCH"
+
+          if [ "$STATUS" = "conflict" ]; then
+            {
+              echo "Automated sync with LibreChat **${TAG}** ([release notes](${notes})) has conflicts with \`dev\`:"
+              echo
+              sed 's/^/- `/; s/$/`/' conflicts.txt
+              echo
+              echo "Resolve them keeping Klima behavior first:"
+              echo
+              echo '```bash'
+              echo "git fetch origin && git switch ${BRANCH} && git merge origin/dev"
+              echo "# resolve, run the checks, commit"
+              echo "git push"
+              echo '```'
+              echo
+              echo "Then merge this PR and open a PR from dev to main."
+            } > body.md
+            gh pr create --base dev --head "$BRANCH" --assignee "$NOTIFY" \
+              --title "chore: sync with LibreChat ${TAG} (conflicts)" --body-file body.md
+            exit 0
+          fi
+
+          {
+            echo "Automated merge of LibreChat **${TAG}** ([release notes](${notes})) into \`dev\`."
+            echo "Upstream workflows were dropped. Run: ${run_url}"
+          } > body.md
+          pr=$(gh pr create --base dev --head "$BRANCH" --assignee "$NOTIFY" \
+            --title "chore: sync with LibreChat ${TAG}" --body-file body.md)
+
+          if [ "$CHECKS" != "success" ]; then
+            gh pr comment "$pr" --body "Build or typecheck failed, so this PR was not merged. See ${run_url}"
+            exit 0
+          fi
+
+          merged=false
+          for attempt in 1 2 3 4 5 6; do
+            if gh pr merge "$pr" --merge; then merged=true; break; fi
+            sleep 15
+          done
+          if [ "$merged" != "true" ]; then
+            gh pr comment "$pr" --body "Automatic merge failed; merge it by hand. See ${run_url}"
+            exit 0
+          fi
+
+          existing=$(gh pr list --base main --head dev --state open --json url --jq '.[0].url // ""')
+          if [ -n "$existing" ]; then
+            gh pr comment "$existing" --body "dev now includes LibreChat ${TAG} (${notes})."
+          else
+            gh pr create --base main --head dev --assignee "$NOTIFY" \
+              --title "release: LibreChat ${TAG} to production" \
+              --body "Promotes dev, which now includes LibreChat ${TAG} ([release notes](${notes})), to main."
+          fi
