@@ -572,9 +572,10 @@ export interface ChatSelectableLookup {
  * reach a server the menu hides.
  *
  * A server this drops was never offered by the picker. When a model spec
- * configures one (`modelSpec.mcpServers`), it is the operator's choice and stays
- * attached; `resolveEphemeralMCPServers` classifies spec servers through this
- * call and keeps the ones it drops.
+ * configures one (`modelSpec.mcpServers`) the user can reach, it is the
+ * operator's choice and stays attached; `resolveEphemeralMCPServers` classifies
+ * spec servers through `classifyMCPServers` and keeps the reachable ones it
+ * drops.
  *
  * The accessible set comes from the registry — the same resolution that feeds
  * the client's catalog, with its own tier precedence already applied — rather
@@ -601,48 +602,67 @@ export async function filterChatSelectableMCPServers(
     return [];
   }
   const uniqueServers = [...new Set(selectedServers)];
-  const selectable = await classifyChatSelectableMCPServers(uniqueServers, lookup);
-  return selectable == null
+  const classified = await classifyMCPServers(uniqueServers, lookup);
+  return classified == null
     ? uniqueServers
-    : uniqueServers.filter((serverName) => selectable.has(serverName));
+    : uniqueServers.filter((serverName) => classified.selectable.has(serverName));
+}
+
+/** How `classifyMCPServers` sorts the names it was given. */
+export interface MCPServerClassification {
+  /** Names that resolve to a server in the user's accessible catalog. */
+  accessible: Set<string>;
+  /** Names the chat picker may offer, by the rules `filterChatSelectableMCPServers`
+   *  documents; a name the catalog does not know counts as request-tier. */
+  selectable: Set<string>;
 }
 
 /**
- * The subset of `serverNames` the chat picker may offer, by the rules
- * `filterChatSelectableMCPServers` documents. Returns null when the accessible
- * catalog could not be resolved (no lookup, a failed lookup, or an empty
- * catalog), so a caller can tell a classification apart from the fail-open
- * fallback and choose its own conservative behavior.
+ * Sorts `serverNames` against the user's accessible catalog. Returns null only
+ * when the catalog could not be resolved (no lookup, or a failed one), so a
+ * caller can tell a classification apart from the fail-open fallback. A user
+ * with no accessible server gets an empty `accessible` set, not null.
  */
-export async function classifyChatSelectableMCPServers(
+export async function classifyMCPServers(
   serverNames: string[],
   { userId, role, getAccessibleMCPServers }: ChatSelectableLookup,
-): Promise<Set<string> | null> {
-  if (serverNames.length === 0 || getAccessibleMCPServers == null) {
+): Promise<MCPServerClassification | null> {
+  if (serverNames.length === 0) {
+    return { accessible: new Set(), selectable: new Set() };
+  }
+  if (getAccessibleMCPServers == null) {
     return null;
   }
 
-  let accessible: Record<string, Pick<ParsedServerConfig, 'chatMenu' | 'consumeOnly'>>;
+  let resolved: Record<string, Pick<ParsedServerConfig, 'chatMenu' | 'consumeOnly'>> | undefined;
   try {
-    accessible = await getAccessibleMCPServers(userId, role);
+    resolved = await getAccessibleMCPServers(userId, role);
   } catch (error) {
     logger.warn('[MCP] Could not resolve accessible servers; keeping the chat selection', error);
     return null;
   }
-
-  const accessibleNames = Object.keys(accessible ?? {});
-  if (accessibleNames.length === 0) {
+  /** A resolver that produced no catalog at all is unavailable, not empty. */
+  if (resolved == null) {
     return null;
   }
-  const aliases = buildServerNameAliases(accessibleNames);
 
-  return new Set(
-    serverNames.filter((serverName) => {
-      const resolved =
-        accessible[serverName] ?? accessible[aliases.get(normalizeServerName(serverName)) ?? ''];
-      return isChatSelectableMCPServer(resolved);
-    }),
-  );
+  const catalog = resolved;
+  const aliases = buildServerNameAliases(Object.keys(catalog));
+  /** Own keys only, so a name like `constructor` cannot resolve through the prototype. */
+  const resolve = (name: string | undefined) =>
+    name != null && Object.prototype.hasOwnProperty.call(catalog, name) ? catalog[name] : undefined;
+  const accessible = new Set<string>();
+  const selectable = new Set<string>();
+  for (const serverName of serverNames) {
+    const config = resolve(serverName) ?? resolve(aliases.get(normalizeServerName(serverName)));
+    if (config != null) {
+      accessible.add(serverName);
+    }
+    if (isChatSelectableMCPServer(config)) {
+      selectable.add(serverName);
+    }
+  }
+  return { accessible, selectable };
 }
 
 /**

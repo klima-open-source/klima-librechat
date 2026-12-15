@@ -28,6 +28,7 @@ import {
   requiresOAuthMachinery,
   isChatSelectableMCPServer,
   filterChatSelectableMCPServers,
+  classifyMCPServers,
   waitUntilDeadline,
 } from '~/mcp/utils';
 import { usesDirectOpenIDBearerRecovery } from '~/mcp/openid';
@@ -1621,6 +1622,57 @@ describe('filterChatSelectableMCPServers', () => {
     await expect(filterChatSelectableMCPServers([], opts)).resolves.toEqual([]);
     await expect(filterChatSelectableMCPServers(undefined, opts)).resolves.toEqual([]);
     await expect(filterChatSelectableMCPServers(null, opts)).resolves.toEqual([]);
+  });
+});
+
+describe('classifyMCPServers', () => {
+  const catalog = {
+    visible: { chatMenu: true },
+    hidden: { chatMenu: false },
+    'private server': {},
+  };
+  const lookup = { userId: 'user123', getAccessibleMCPServers: jest.fn(async () => catalog) };
+
+  it('separates reachable servers from what the picker may offer', async () => {
+    const result = await classifyMCPServers(['visible', 'hidden', 'unknown'], lookup);
+    expect(result?.accessible).toEqual(new Set(['visible', 'hidden']));
+    /** An unknown name stays selectable as request-tier, but is not accessible. */
+    expect(result?.selectable).toEqual(new Set(['visible', 'unknown']));
+  });
+
+  it('resolves a normalized spelling as accessible', async () => {
+    const result = await classifyMCPServers(['private_server'], lookup);
+    expect(result?.accessible).toEqual(new Set(['private_server']));
+  });
+
+  it('does not resolve a name through the prototype chain', async () => {
+    const result = await classifyMCPServers(['constructor'], lookup);
+    expect(result?.accessible.size).toBe(0);
+  });
+
+  it('classifies against an empty catalog instead of failing open', async () => {
+    const result = await classifyMCPServers(['visible'], {
+      userId: 'user123',
+      getAccessibleMCPServers: jest.fn(async () => ({})),
+    });
+    expect(result?.accessible.size).toBe(0);
+    expect(result?.selectable).toEqual(new Set(['visible']));
+  });
+
+  it('returns null when the catalog cannot be resolved', async () => {
+    const failing = jest.fn(async () => {
+      throw new Error('registry unavailable');
+    });
+    await expect(
+      classifyMCPServers(['visible'], { userId: 'user123', getAccessibleMCPServers: failing }),
+    ).resolves.toBeNull();
+    await expect(classifyMCPServers(['visible'], { userId: 'user123' })).resolves.toBeNull();
+    await expect(
+      classifyMCPServers(['visible'], {
+        userId: 'user123',
+        getAccessibleMCPServers: jest.fn(),
+      }),
+    ).resolves.toBeNull();
   });
 });
 

@@ -265,6 +265,31 @@ describe('loadAgent', () => {
       expect(result?.tools).toContain('tool_mcp_hidden');
     });
 
+    test('drops a spec server outside the user catalog, sent or not', async () => {
+      const body = { ephemeralAgent: { mcp: ['restricted'] } };
+      const result = await loadEphemeral(
+        {
+          mcpConfig: {},
+          modelSpecs: {
+            list: [
+              {
+                name: 'group-only',
+                label: 'Group Only',
+                preset: { endpoint: 'openai', model: 'gpt-4' },
+                mcpServers: ['visible', 'restricted'],
+              },
+            ],
+          },
+        },
+        body,
+        'group-only',
+      );
+
+      expect(selectedServerNames()).toEqual([]);
+      expect(result?.tools).not.toContain('tool_mcp_restricted');
+      expect(body.ephemeralAgent.mcp).toEqual([]);
+    });
+
     test('keeps a request-tier server the registry cannot resolve', async () => {
       const result = await loadEphemeral(
         { mcpConfig: {} },
@@ -1178,6 +1203,11 @@ describe('loadAgent', () => {
   describe('model spec tool flags are defaults, not mandates (#15277)', () => {
     const { EPHEMERAL_AGENT_ID } = Constants;
 
+    /** Spec servers must be in the user's catalog to apply. */
+    beforeEach(() => {
+      mockGetAccessibleMCPServers.mockResolvedValue({ crm: {}, jira: {} });
+    });
+
     const buildReq = (
       ephemeralAgent: TEphemeralAgent | undefined,
       spec: Record<string, unknown>,
@@ -1314,6 +1344,11 @@ describe('loadAgent', () => {
 
   describe('a hidden badge row makes the spec unconditional (#15277)', () => {
     const { EPHEMERAL_AGENT_ID } = Constants;
+
+    /** Spec servers must be in the user's catalog to apply. */
+    beforeEach(() => {
+      mockGetAccessibleMCPServers.mockResolvedValue({ crm: {}, jira: {} });
+    });
 
     const hiddenReq = (ephemeralAgent: TEphemeralAgent) =>
       ({
@@ -1454,6 +1489,11 @@ describe('loadAgent', () => {
 
   describe('added conversations inherit the composer toggles (#15277)', () => {
     const { EPHEMERAL_AGENT_ID } = Constants;
+
+    /** Spec servers must be in the user's catalog to apply. */
+    beforeEach(() => {
+      mockGetAccessibleMCPServers.mockResolvedValue({ crm: {}, jira: {} });
+    });
 
     const addedReq = (
       ephemeralAgent?: TEphemeralAgent,

@@ -25,8 +25,8 @@ import { ASK_USER_QUESTION_TOOL_NAME } from '~/agents/hitl/askUserQuestionTool';
 import { synthesizeBackgroundToolOptions } from '~/agents/background';
 import { synthesizeDeferralToolOptions } from '~/agents/deferral';
 import { mergeSynthesizedToolOptions } from '~/agents/selection';
-import { classifyChatSelectableMCPServers } from '~/mcp/utils';
 import { synthesizeIntentToolOptions } from '~/agents/intent';
+import { classifyMCPServers } from '~/mcp/utils';
 
 /** Tool id equipped for each spec-configurable capability. */
 const TOOL_NAMES: Record<string, string> = {
@@ -104,10 +104,14 @@ export interface EphemeralMCPServerSources extends ChatSelectableLookup {
  * Resolves the MCP servers an ephemeral agent is equipped with. The picker's
  * selection is narrowed to what the picker may offer and, whenever the request
  * sends one, decides among those servers: an empty selection is a deselection.
- * Spec servers the picker cannot offer were never the user's to deselect, so
- * they stay pinned. One accessibility lookup covers both lists. When the
- * catalog cannot be resolved, every spec server stays pinned and the selection
- * is kept as sent, matching the picker narrowing's own fail-open behavior.
+ * Spec servers the user can reach but the picker cannot offer were never the
+ * user's to deselect, so they stay pinned. A spec server outside the user's
+ * accessible catalog is dropped, from the spec and from the selection alike: a
+ * spec names registered servers, so the name is not request-tier, and one spec
+ * can serve users with different catalogs. One accessibility lookup covers both
+ * lists. When the catalog cannot be resolved, every spec server stays pinned
+ * and the selection is kept as sent, matching the picker narrowing's own
+ * fail-open behavior.
  */
 export async function resolveEphemeralMCPServers({
   selected,
@@ -117,14 +121,17 @@ export async function resolveEphemeralMCPServers({
   const requested = Array.isArray(selected) ? selected : undefined;
   const spec = specServers ?? [];
   const candidates = [...new Set([...(requested ?? []), ...spec])];
-  const classified = await classifyChatSelectableMCPServers(candidates, lookup);
+  const classified = await classifyMCPServers(candidates, lookup);
   if (classified == null) {
-    return [...new Set([...(requested ?? []), ...spec])];
+    return candidates;
   }
-  const pinned = spec.filter((server) => !classified.has(server));
+  const { accessible, selectable } = classified;
+  const unreachable = new Set(spec.filter((server) => !accessible.has(server)));
+  const reachable = spec.filter((server) => !unreachable.has(server));
+  const pinned = reachable.filter((server) => !selectable.has(server));
   const chosen = resolveSpecMcpServers(
-    requested?.filter((server) => classified.has(server)),
-    spec.filter((server) => classified.has(server)),
+    requested?.filter((server) => selectable.has(server) && !unreachable.has(server)),
+    reachable.filter((server) => selectable.has(server)),
   );
   return [...new Set([...chosen, ...pinned])];
 }

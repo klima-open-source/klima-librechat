@@ -965,6 +965,104 @@ describe('useMCPSelect', () => {
       });
     });
 
+    it('lets the user deselect a spec server the picker offers', async () => {
+      mockStartupConfig = {
+        modelSpecs: { list: [{ name: 'seeds-visible', mcpServers: ['visible'] }] },
+      };
+      const { Wrapper } = createWrapper();
+
+      const TestComponent = () => {
+        const mcpHook = useMCPSelect({
+          ownsChatSelection: true,
+          servers: createMCPServers(['visible']),
+          specName: 'seeds-visible',
+        });
+        const setEphemeralAgent = useSetRecoilState(ephemeralAgentByConvoId(Constants.NEW_CONVO));
+        const ephemeralAgent = useRecoilValue(ephemeralAgentByConvoId(Constants.NEW_CONVO));
+        return { mcpHook, ephemeralAgent, setEphemeralAgent };
+      };
+
+      const { result } = renderHook(() => TestComponent(), { wrapper: Wrapper });
+
+      act(() => {
+        result.current.setEphemeralAgent({ mcp: ['visible'] });
+      });
+      await waitFor(() => {
+        expect(result.current.mcpHook.mcpValues).toEqual(['visible']);
+      });
+
+      act(() => {
+        result.current.mcpHook.setMCPValues([]);
+      });
+      await waitFor(() => {
+        expect(result.current.mcpHook.mcpValues).toEqual([]);
+      });
+      expect(result.current.ephemeralAgent?.mcp).toEqual([]);
+    });
+
+    it('prunes a spec server missing from the catalog, so it is never sent', async () => {
+      mockStartupConfig = {
+        modelSpecs: { list: [{ name: 'group-only', mcpServers: ['visible', 'restricted'] }] },
+      };
+      const { Wrapper } = createWrapper();
+
+      const TestComponent = () => {
+        const mcpHook = useMCPSelect({
+          ownsChatSelection: true,
+          servers: createMCPServers(['visible']),
+          allServers: createMCPServers(['visible', 'hidden']),
+          specName: 'group-only',
+        });
+        const setEphemeralAgent = useSetRecoilState(ephemeralAgentByConvoId(Constants.NEW_CONVO));
+        const ephemeralAgent = useRecoilValue(ephemeralAgentByConvoId(Constants.NEW_CONVO));
+        return { mcpHook, ephemeralAgent, setEphemeralAgent };
+      };
+
+      const { result } = renderHook(() => TestComponent(), { wrapper: Wrapper });
+
+      act(() => {
+        result.current.setEphemeralAgent({ mcp: ['visible', 'restricted'] });
+      });
+
+      await waitFor(() => {
+        expect(result.current.ephemeralAgent?.mcp).toEqual(['visible']);
+        expect(result.current.mcpHook.mcpValues).toEqual(['visible']);
+      });
+    });
+
+    it('holds a spec server while the catalog loads, then prunes it if absent', async () => {
+      mockStartupConfig = {
+        modelSpecs: { list: [{ name: 'group-only', mcpServers: ['restricted'] }] },
+      };
+      const { Wrapper } = createWrapper();
+
+      const TestComponent = ({ servers }: { servers: MCPServerDefinition[] }) => {
+        const mcpHook = useMCPSelect({ ownsChatSelection: true, servers, specName: 'group-only' });
+        const setEphemeralAgent = useSetRecoilState(ephemeralAgentByConvoId(Constants.NEW_CONVO));
+        const ephemeralAgent = useRecoilValue(ephemeralAgentByConvoId(Constants.NEW_CONVO));
+        return { mcpHook, ephemeralAgent, setEphemeralAgent };
+      };
+
+      const { result, rerender } = renderHook(TestComponent, {
+        initialProps: { servers: [] as MCPServerDefinition[] },
+        wrapper: Wrapper,
+      });
+
+      act(() => {
+        result.current.setEphemeralAgent({ mcp: ['restricted'] });
+      });
+      await waitFor(() => {
+        expect(result.current.mcpHook.mcpValues).toEqual(['restricted']);
+      });
+
+      rerender({ servers: createMCPServers(['other']) });
+
+      await waitFor(() => {
+        expect(result.current.mcpHook.mcpValues).toEqual([]);
+      });
+      expect(result.current.ephemeralAgent?.mcp).toEqual([]);
+    });
+
     it("lets a catalog-only instance leave the picker instance's selection alone", async () => {
       mockStartupConfig = {
         modelSpecs: { list: [{ name: 'pins-hidden', mcpServers: ['spec-server'] }] },

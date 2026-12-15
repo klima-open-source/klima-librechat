@@ -57,21 +57,26 @@ export function useMCPSelect({
   const { data: startupConfig } = useGetStartupConfig();
   /**
    * Selections that survive pruning: what the dropdown offers, plus whatever the
-   * active model spec pins. `chatMenu` hides a server from the picker; it does
-   * not override an admin's spec, so a spec-assigned server stays selected even
-   * when the picker would never have offered it.
+   * active model spec pins from the user's catalog. `chatMenu` hides a server
+   * from the picker; it does not override an admin's spec, so a spec-assigned
+   * server stays selected even when the picker would never have offered it. A
+   * spec server outside the catalog is one this user cannot reach (one spec can
+   * serve users with different catalogs), so it is pruned like any stale name.
    */
   const retainedServers = useMemo(() => {
     const specServers = getModelSpec({ specName, startupConfig })?.mcpServers;
     if (!specServers?.length) {
       return configuredServers;
     }
+    const catalog = new Set((allServers ?? servers).map((s) => s.serverName));
     const retained = new Set(configuredServers);
     for (const serverName of specServers) {
-      retained.add(serverName);
+      if (catalog.has(serverName)) {
+        retained.add(serverName);
+      }
     }
     return retained;
-  }, [configuredServers, specName, startupConfig]);
+  }, [allServers, servers, configuredServers, specName, startupConfig]);
 
   /**
    * For new conversations, key the MCP atom by environment (spec or defaults)
